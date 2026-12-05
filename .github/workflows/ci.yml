@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macOS (ARM64)
+          - os: ubuntu-latest
+            name: Linux (x86_64)
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Google Highway (macOS)
+        if: runner.os == 'macOS'
+        run: brew install highway
+
+      - name: Install Google Highway & Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libhwy-dev clang
+
+      - name: Configure & Build
+        env:
+          CXX: clang++
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPULSEGC_BUILD_TESTS=ON -DPULSEGC_BUILD_BENCHMARKS=ON
+          cmake --build build -j 4
+
+      - name: Run Correctness, MMU Write-Watch & Concurrency Suite
+        run: ctest --test-dir build --output-on-failure -V
