@@ -217,7 +217,7 @@ void run_w1_ephemeral() {
         std::atomic<int64_t> sum{0};
         for (int t = 0; t < kThreads; ++t) {
             ts.emplace_back([&, t] {
-                pulse::space local_gc({.arena_bytes = 256ULL << 20, .collect_bytes = 16ULL << 20});
+                pulse::space local_gc({.arena_bytes = 256ULL << 20});
                 int64_t acc = 0;
                 for (int r = 0; r < kReqsPerThread; ++r) {
                     pulse::guard _(local_gc);
@@ -234,7 +234,7 @@ void run_w1_ephemeral() {
 
     // 2. PulseGC (Shared single space across all 8 threads with normal GC cycles!)
     {
-        pulse::space shared_gc({.arena_bytes = 2ULL << 30, .collect_bytes = 32ULL << 20});
+        pulse::space shared_gc({.arena_bytes = 2ULL << 30});
         pulse::var<TreeNode> dummy_pin(shared_gc);
         shared_gc.run([&] { dummy_pin = new TreeNode{1, nullptr, nullptr}; });
 
@@ -322,7 +322,7 @@ void run_w2_binary_trees(int num_threads, const char* label) {
 
     // 1. PulseGC (Unmodified `new`!)
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 32ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         pulse::var<TreeNode> long_lived(gc);
         auto t0 = Clock::now();
         gc.run([&] { long_lived = build_tree_raw_new(kResidentDepth, 42); });
@@ -351,7 +351,7 @@ void run_w2_binary_trees(int num_threads, const char* label) {
 
     // 2. PulseGC (Typed `pulse::make<TreeNode>`)
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 32ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         pulse::var<TreeNode> long_lived(gc);
         auto t0 = Clock::now();
         gc.run([&] { long_lived = build_tree_pulse_make(kResidentDepth, 42); });
@@ -462,7 +462,7 @@ void run_w3_cross_thread() {
 
     // 1. PulseGC (Unmodified `new`, shared space, 0 cross-thread free cost!)
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 48ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         std::vector<pulse::var<MsgPacket*>> ring_roots;
         ring_roots.reserve(kPairs);
         FlatBatchRing frings[kPairs];
@@ -650,7 +650,7 @@ void run_w4_cyclic_cache() {
 
     // 1. PulseGC (Unmodified `new` + standard `std::vector<CycleNode*>`!)
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 48ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -769,7 +769,7 @@ void run_w5_heterogeneous() {
 
     // 1. PulseGC (Unmodified `new`)
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 64ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -801,7 +801,7 @@ void run_w5_heterogeneous() {
 
     // 2. PulseGC (Typed `pulse::make` -> routes 128B Embedding128 to zero-scan NOSCAN blocks!)
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 64ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -929,7 +929,7 @@ void run_w6_raii_mix() {
     RaiiHandle::dtor_counter.store(0);
     auto t0 = Clock::now();
     {
-        pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 32ULL << 20});
+        pulse::space gc({.arena_bytes = 2ULL << 30});
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
         for (int t = 0; t < kThreads; ++t) {
@@ -1108,7 +1108,7 @@ void run_w8_complex_dag() {
         std::atomic<int64_t> sum{0};
         for (int t = 0; t < kThreads; ++t) {
             ts.emplace_back([&, t] {
-                pulse::space local_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 16ULL << 20});
+                pulse::space local_gc({.arena_bytes = 128ULL << 20});
                 DagNode* ssa[512]{};
                 int64_t acc = 0;
                 for (int p = 0; p < kPassesPerThread; ++p) {
@@ -1308,9 +1308,23 @@ void run_w8_complex_dag() {
 }
 
 int main() {
+    const auto& topo = pulse::detected_cache_topology();
     std::printf("======================================================================================================\n");
-    std::printf("  C++20 PulseGC (Google Highway NEON) vs Official Microsoft %s (MI_MALLOC_VERSION=%d) vs libmalloc\n",
-                mimalloc_label().c_str(), MI_MALLOC_VERSION);
+    std::printf("  C++20 PulseGC (Google Highway %s) vs Official Microsoft %s (MI_MALLOC_VERSION=%d) vs libmalloc\n",
+                hwy::TargetName(HWY_TARGET), mimalloc_label().c_str(), MI_MALLOC_VERSION);
+    std::printf("  Host Cache Topology: %zuP/%zuL cores (%zu levels, hetero=%s) | line=%zuB | L1D=%zuKiB | L2=%.1f..%.1fMiB (tot %.1fMiB) | L3=%.1fMiB\n",
+                topo.physical_cores, topo.logical_cores, topo.perf_levels,
+                topo.is_heterogeneous ? "yes" : "no",
+                topo.cache_line_bytes, topo.l1d_bytes >> 10,
+                topo.min_l2_cluster_bytes / (1024.0 * 1024.0),
+                topo.l2_per_cluster_bytes / (1024.0 * 1024.0),
+                topo.total_l2_bytes / (1024.0 * 1024.0),
+                topo.total_l3_bytes / (1024.0 * 1024.0));
+    std::printf("  Auto Per-Core Budgets: Eden=%.2fMiB (E-core) .. %.2fMiB (P-core) | 1T Nursery=%.2fMiB | Shared=%.2fMiB\n",
+                topo.min_core_eden_bytes / (1024.0 * 1024.0),
+                topo.max_core_eden_bytes / (1024.0 * 1024.0),
+                topo.single_thread_nursery_bytes / (1024.0 * 1024.0),
+                topo.default_collect_bytes / (1024.0 * 1024.0));
     std::printf("======================================================================================================\n");
 
     run_w1_ephemeral();

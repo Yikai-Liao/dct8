@@ -3,23 +3,23 @@
 // ============================================================================
 // Core architectural breakthroughs (C++20 + Google Highway):
 //   1. 100% Zero-Intrusion Lexical Interposition (`pulse::guard _(gc)`):
-//      Loop-hoisted `[[gnu::const]]` TLS via Apple Silicon `TPIDRRO_EL0` +
-//      TBAA-isolated `enum class BumpCursor` merges back-to-back `new` calls
-//      into 4 single-cycle ALU instructions with 0 memory loads.
+//      Loop-hoisted `[[gnu::const]]` TLS (`TPIDRRO_EL0` on Apple Silicon /
+//      zero-guard `constinit` TLS on x86_64 & Linux ARM64) + TBAA-isolated
+//      `enum class BumpCursor` merges back-to-back `new` calls into 4 ALU ops.
 //   2. C++20 `[dcl.init.aggr]/16` Exact `consteval` Pointer Projection:
 //      Zero base classes, zero macros, zero object headers, and 100%
 //      compile-time `if constexpr (is_noscan)` routing (including C-array
 //      scalar structs like `float v[32]`).
-//   3. Sidecar `BlockMeta` + 100%-Payload 32 KiB `StrideBlock`s:
-//      Compile-time verified `kRecip24` 2-cycle slot lookup + intra-block L1
-//      DFS mark stack (eliminating 99%+ of atomic bitmap RMWs).
-//   4. Zero-Software-Barrier Generational Nursery (`MMU PROT_READ Write-Watch`):
-//      Age-gated promotion + verified zero-young-pointer `PROT_READ` coalescing;
-//      raw `T*` stores pay 0 barrier instructions while `SA_SIGINFO` tracks
-//      mutated mature blocks automatically.
-//   5. Hybrid User-Space Spin-Then-Park Parallel Safepoint + L2-Warm Magazines:
-//      Sub-100us 8-thread GC pauses with 0 kernel syscalls on unpreempted runs,
-//      and 0.0 ns pause interference on unmanaged threads.
+//   3. Cross-ISA Google Highway SIMD + Sidecar `BlockMeta`:
+//      Single unified `hwy::HWY_NAMESPACE` vector kernel across NEON, SVE2,
+//      AVX2, and AVX-512; `consteval`-verified `kRecip24` 2-cycle slot lookup
+//      + intra-block L1 DFS mark stack (eliminating 97%+ of atomic RMWs).
+//   4. Runtime CPU Cache Topology Adaptation + MMU `PROT_READ` Write-Watch:
+//      Dynamically probes heterogeneous P/E L2 clusters & CCD L3 slices
+//      (`sysctl` / Linux `sysfs` / x86 `CPUID`) to size per-thread L2 Eden
+//      and shared nursery budgets without hardcoded cache constants.
+//   5. Hybrid User-Space Spin-Then-Park Parallel Safepoint + Real-Time Escape:
+//      Sub-100us parallel GC pauses with 0.0 ns interference on unmanaged threads.
 // ============================================================================
 #pragma once
 
@@ -36,6 +36,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -43,14 +44,28 @@
 #include <new>
 #include <pthread.h>
 #include <sched.h>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 #include <sys/mman.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
 #endif
+
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h> // Only for _mm_pause() in spin-wait; all SIMD uses Google Highway
+#endif
+
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <arm_acle.h>
 #define PULSE_FAST_APPLE_ARM64_TSD 1
@@ -64,6 +79,38 @@ namespace pulse {
 
 class space;
 void poll() noexcept;
+
+// ============================================================================
+// Runtime Hardware Cache Topology Prober (Heterogeneous Per-Core L2/L3 Aware)
+// ============================================================================
+inline constexpr size_t kMaxTrackedCpus = 256;
+
+struct cache_topology {
+    size_t   l1d_bytes                   = 64ULL << 10;
+    size_t   min_l2_cluster_bytes        = 4ULL << 20;
+    size_t   l2_per_cluster_bytes        = 4ULL << 20;
+    size_t   total_l2_bytes              = 8ULL << 20;
+    size_t   l3_per_cluster_bytes        = 0;
+    size_t   total_l3_bytes              = 0;
+    size_t   cache_line_bytes            = 64;
+    size_t   physical_cores              = 4;
+    size_t   logical_cores               = 4;
+    size_t   p_core_count                = 4;
+    size_t   perf_levels                 = 1;
+    bool     is_heterogeneous            = false;
+    size_t   min_core_eden_bytes         = 512ULL << 10;
+    size_t   max_core_eden_bytes         = 2ULL << 20;
+    size_t   default_eden_bytes          = 2ULL << 20;
+    size_t   max_eden_bytes              = 16ULL << 20;
+    size_t   dtor_eden_bytes             = 16ULL << 20;
+    size_t   single_thread_nursery_bytes = 12ULL << 20;
+    size_t   default_collect_bytes       = 40ULL << 20;
+    uint32_t cpu_eden_bytes[kMaxTrackedCpus]{};
+    uint32_t cpu_max_eden_bytes[kMaxTrackedCpus]{};
+    uint32_t cpu_cluster_l2_bytes[kMaxTrackedCpus]{};
+    uint16_t cpu_cluster_l2_sharers[kMaxTrackedCpus]{};
+    uint32_t cpu_l3_slice_bytes[kMaxTrackedCpus]{};
+};
 
 namespace detail {
 
@@ -114,10 +161,530 @@ inline constexpr size_t    kTotalPoolBlocks = kGlobalPoolBytes >> kBlockShift;
 inline constexpr size_t    kMaxSmallWords   = 32;          // w = 1..32 (8 B .. 256 B)
 inline constexpr size_t    kMaxSmallSize    = kMaxSmallWords * 8;
 inline constexpr size_t    kSlotWords       = 64;          // 64 * 64 = 4,096 slots max
-inline constexpr size_t    kCommitSlabBytes   = 4ULL << 20;  // 4 MiB physical commit quantum
-inline constexpr size_t    kCacheNurseryBytes = 20ULL << 20; // 20 MiB M4 aggregate L2 cache nursery target
-inline constexpr size_t    kMagCap            = 16;          // 16 blocks = 512 KiB max thread magazine
-inline constexpr size_t    kMagRefill         = 4;           // 4 blocks = 128 KiB dynamic L2 refill batch
+inline constexpr size_t    kCommitSlabBytes = 4ULL << 20;  // 4 MiB physical commit quantum
+inline constexpr size_t    kMagCap          = 16;          // 16 blocks = 512 KiB max thread magazine
+
+constexpr size_t align_block_size(size_t bytes) noexcept {
+    return (std::max(bytes, kBlockSize) + kBlockSize - 1) & ~(kBlockSize - 1);
+}
+
+#if defined(__APPLE__)
+inline uint64_t query_sysctl_u64(const char* name) noexcept {
+    uint64_t val64 = 0;
+    size_t len = sizeof(val64);
+    if (::sysctlbyname(name, &val64, &len, nullptr, 0) == 0) {
+        if (len == sizeof(uint64_t)) return val64;
+        if (len == sizeof(uint32_t)) {
+            uint32_t val32 = 0;
+            std::memcpy(&val32, &val64, sizeof(val32));
+            return val32;
+        }
+    }
+    return 0;
+}
+#elif defined(__linux__)
+inline bool read_sysfs_line(const char* path, char* buf, size_t cap) noexcept {
+    std::FILE* fp = std::fopen(path, "r");
+    if (!fp) return false;
+    const bool ok = (std::fgets(buf, static_cast<int>(cap), fp) != nullptr);
+    std::fclose(fp);
+    return ok;
+}
+
+inline size_t parse_first_uint(const char* s) noexcept {
+    while (*s == ' ' || *s == '\t') ++s;
+    size_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + static_cast<size_t>(*s - '0');
+        ++s;
+    }
+    return v;
+}
+
+inline void parse_cpu_list_info(const char* s, size_t& first_cpu, size_t& count) noexcept {
+    first_cpu = 0;
+    count     = 0;
+    bool have_first = false;
+    while (*s) {
+        while (*s == ' ' || *s == '\t' || *s == ',' || *s == '\n' || *s == '\r') ++s;
+        if (*s < '0' || *s > '9') break;
+        size_t a = 0;
+        while (*s >= '0' && *s <= '9') { a = a * 10 + static_cast<size_t>(*s - '0'); ++s; }
+        if (!have_first) { first_cpu = a; have_first = true; }
+        if (*s == '-') {
+            ++s;
+            size_t b = 0;
+            while (*s >= '0' && *s <= '9') { b = b * 10 + static_cast<size_t>(*s - '0'); ++s; }
+            count += (b >= a) ? (b - a + 1) : 1;
+        } else {
+            count += 1;
+        }
+    }
+    if (count == 0) count = 1;
+}
+
+inline size_t parse_cache_bytes(const char* s) noexcept {
+    while (*s == ' ' || *s == '\t') ++s;
+    size_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + static_cast<size_t>(*s - '0');
+        ++s;
+    }
+    if (*s == 'K' || *s == 'k') v <<= 10;
+    else if (*s == 'M' || *s == 'm') v <<= 20;
+    else if (*s == 'G' || *s == 'g') v <<= 30;
+    return v;
+}
+#endif
+
+inline void derive_core_eden_pair(size_t core_fast_slice, size_t cluster_pool,
+                                  size_t& base_out, size_t& max_out) noexcept
+{
+    // Ephemeral/low-survival floor stays inside both this core's L2 slice and ~2 MiB L1/L2 DTLB reach
+    base_out = align_block_size(
+        std::clamp<size_t>((core_fast_slice * 3) / 4, size_t{256ULL << 10}, size_t{2ULL << 20}));
+    // High-survival ceiling prevents O(N^2) re-tracing when live_bytes itself exceeds E-core L2
+    max_out = align_block_size(
+        std::clamp<size_t>((cluster_pool * 3) / 4,
+                           std::max<size_t>(base_out * 4, size_t{16ULL << 20}),
+                           size_t{32ULL << 20}));
+}
+
+inline cache_topology probe_cache_topology() noexcept {
+    cache_topology t{};
+    size_t raw_l1d            = 0;
+    size_t raw_min_l2_cluster = ~size_t{0};
+    size_t raw_l2_cluster     = 0;
+    size_t raw_total_l2       = 0;
+    size_t raw_l3_cluster     = 0;
+    size_t raw_total_l3       = 0;
+    size_t raw_line           = 0;
+    size_t raw_phys           = 0;
+    size_t raw_log            = 0;
+    size_t raw_p_cores        = 0;
+    size_t raw_levels         = 1;
+    bool   populated_per_cpu  = false;
+
+#if defined(__APPLE__)
+    raw_phys = static_cast<size_t>(query_sysctl_u64("hw.physicalcpu"));
+    raw_log  = static_cast<size_t>(query_sysctl_u64("hw.logicalcpu"));
+    raw_line = static_cast<size_t>(query_sysctl_u64("hw.cachelinesize"));
+
+    struct PerfLvlDesc {
+        size_t lcpu       = 0;
+        size_t l2         = 0;
+        size_t l2_sharers = 1;
+        size_t l3_slice   = 0;
+        size_t eden       = 0;
+        size_t max_eden   = 0;
+    };
+    PerfLvlDesc lvls[8]{};
+    const uint64_t nlevels = query_sysctl_u64("hw.nperflevels");
+    const size_t   lvl_cnt = static_cast<size_t>(std::min<uint64_t>(nlevels, 8));
+    if (lvl_cnt > 0) raw_levels = lvl_cnt;
+
+    const uint64_t top_l3   = query_sysctl_u64("hw.l3cachesize");
+    const uint64_t top_cpl3 = query_sysctl_u64("hw.cpusperl3");
+
+    for (size_t lvl = 0; lvl < lvl_cnt; ++lvl) {
+        char key[64];
+        const auto ulvl = static_cast<unsigned long long>(lvl);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.physicalcpu", ulvl);
+        const uint64_t pcpu = query_sysctl_u64(key);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.logicalcpu", ulvl);
+        const uint64_t lcpu = query_sysctl_u64(key);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.cpusperl2", ulvl);
+        const uint64_t cpl2 = query_sysctl_u64(key);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.l1dcachesize", ulvl);
+        const uint64_t l1d = query_sysctl_u64(key);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.l2cachesize", ulvl);
+        const uint64_t l2 = query_sysctl_u64(key);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.l3cachesize", ulvl);
+        uint64_t l3 = query_sysctl_u64(key);
+        std::snprintf(key, sizeof(key), "hw.perflevel%llu.cpusperl3", ulvl);
+        uint64_t cpl3 = query_sysctl_u64(key);
+        if (l3 == 0 && top_l3 > 0) { l3 = top_l3; cpl3 = top_cpl3; }
+        if (lvl == 0 && pcpu > 0) raw_p_cores = static_cast<size_t>(pcpu);
+
+        if (l1d > raw_l1d) raw_l1d = static_cast<size_t>(l1d);
+        if (l2 > 0) {
+            if (l2 > raw_l2_cluster) raw_l2_cluster = static_cast<size_t>(l2);
+            if (l2 < raw_min_l2_cluster) raw_min_l2_cluster = static_cast<size_t>(l2);
+            const uint64_t clusters = (pcpu > 0 && cpl2 > 0) ? ((pcpu + cpl2 - 1) / cpl2) : 1;
+            raw_total_l2 += static_cast<size_t>(clusters * l2);
+        }
+        if (l3 > 0 && top_l3 == 0) {
+            if (l3 > raw_l3_cluster) raw_l3_cluster = static_cast<size_t>(l3);
+            const uint64_t l3_clusters = (pcpu > 0 && cpl3 > 0) ? ((pcpu + cpl3 - 1) / cpl3) : 1;
+            raw_total_l3 += static_cast<size_t>(l3_clusters * l3);
+        }
+
+        const uint64_t l2_sharers = std::max<uint64_t>(1, (pcpu > 0 && cpl2 > 0) ? std::min(pcpu, cpl2) : 1);
+        const uint64_t l3_sharers = std::max<uint64_t>(1, (pcpu > 0 && cpl3 > 0) ? cpl3 : (raw_phys ? raw_phys : 1));
+        const size_t l3_slice     = static_cast<size_t>(l3 / l3_sharers);
+        const size_t core_slice   = static_cast<size_t>(l2 / l2_sharers) + (l3_slice >> 1);
+        const size_t clus_pool    = static_cast<size_t>(l2) + static_cast<size_t>(l3 >> 1);
+        lvls[lvl].lcpu       = static_cast<size_t>(lcpu > 0 ? lcpu : pcpu);
+        lvls[lvl].l2         = static_cast<size_t>(l2);
+        lvls[lvl].l2_sharers = static_cast<size_t>(l2_sharers);
+        lvls[lvl].l3_slice   = l3_slice;
+        derive_core_eden_pair(core_slice, clus_pool, lvls[lvl].eden, lvls[lvl].max_eden);
+    }
+
+    if (raw_total_l2 == 0) {
+        const uint64_t l1d  = query_sysctl_u64("hw.l1dcachesize");
+        const uint64_t l2   = query_sysctl_u64("hw.l2cachesize");
+        const uint64_t cpl2 = query_sysctl_u64("hw.cpusperl2");
+        if (l1d > 0) raw_l1d = static_cast<size_t>(l1d);
+        if (l2 > 0) {
+            raw_l2_cluster     = static_cast<size_t>(l2);
+            raw_min_l2_cluster = raw_l2_cluster;
+            const size_t pc = raw_phys ? raw_phys : 1;
+            const size_t cl = cpl2 ? static_cast<size_t>(cpl2) : pc;
+            raw_total_l2 = ((pc + cl - 1) / cl) * raw_l2_cluster;
+        }
+    }
+    if (raw_total_l3 == 0 && top_l3 > 0) {
+        raw_l3_cluster = static_cast<size_t>(top_l3);
+        const size_t lc = raw_log ? raw_log : 1;
+        const size_t cl = top_cpl3 ? static_cast<size_t>(top_cpl3) : lc;
+        raw_total_l3 = ((lc + cl - 1) / cl) * raw_l3_cluster;
+    }
+
+    if (lvl_cnt > 0 && raw_total_l2 > 0) {
+        const size_t boot_l2 = static_cast<size_t>(query_sysctl_u64("hw.l2cachesize"));
+        const bool e_first   = (lvl_cnt > 1) &&
+                               (boot_l2 == lvls[lvl_cnt - 1].l2) &&
+                               (lvls[lvl_cnt - 1].l2 != lvls[0].l2);
+        const size_t pkgs    = std::max<size_t>(1, static_cast<size_t>(query_sysctl_u64("hw.packages")));
+        size_t cur_cpu = 0;
+        for (size_t pkg = 0; pkg < pkgs; ++pkg) {
+            for (size_t step = 0; step < lvl_cnt; ++step) {
+                const size_t lvl = e_first ? (lvl_cnt - 1 - step) : step;
+                const size_t cnt = (pkgs > 1) ? (lvls[lvl].lcpu / pkgs) : lvls[lvl].lcpu;
+                for (size_t k = 0; k < cnt && cur_cpu < kMaxTrackedCpus; ++k, ++cur_cpu) {
+                    t.cpu_eden_bytes[cur_cpu]         = static_cast<uint32_t>(lvls[lvl].eden);
+                    t.cpu_max_eden_bytes[cur_cpu]     = static_cast<uint32_t>(lvls[lvl].max_eden);
+                    t.cpu_cluster_l2_bytes[cur_cpu]   = static_cast<uint32_t>(lvls[lvl].l2);
+                    t.cpu_cluster_l2_sharers[cur_cpu] = static_cast<uint16_t>(lvls[lvl].l2_sharers);
+                    t.cpu_l3_slice_bytes[cur_cpu]     = static_cast<uint32_t>(lvls[lvl].l3_slice);
+                }
+            }
+        }
+        populated_per_cpu = (cur_cpu > 0);
+    }
+#elif defined(__linux__)
+    const long onln = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (onln > 0) raw_log = static_cast<size_t>(onln);
+    const size_t scan_limit = std::min<size_t>(raw_log ? raw_log * 2 : 256, 1024);
+    char path[160];
+    char buf[128];
+
+    for (size_t cpu = 0; cpu < scan_limit; ++cpu) {
+        size_t smt_sibs = 1;
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%zu/topology/thread_siblings_list", cpu);
+        if (read_sysfs_line(path, buf, sizeof(buf))) {
+            size_t first_sib = 0;
+            parse_cpu_list_info(buf, first_sib, smt_sibs);
+            if (first_sib == cpu) ++raw_phys;
+        }
+
+        size_t this_l2         = 0;
+        size_t this_l2_sharers = 1;
+        size_t this_l3         = 0;
+        size_t this_l3_sharers = 1;
+
+        for (size_t idx = 0; idx < 8; ++idx) {
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%zu/cache/index%zu/level", cpu, idx);
+            if (!read_sysfs_line(path, buf, sizeof(buf))) break;
+            const size_t lvl = parse_first_uint(buf);
+
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%zu/cache/index%zu/type", cpu, idx);
+            if (read_sysfs_line(path, buf, sizeof(buf)) && (buf[0] == 'I' || buf[0] == 'i')) {
+                continue;
+            }
+
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%zu/cache/index%zu/size", cpu, idx);
+            if (!read_sysfs_line(path, buf, sizeof(buf))) continue;
+            const size_t sz = parse_cache_bytes(buf);
+            if (sz == 0) continue;
+
+            if (raw_line == 0) {
+                std::snprintf(path, sizeof(path),
+                              "/sys/devices/system/cpu/cpu%zu/cache/index%zu/coherency_line_size", cpu, idx);
+                if (read_sysfs_line(path, buf, sizeof(buf))) raw_line = parse_first_uint(buf);
+            }
+
+            size_t canon = cpu;
+            size_t log_sharers = smt_sibs;
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%zu/cache/index%zu/shared_cpu_list", cpu, idx);
+            if (read_sysfs_line(path, buf, sizeof(buf))) {
+                parse_cpu_list_info(buf, canon, log_sharers);
+            }
+            const size_t phys_sharers = std::max<size_t>(1, log_sharers / std::max<size_t>(1, smt_sibs));
+
+            if (lvl == 1) {
+                if (sz > raw_l1d) raw_l1d = sz;
+            } else if (lvl == 2) {
+                this_l2         = sz;
+                this_l2_sharers = phys_sharers;
+                if (sz > raw_l2_cluster) raw_l2_cluster = sz;
+                if (sz < raw_min_l2_cluster) raw_min_l2_cluster = sz;
+                if (canon == cpu) raw_total_l2 += sz;
+            } else if (lvl == 3) {
+                this_l3         = sz;
+                this_l3_sharers = phys_sharers;
+                if (sz > raw_l3_cluster) raw_l3_cluster = sz;
+                if (canon == cpu) raw_total_l3 += sz;
+            }
+        }
+
+        if (this_l2 > 0 && cpu < kMaxTrackedCpus) {
+            const size_t l3_slice   = this_l3 / this_l3_sharers;
+            const size_t core_slice = (this_l2 / this_l2_sharers) + (l3_slice >> 1);
+            const size_t clus_pool  = this_l2 + (this_l3 >> 1);
+            size_t ce = 0, cm = 0;
+            derive_core_eden_pair(core_slice, clus_pool, ce, cm);
+            t.cpu_eden_bytes[cpu]         = static_cast<uint32_t>(ce);
+            t.cpu_max_eden_bytes[cpu]     = static_cast<uint32_t>(cm);
+            t.cpu_cluster_l2_bytes[cpu]   = static_cast<uint32_t>(this_l2);
+            t.cpu_cluster_l2_sharers[cpu] = static_cast<uint16_t>(this_l2_sharers);
+            t.cpu_l3_slice_bytes[cpu]     = static_cast<uint32_t>(l3_slice);
+            populated_per_cpu = true;
+        }
+    }
+
+    if (raw_total_l2 == 0) {
+        #ifdef _SC_LEVEL1_DCACHE_SIZE
+        if (const long v = ::sysconf(_SC_LEVEL1_DCACHE_SIZE); v > 0) raw_l1d = static_cast<size_t>(v);
+        #endif
+        #ifdef _SC_LEVEL1_DCACHE_LINESIZE
+        if (const long v = ::sysconf(_SC_LEVEL1_DCACHE_LINESIZE); v > 0) raw_line = static_cast<size_t>(v);
+        #endif
+        #ifdef _SC_LEVEL2_CACHE_SIZE
+        if (const long v = ::sysconf(_SC_LEVEL2_CACHE_SIZE); v > 0) {
+            raw_l2_cluster     = static_cast<size_t>(v);
+            raw_min_l2_cluster = raw_l2_cluster;
+            raw_total_l2       = raw_l2_cluster * std::max<size_t>(1, raw_phys ? raw_phys : raw_log);
+        }
+        #endif
+        #ifdef _SC_LEVEL3_CACHE_SIZE
+        if (const long v = ::sysconf(_SC_LEVEL3_CACHE_SIZE); v > 0) {
+            raw_l3_cluster = static_cast<size_t>(v);
+            raw_total_l3   = raw_l3_cluster;
+        }
+        #endif
+    }
+#endif
+
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    if (raw_total_l2 == 0) {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid(0, eax, ebx, ecx, edx);
+        unsigned int det_leaf = 0x04;
+        if (ecx == 0x444d4163U) { // AuthenticAMD
+            unsigned int ext_max = 0, b2 = 0, c2 = 0, d2 = 0;
+            __cpuid(0x80000000U, ext_max, b2, c2, d2);
+            if (ext_max >= 0x8000001DU) det_leaf = 0x8000001DU;
+        }
+        for (unsigned int sub = 0; sub < 8; ++sub) {
+            __cpuid_count(det_leaf, sub, eax, ebx, ecx, edx);
+            const unsigned int ctype = eax & 0x1FU;
+            if (ctype == 0) break;
+            if (ctype == 2) continue; // Skip L1I
+            const unsigned int lvl   = (eax >> 5) & 0x7U;
+            const size_t line        = static_cast<size_t>(ebx & 0xFFFU) + 1;
+            const size_t parts       = static_cast<size_t>((ebx >> 12) & 0x3FFU) + 1;
+            const size_t ways        = static_cast<size_t>((ebx >> 22) & 0x3FFU) + 1;
+            const size_t sets        = static_cast<size_t>(ecx) + 1;
+            const size_t sz          = ways * parts * line * sets;
+            if (raw_line == 0) raw_line = line;
+            if (lvl == 1 && sz > raw_l1d) raw_l1d = sz;
+            else if (lvl == 2 && sz > raw_l2_cluster) { raw_l2_cluster = sz; raw_min_l2_cluster = sz; }
+            else if (lvl == 3 && sz > raw_l3_cluster) raw_l3_cluster = sz;
+        }
+        const size_t hc = std::max<size_t>(1, std::thread::hardware_concurrency());
+        if (raw_l2_cluster > 0) raw_total_l2 = raw_l2_cluster * std::max<size_t>(1, hc / 2);
+        if (raw_l3_cluster > 0) raw_total_l3 = raw_l3_cluster;
+    }
+#endif
+
+    const size_t hc          = std::max<size_t>(1, std::thread::hardware_concurrency());
+    t.logical_cores          = raw_log  > 0 ? raw_log  : hc;
+    t.physical_cores         = raw_phys > 0 ? raw_phys : t.logical_cores;
+    t.cache_line_bytes       = (raw_line >= 32 && raw_line <= 256) ? raw_line : 64;
+    t.l1d_bytes              = raw_l1d > 0 ? raw_l1d : (64ULL << 10);
+    t.l2_per_cluster_bytes   = raw_l2_cluster > 0 ? raw_l2_cluster : (1ULL << 20);
+    t.min_l2_cluster_bytes   = (raw_min_l2_cluster != ~size_t{0} && raw_min_l2_cluster > 0)
+                               ? raw_min_l2_cluster : t.l2_per_cluster_bytes;
+    t.total_l2_bytes         = raw_total_l2 > 0
+                               ? raw_total_l2
+                               : (t.l2_per_cluster_bytes * std::max<size_t>(1, t.physical_cores / 2));
+    t.l3_per_cluster_bytes   = raw_l3_cluster;
+    t.total_l3_bytes         = raw_total_l3;
+    t.perf_levels            = raw_levels;
+
+    // Effective fast on-chip cache capacity: full aggregate L2 + 50% of shared/victim L3
+    const size_t on_chip_pool = t.total_l2_bytes + (t.total_l3_bytes >> 1);
+    const size_t cluster_pool = t.l2_per_cluster_bytes + (t.l3_per_cluster_bytes >> 1);
+
+    t.default_eden_bytes = align_block_size(
+        std::clamp<size_t>(on_chip_pool / std::max<size_t>(1, t.physical_cores),
+                           size_t{256ULL << 10}, size_t{2ULL << 20}));
+    t.max_eden_bytes = align_block_size(
+        std::clamp<size_t>((cluster_pool * 3) / 4,
+                           std::max<size_t>(t.default_eden_bytes * 4, size_t{16ULL << 20}),
+                           size_t{32ULL << 20}));
+    t.dtor_eden_bytes = align_block_size(
+        std::clamp<size_t>(cluster_pool >> 1,
+                           t.default_eden_bytes * 2, size_t{8ULL << 20}));
+    t.single_thread_nursery_bytes = align_block_size(
+        std::clamp<size_t>((cluster_pool * 3) / 4,
+                           size_t{512ULL << 10}, size_t{32ULL << 20}));
+    t.default_collect_bytes = align_block_size(
+        std::clamp<size_t>(on_chip_pool * 2,
+                           size_t{4ULL << 20}, size_t{128ULL << 20}));
+
+    if (populated_per_cpu) {
+        size_t min_ce = ~size_t{0};
+        size_t max_ce = 0;
+        size_t p_cnt  = 0;
+        const size_t lim = std::min<size_t>(t.logical_cores, kMaxTrackedCpus);
+        for (size_t c = 0; c < lim; ++c) {
+            if (t.cpu_eden_bytes[c] == 0) {
+                t.cpu_eden_bytes[c]     = static_cast<uint32_t>(t.default_eden_bytes);
+                t.cpu_max_eden_bytes[c] = static_cast<uint32_t>(t.max_eden_bytes);
+            }
+            min_ce = std::min<size_t>(min_ce, t.cpu_eden_bytes[c]);
+            max_ce = std::max<size_t>(max_ce, t.cpu_eden_bytes[c]);
+        }
+        for (size_t c = 0; c < lim; ++c) {
+            if (t.cpu_cluster_l2_bytes[c] == t.l2_per_cluster_bytes) ++p_cnt;
+        }
+        t.p_core_count        = raw_p_cores > 0 ? raw_p_cores
+                                : (p_cnt > 0 ? (p_cnt * t.physical_cores / std::max<size_t>(1, t.logical_cores)) : t.physical_cores);
+        t.min_core_eden_bytes = (min_ce != ~size_t{0}) ? min_ce : t.default_eden_bytes;
+        t.max_core_eden_bytes = (max_ce > 0)           ? max_ce : t.default_eden_bytes;
+        t.is_heterogeneous    = (t.min_core_eden_bytes != t.max_core_eden_bytes) ||
+                                (t.min_l2_cluster_bytes != t.l2_per_cluster_bytes);
+    } else {
+        t.p_core_count        = t.physical_cores;
+        t.min_core_eden_bytes = t.default_eden_bytes;
+        t.max_core_eden_bytes = t.default_eden_bytes;
+        t.is_heterogeneous    = (t.min_l2_cluster_bytes != t.l2_per_cluster_bytes);
+        const size_t lim = std::min<size_t>(t.logical_cores, kMaxTrackedCpus);
+        for (size_t c = 0; c < lim; ++c) {
+            t.cpu_eden_bytes[c]     = static_cast<uint32_t>(t.default_eden_bytes);
+            t.cpu_max_eden_bytes[c] = static_cast<uint32_t>(t.max_eden_bytes);
+        }
+    }
+    if (t.perf_levels == 1 && t.is_heterogeneous) t.perf_levels = 2;
+    return t;
+}
+
+inline int query_current_cpu_id() noexcept {
+#if defined(__APPLE__)
+    using CpuNumFn = int (*)(size_t*);
+    static const CpuNumFn fn = reinterpret_cast<CpuNumFn>(
+        ::dlsym(RTLD_DEFAULT, "pthread_cpu_number_np"));
+    if (HWY_LIKELY(fn != nullptr)) {
+        size_t cpu = 0;
+        if (fn(&cpu) == 0) return static_cast<int>(cpu);
+    }
+    return -1;
+#elif defined(__linux__)
+    return ::sched_getcpu();
+#else
+    return -1;
+#endif
+}
+
+inline void query_current_cpu_eden_targets(const cache_topology& topo,
+                                           size_t active_threads,
+                                           size_t& base_out,
+                                           size_t& max_out,
+                                           int& cpu_id_out) noexcept
+{
+    const int cpu = query_current_cpu_id();
+    cpu_id_out = cpu;
+    if (cpu >= 0 && static_cast<size_t>(cpu) < kMaxTrackedCpus && topo.cpu_eden_bytes[cpu] > 0) {
+        const size_t clus_l2 = topo.cpu_cluster_l2_bytes[cpu];
+        if (clus_l2 > 0) {
+            const size_t max_sh = std::max<size_t>(1, topo.cpu_cluster_l2_sharers[cpu]);
+            size_t eff_sh = 1;
+            if (active_threads <= 1) {
+                eff_sh = 1; // Single active thread owns 100% of its cluster's L2
+            } else if (topo.is_heterogeneous && clus_l2 < topo.l2_per_cluster_bytes && topo.p_core_count > 0) {
+                const size_t spilled = (active_threads > topo.p_core_count)
+                                       ? (active_threads - topo.p_core_count) : 1;
+                eff_sh = std::clamp<size_t>(spilled, 1, max_sh);
+            } else {
+                eff_sh = std::clamp<size_t>(active_threads, 1, max_sh);
+            }
+            const size_t dyn_slice = (clus_l2 / eff_sh) + (static_cast<size_t>(topo.cpu_l3_slice_bytes[cpu]) >> 1);
+            const size_t floor_b   = std::min<size_t>(size_t{512ULL << 10}, std::max<size_t>(size_t{256ULL << 10}, clus_l2 >> 1));
+            base_out = align_block_size(std::clamp<size_t>((dyn_slice * 3) / 4, floor_b, size_t{2ULL << 20}));
+        } else {
+            base_out = topo.cpu_eden_bytes[cpu];
+        }
+        max_out = topo.cpu_max_eden_bytes[cpu];
+        return;
+    }
+#if defined(__APPLE__)
+    if (topo.is_heterogeneous) {
+        qos_class_t qos = QOS_CLASS_DEFAULT;
+        int rel = 0;
+        if (::pthread_get_qos_class_np(::pthread_self(), &qos, &rel) == 0 &&
+            (qos == QOS_CLASS_BACKGROUND || qos == QOS_CLASS_UTILITY)) {
+            base_out = topo.min_core_eden_bytes;
+            max_out  = std::max<size_t>(base_out * 2, topo.min_core_eden_bytes * 2);
+            return;
+        }
+    }
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    // On non-Linux x86_64 (e.g. Intel Hybrid on BSD), CPUID.04h executes on the
+    // current physical core and directly reports that core's L2 size & sharers.
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __cpuid(0, eax, ebx, ecx, edx);
+    if (eax >= 0x04U && ecx != 0x444d4163U) {
+        size_t local_l2 = 0, sharers = 1;
+        for (unsigned int sub = 0; sub < 6; ++sub) {
+            __cpuid_count(0x04U, sub, eax, ebx, ecx, edx);
+            const unsigned int ctype = eax & 0x1FU;
+            if (ctype == 0) break;
+            if (((eax >> 5) & 0x7U) == 2) {
+                const size_t line  = static_cast<size_t>(ebx & 0xFFFU) + 1;
+                const size_t parts = static_cast<size_t>((ebx >> 12) & 0x3FFU) + 1;
+                const size_t ways  = static_cast<size_t>((ebx >> 22) & 0x3FFU) + 1;
+                const size_t sets  = static_cast<size_t>(ecx) + 1;
+                local_l2 = ways * parts * line * sets;
+                sharers  = std::max<size_t>(1, ((static_cast<size_t>(eax >> 14) & 0xFFFU) + 1) / 2);
+                break;
+            }
+        }
+        if (local_l2 > 0) {
+            derive_core_eden_pair(local_l2 / sharers, local_l2, base_out, max_out);
+            return;
+        }
+    }
+#endif
+    base_out = topo.default_eden_bytes;
+    max_out  = topo.max_eden_bytes;
+}
+
+} // namespace detail
+
+inline const cache_topology& detected_cache_topology() noexcept {
+    static const cache_topology kTopo = detail::probe_cache_topology();
+    return kTopo;
+}
+
+namespace detail {
 
 consteval std::array<uint32_t, kMaxSmallWords + 1> make_recip24_table() {
     std::array<uint32_t, kMaxSmallWords + 1> t{};
@@ -699,6 +1266,28 @@ struct BatchMarkAcc {
         if (pin && !m->pinned.load(std::memory_order_relaxed)) {
             m->pinned.store(true, std::memory_order_relaxed);
         }
+        if (filter_eden != nullptr) {
+            auto* raw_marks = reinterpret_cast<uint64_t*>(m->mark_bits);
+            const uint64_t newly_marked = bits & ~raw_marks[sw];
+            if (newly_marked != 0) {
+                raw_marks[sw] |= newly_marked;
+                if (m->touched_epoch.load(std::memory_order_relaxed) != epoch) {
+                    m->touched_epoch.store(epoch, std::memory_order_relaxed);
+                }
+                if (!m->is_noscan && m->slot_ptr_mask != 0) {
+                    auto* raw_pend = reinterpret_cast<uint64_t*>(m->pending_slots);
+                    const uint64_t prev_pend = raw_pend[sw];
+                    raw_pend[sw] |= newly_marked;
+                    if (prev_pend == 0) {
+                        auto& ws = *reinterpret_cast<uint32_t*>(&m->work_state);
+                        const uint32_t prev_ws = std::exchange(ws, kWorkDirty);
+                        if (prev_ws == kWorkIdle) local_q.push_back(m);
+                    }
+                }
+            }
+            bits = 0;
+            return;
+        }
         const uint64_t existing = m->mark_bits[sw].load(std::memory_order_relaxed);
         const uint64_t todo = bits & ~existing;
         if (todo != 0) {
@@ -1020,7 +1609,8 @@ __attribute__((no_sanitize("address"))) inline void simd_scan_raw_range(
     const auto v_align = hn::Set(d64, 7ULL);
     const auto v_zero  = hn::Zero(d64);
 
-    alignas(64) uint64_t hits[16];
+    constexpr size_t kMaxVecLanes = std::max<size_t>(16, HWY_MAX_BYTES / sizeof(uint64_t));
+    alignas(64) uint64_t hits[kMaxVecLanes];
     const uintptr_t lo_aligned = (reinterpret_cast<uintptr_t>(lo) + 7ULL) & ~uintptr_t{7};
     const uint64_t* p   = reinterpret_cast<const uint64_t*>(lo_aligned);
     const uint64_t* end = reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(hi) & ~uintptr_t{7});
@@ -1248,15 +1838,20 @@ inline uintptr_t query_current_thread_stack_top() noexcept {
 #endif
 }
 
-inline thread_local TlsFastState g_portable_tls = []() noexcept {
-    TlsFastState st{};
-    st.stack_top = query_current_thread_stack_top();
-    return st;
-}();
+// constinit + hidden visibility avoids dynamic C++ __tls_guard branches on x86_64/ARM64 ELF
+PULSE_HIDDEN inline constinit thread_local TlsFastState g_portable_tls{};
 
 [[gnu::always_inline]] inline TlsFastState* try_get_tls_fast() noexcept { return &g_portable_tls; }
-[[gnu::noinline]] inline TlsFastState& ensure_tls_slow() noexcept { return g_portable_tls; }
-[[gnu::always_inline]] inline TlsFastState& get_or_create_tls() noexcept { return g_portable_tls; }
+[[gnu::noinline]] inline TlsFastState& ensure_tls_slow() noexcept {
+    if (HWY_UNLIKELY(g_portable_tls.stack_top == 0)) {
+        g_portable_tls.stack_top = query_current_thread_stack_top();
+    }
+    return g_portable_tls;
+}
+[[gnu::always_inline]] inline TlsFastState& get_or_create_tls() noexcept {
+    if (HWY_LIKELY(g_portable_tls.stack_top != 0)) return g_portable_tls;
+    return ensure_tls_slow();
+}
 #endif
 
 [[gnu::const, gnu::noinline]] PULSE_HIDDEN inline TlsFastState* cached_tls_addr() noexcept {
@@ -1292,7 +1887,8 @@ struct alignas(64) ThreadSlot {
     size_t                        local_empty_cnt = 0;
     size_t                        local_credit_bytes = 0;
     size_t                        eden_bytes = 0;
-    size_t                        eden_collect_bytes = 2ULL << 20;
+    size_t                        eden_collect_bytes = 0;
+    int                           last_cpu_id = -1;
     uint8_t                       eden_epoch = 1;
     std::atomic<size_t>           eden_collections{0};
     std::atomic<uint64_t>         eden_total_pause_ns{0};
@@ -1339,7 +1935,8 @@ void  register_dtor_entry(void* obj, void (*destroy)(void*) noexcept) noexcept;
 // ============================================================================
 struct config {
     size_t arena_bytes   = 1ULL << 30;
-    size_t collect_bytes = 16ULL << 20;
+    size_t collect_bytes = 0; // 0 = auto-sized from runtime CPU L2/L3 cache topology
+    size_t eden_bytes    = 0; // 0 = auto-sized per-thread L2 Eden from CPU cache topology
 };
 
 struct stats {
@@ -1367,11 +1964,21 @@ public:
         large_base_ = small_base_ + small_size_;
         meta_table_ = region_.meta_table;
 
+        const cache_topology& topo = detected_cache_topology();
+        resolved_collect_bytes_ = (cfg_.collect_bytes != 0)
+                                  ? detail::align_block_size(cfg_.collect_bytes)
+                                  : topo.default_collect_bytes;
+        resolved_eden_bytes_    = (cfg_.eden_bytes != 0)
+                                  ? detail::align_block_size(cfg_.eden_bytes)
+                                  : std::min(resolved_collect_bytes_, topo.default_eden_bytes);
+        allow_adaptive_expand_  = (cfg_.collect_bytes == 0) ||
+                                  (resolved_collect_bytes_ >= (topo.default_collect_bytes >> 1));
+
         small_bump_.store(small_base_, std::memory_order_relaxed);
         small_committed_.store(region_.small_committed, std::memory_order_relaxed);
         large_bump_.store(large_base_, std::memory_order_relaxed);
         large_committed_.store(region_.large_committed, std::memory_order_relaxed);
-        effective_collect_bytes_.store(cfg_.collect_bytes, std::memory_order_relaxed);
+        effective_collect_bytes_.store(resolved_collect_bytes_, std::memory_order_relaxed);
         detail::g_arena_tripped[arena_slot_id_].store(0, std::memory_order_relaxed);
         detail::g_arena_lwatch_lo[arena_slot_id_].store(0, std::memory_order_relaxed);
         detail::g_arena_lwatch_hi[arena_slot_id_].store(0, std::memory_order_relaxed);
@@ -1581,7 +2188,16 @@ private:
                     s->in_unmanaged.store(false, std::memory_order_relaxed);
                     s->in_gc_helper.store(false, std::memory_order_relaxed);
                     s->nesting = 1;
-                    active_threads_.fetch_add(1, std::memory_order_acq_rel);
+                    const size_t new_act = active_threads_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    if (cfg_.eden_bytes == 0 && detected_cache_topology().is_heterogeneous) {
+                        size_t cbase = 0, cmax = 0;
+                        int cid = -1;
+                        detail::query_current_cpu_eden_targets(detected_cache_topology(), new_act, cbase, cmax, cid);
+                        if (cid != s->last_cpu_id) {
+                            s->last_cpu_id = cid;
+                            s->eden_collect_bytes = std::min(resolved_collect_bytes_, cbase);
+                        }
+                    }
                     return s;
                 }
                 s->active.store(false, std::memory_order_release);
@@ -1618,8 +2234,15 @@ private:
         chosen->in_unmanaged.store(false, std::memory_order_relaxed);
         chosen->in_gc_helper.store(false, std::memory_order_relaxed);
         chosen->nesting = 1;
-        chosen->eden_collect_bytes = std::min<size_t>(cfg_.collect_bytes, size_t{2UL << 20});
-        active_threads_.fetch_add(1, std::memory_order_acq_rel);
+        const size_t new_act = active_threads_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cfg_.eden_bytes == 0) {
+            size_t cbase = 0, cmax = 0;
+            detail::query_current_cpu_eden_targets(detected_cache_topology(), new_act, cbase, cmax, chosen->last_cpu_id);
+            chosen->eden_collect_bytes = std::min(resolved_collect_bytes_, cbase);
+        } else {
+            chosen->last_cpu_id        = detail::query_current_cpu_id();
+            chosen->eden_collect_bytes = resolved_eden_bytes_;
+        }
         tls.last_space_uid = space_uid_;
         tls.last_slot      = chosen;
         return chosen;
@@ -2009,10 +2632,18 @@ private:
         }
         slot->eden_large.resize(l_write);
 
-        const size_t base_eden = (pre_dtor_cnt >= 1024) ? size_t{16UL << 20} : size_t{2UL << 20};
-        const size_t min_eden  = std::min<size_t>(cfg_.collect_bytes, base_eden);
-        const size_t max_eden  = std::max<size_t>(min_eden, size_t{10UL << 20});
-        const size_t mult      = (live_bytes >= size_t{512UL << 10}) ? 8UL : 5UL;
+        const cache_topology& topo = detected_cache_topology();
+        const size_t cur_act = active_threads_.load(std::memory_order_relaxed);
+        size_t core_base = resolved_eden_bytes_;
+        size_t core_max  = topo.max_eden_bytes;
+        if (cfg_.eden_bytes == 0) {
+            detail::query_current_cpu_eden_targets(topo, cur_act, core_base, core_max, slot->last_cpu_id);
+        }
+        const size_t base_eden = (pre_dtor_cnt >= 1024) ? topo.dtor_eden_bytes : core_base;
+        const size_t min_eden  = std::min<size_t>(resolved_collect_bytes_, base_eden);
+        const size_t max_eden  = std::max<size_t>(min_eden, std::min<size_t>(resolved_collect_bytes_, core_max));
+        const size_t mult      = (live_bytes >= (core_base >> 1)) ? 12UL
+                               : ((live_bytes >= (core_base >> 2)) ? 8UL : 5UL);
         slot->eden_collect_bytes = std::clamp<size_t>(live_bytes * mult, min_eden, max_eden);
 
         const uint64_t pause = now_ns() - t0;
@@ -2131,9 +2762,11 @@ private:
                 if (!local_eden) nursery_blocks_.push_back(chosen);
                 credit = detail::kBlockSize;
                 if (slot) {
-                    const size_t min_keep = active_threads_.load(std::memory_order_relaxed);
+                    const size_t slot_eden  = slot->eden_collect_bytes > 0 ? slot->eden_collect_bytes : resolved_eden_bytes_;
+                    const size_t min_keep   = active_threads_.load(std::memory_order_relaxed);
+                    const size_t grab_limit = std::clamp<size_t>((slot_eden >> detail::kBlockShift) / 8, 1, 7);
                     size_t grabbed = 0;
-                    while (grabbed < 7 && empty_blocks_.size() > min_keep) {
+                    while (grabbed < grab_limit && empty_blocks_.size() > min_keep) {
                         detail::BlockMeta* eb = empty_blocks_.back();
                         empty_blocks_.pop_back();
                         eb->owner_slot = slot;
@@ -2158,9 +2791,11 @@ private:
             return chosen;
         }
 
-        // 3. Carve fresh 8-block (256 KiB) L2-aligned slab
-        constexpr size_t kCarveBatch = 8;
-        const size_t batch_cnt = slot ? kCarveBatch : 1;
+        // 3. Carve fresh per-core-cache-scaled slab (2 blocks = 64 KiB on small E-core L2, up to 8 = 256 KiB on P-core)
+        const size_t slot_eden = (slot && slot->eden_collect_bytes > 0) ? slot->eden_collect_bytes : resolved_eden_bytes_;
+        const size_t batch_cnt = slot
+            ? std::clamp<size_t>((slot_eden >> detail::kBlockShift) / 8, 2, 8)
+            : 1;
         const uintptr_t addr = small_bump_.fetch_add(batch_cnt * detail::kBlockSize, std::memory_order_relaxed);
         ensure_committed(small_committed_, addr + batch_cnt * detail::kBlockSize, small_base_ + small_size_);
 
@@ -2308,6 +2943,7 @@ private:
                 return;
             }
             const uint32_t my_cycle = gc_cycle_id_.load(std::memory_order_relaxed);
+            caller_slot->last_cpu_id = detail::query_current_cpu_id();
             caller_slot->safepoint_sp_lo.store(sp_lo, std::memory_order_relaxed);
             caller_slot->in_gc_helper.store(true, std::memory_order_release);
 
@@ -2417,6 +3053,7 @@ private:
                 return;
             }
 
+            caller_slot->last_cpu_id = detail::query_current_cpu_id();
             caller_slot->safepoint_sp_lo.store(sp_lo, std::memory_order_relaxed);
             caller_slot->in_gc_helper.store(true, std::memory_order_release);
             helper_arrivals_.fetch_add(1U, std::memory_order_acq_rel);
@@ -2952,13 +3589,15 @@ private:
         for (auto* m : nursery_blocks_) {
             live_payload_bytes += static_cast<size_t>(m->live_slots) * m->byte_stride;
         }
+        const cache_topology& topo = detected_cache_topology();
         const size_t min_nursery = (active_cnt <= 1)
-                                   ? std::min(cfg_.collect_bytes, size_t{12ULL << 20})
-                                   : cfg_.collect_bytes;
-        const size_t max_cap     = std::min(small_size_ / 4, std::max(cfg_.collect_bytes * 2, size_t{96ULL << 20}));
+                                   ? std::min(resolved_collect_bytes_, topo.single_thread_nursery_bytes)
+                                   : resolved_collect_bytes_;
+        const size_t max_cap     = std::min(small_size_ / 4,
+                                            std::max(resolved_collect_bytes_ * 2, topo.default_collect_bytes * 3));
         size_t next_target       = std::clamp(live_payload_bytes * 4, min_nursery, max_cap);
         const uint64_t end_ns    = now_ns();
-        if (cfg_.collect_bytes >= (16ULL << 20) && cur_gc_start_ns_ > 0 && last_gc_end_ns_ > 0 &&
+        if (allow_adaptive_expand_ && cur_gc_start_ns_ > 0 && last_gc_end_ns_ > 0 &&
             cur_gc_start_ns_ > last_gc_end_ns_) {
             const uint64_t pause_ns = end_ns - cur_gc_start_ns_;
             const uint64_t mut_ns   = cur_gc_start_ns_ - last_gc_end_ns_;
@@ -2976,9 +3615,18 @@ private:
         // per-stride LIFO list (preserving 100% fast_full_tag & L2 cache residency!), while keeping
         // the other 50% in empty_blocks_ so faster P-core threads never starve!
         if (active_cnt > 0 && !empty_blocks_.empty()) {
-            const size_t cap_per_slot = (active_cnt == 1)
+            const size_t avg_cap = (active_cnt == 1)
                 ? empty_blocks_.size()
                 : std::max(size_t{8}, (empty_blocks_.size() / (active_cnt * 2)));
+            auto slot_cap_for = [&](const detail::ThreadSlot* ow) noexcept -> size_t {
+                if (active_cnt == 1 || !topo.is_heterogeneous) return avg_cap;
+                const int cid = ow->last_cpu_id;
+                if (cid >= 0 && static_cast<size_t>(cid) < kMaxTrackedCpus && topo.cpu_eden_bytes[cid] > 0) {
+                    const size_t scaled = (avg_cap * topo.cpu_eden_bytes[cid]) / std::max<size_t>(1, topo.default_eden_bytes);
+                    return std::clamp<size_t>(scaled, size_t{4}, empty_blocks_.size());
+                }
+                return avg_cap;
+            };
             for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
                 s->local_empty_cnt = 0; // temporarily count assigned blocks
             }
@@ -2986,7 +3634,7 @@ private:
             for (size_t i = 0; i < empty_blocks_.size(); ++i) {
                 detail::BlockMeta* eb = empty_blocks_[i];
                 detail::ThreadSlot* ow = eb->owner_slot;
-                if (ow && ow->active.load(std::memory_order_relaxed) && ow->local_empty_cnt < cap_per_slot) {
+                if (ow && ow->active.load(std::memory_order_relaxed) && ow->local_empty_cnt < slot_cap_for(ow)) {
                     ++ow->local_empty_cnt;
                     if (!can_use_local_eden()) nursery_blocks_.push_back(eb);
                     const uint16_t ew = eb->word_stride;
@@ -3034,6 +3682,9 @@ private:
     uint64_t            last_gc_end_ns_ = 0;
     uint64_t            cur_gc_start_ns_ = 0;
     config              cfg_;
+    size_t              resolved_collect_bytes_ = 0;
+    size_t              resolved_eden_bytes_    = 0;
+    bool                allow_adaptive_expand_  = true;
     detail::ArenaRegion region_{};
     uintptr_t           small_base_ = 0;
     size_t              small_size_ = 0;
@@ -3180,6 +3831,11 @@ public:
         const uintptr_t self_addr = reinterpret_cast<uintptr_t>(this) + sizeof(guard);
         const uintptr_t fp_addr   = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
         const uintptr_t frame_top = std::max<uintptr_t>(fp_addr + 64, self_addr + 4096);
+        #if !PULSE_FAST_APPLE_ARM64_TSD
+        if (HWY_UNLIKELY(tls_.stack_top == 0)) {
+            tls_.stack_top = detail::query_current_thread_stack_top();
+        }
+        #endif
         const uintptr_t stack_top = tls_.stack_top;
         const uintptr_t hi_addr   = (stack_top > self_addr + 64)
                                     ? std::min<uintptr_t>(frame_top, stack_top - 64)

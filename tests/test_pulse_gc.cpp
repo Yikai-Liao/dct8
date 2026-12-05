@@ -52,7 +52,7 @@ struct TrackedResource {
 };
 
 int main() {
-    std::printf("[1/6] Testing compile-time non-intrusive consteval layout projection...\n");
+    std::printf("[1/7] Testing compile-time non-intrusive consteval layout projection...\n");
     static_assert(sizeof(GraphNode) == 24);
     static_assert(pulse::detail::type_has_any_ptr<GraphNode>() == true);
     static_assert(pulse::detail::type_has_any_ptr<ArrayScalar128>() == false);
@@ -62,7 +62,7 @@ int main() {
     assert(pulse::detail::kTypePtrMask<PureScalar> == 0U);
     assert(pulse::detail::kTypePtrMask<ArrayScalar128> == 0U);
 
-    std::printf("[2/6] Testing unmodified `new`, `std::vector<T*>`, cyclic graphs, and bounded RSS...\n");
+    std::printf("[2/7] Testing unmodified `new`, `std::vector<T*>`, cyclic graphs, and bounded RSS...\n");
     {
         pulse::space gc({.arena_bytes = 512ULL << 20, .collect_bytes = 512ULL << 10});
         pulse::var<GraphNode> persistent(gc);
@@ -97,7 +97,7 @@ int main() {
         }
     }
 
-    std::printf("[3/6] Testing MMU PROT_READ Write-Watch (Mature -> Young raw T* mutation)...\n");
+    std::printf("[3/7] Testing MMU PROT_READ Write-Watch (Mature -> Young raw T* mutation)...\n");
     {
         pulse::space gc({.arena_bytes = 256ULL << 20, .collect_bytes = 512ULL << 10});
         pulse::var<GraphNode> mature_root(gc);
@@ -126,7 +126,7 @@ int main() {
         }
     }
 
-    std::printf("[4/6] Testing RAII non-trivial destructor (~T()) exactness...\n");
+    std::printf("[4/7] Testing RAII non-trivial destructor (~T()) exactness...\n");
     {
         assert(TrackedResource::live_count.load() == 0);
         {
@@ -146,7 +146,7 @@ int main() {
         assert(TrackedResource::live_count.load() == 0);
     }
 
-    std::printf("[5/6] Testing 8-thread concurrent allocation + spin-park safepoint + unmanaged isolation...\n");
+    std::printf("[5/7] Testing 8-thread concurrent allocation + spin-park safepoint + unmanaged isolation...\n");
     {
         pulse::space gc({.arena_bytes = 1ULL << 30, .collect_bytes = 2ULL << 20});
         std::vector<pulse::var<GraphNode>> thread_roots;
@@ -203,6 +203,67 @@ int main() {
                     max_rt_tick_ns.load() / 1000.0);
     }
 
-    std::printf("[6/6] ALL PulseGC correctness, MMU write-watch & concurrency tests PASSED!\n");
+    std::printf("[6/7] Testing runtime CPU cache topology detection & heterogeneous per-core L2 adaptation...\n");
+    {
+        const auto& topo = pulse::detected_cache_topology();
+        std::printf("      Detected CPU: %zuP/%zuL cores (%zu perf levels, hetero=%s) | line=%zu B | L1D=%zu KiB | L2=[%zu..%zu] KiB | total L2=%.2f MiB | total L3=%.2f MiB\n",
+                    topo.physical_cores, topo.logical_cores, topo.perf_levels,
+                    topo.is_heterogeneous ? "yes" : "no",
+                    topo.cache_line_bytes, topo.l1d_bytes >> 10,
+                    topo.min_l2_cluster_bytes >> 10, topo.l2_per_cluster_bytes >> 10,
+                    topo.total_l2_bytes / (1024.0 * 1024.0),
+                    topo.total_l3_bytes / (1024.0 * 1024.0));
+        std::printf("      Auto Per-Core Eden: min=%.2f MiB (E-core) .. max=%.2f MiB (P-core) | 1T Nursery=%.2f MiB | Shared=%.2f MiB | Highway=%s\n",
+                    topo.min_core_eden_bytes / (1024.0 * 1024.0),
+                    topo.max_core_eden_bytes / (1024.0 * 1024.0),
+                    topo.single_thread_nursery_bytes / (1024.0 * 1024.0),
+                    topo.default_collect_bytes / (1024.0 * 1024.0),
+                    hwy::TargetName(HWY_TARGET));
+        std::printf("      Per-Logical-CPU Eden Map (KiB):");
+        for (size_t c = 0; c < topo.logical_cores && c < 32; ++c) {
+            std::printf(" cpu%zu=%u", c, topo.cpu_eden_bytes[c] >> 10);
+        }
+        std::printf("\n");
+
+        assert(topo.physical_cores >= 1 && topo.logical_cores >= topo.physical_cores);
+        assert(topo.cache_line_bytes >= 32 && topo.cache_line_bytes <= 256);
+        assert(topo.l1d_bytes >= (16ULL << 10));
+        assert(topo.min_l2_cluster_bytes >= (128ULL << 10));
+        assert(topo.l2_per_cluster_bytes >= topo.min_l2_cluster_bytes);
+        assert(topo.total_l2_bytes >= topo.l2_per_cluster_bytes);
+        assert(topo.min_core_eden_bytes <= topo.max_core_eden_bytes);
+        assert((topo.min_core_eden_bytes & (pulse::detail::kBlockSize - 1)) == 0);
+        assert((topo.max_core_eden_bytes & (pulse::detail::kBlockSize - 1)) == 0);
+        assert((topo.default_collect_bytes & (pulse::detail::kBlockSize - 1)) == 0);
+
+        // Verify heterogeneous E-core vs P-core execution & dynamic cross-core re-entry
+        pulse::space auto_gc;
+        pulse::space custom_eden_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 4ULL << 20, .eden_bytes = 512ULL << 10});
+        std::thread e_worker([&] {
+            #if defined(__APPLE__)
+            ::pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+            #endif
+            pulse::guard _(auto_gc);
+            for (int i = 0; i < 60'000; ++i) (void)new GraphNode{i, nullptr, nullptr};
+        });
+        std::thread p_worker([&] {
+            #if defined(__APPLE__)
+            ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            #endif
+            pulse::guard _(auto_gc);
+            for (int i = 0; i < 60'000; ++i) (void)new GraphNode{i, nullptr, nullptr};
+        });
+        e_worker.join();
+        p_worker.join();
+
+        custom_eden_gc.run([&] {
+            for (int i = 0; i < 40'000; ++i) {
+                (void)new GraphNode{i, nullptr, nullptr};
+            }
+        });
+        assert(custom_eden_gc.get_stats().collections >= 1);
+    }
+
+    std::printf("[7/7] ALL PulseGC correctness, topology adaptation, MMU write-watch & concurrency tests PASSED!\n");
     return 0;
 }

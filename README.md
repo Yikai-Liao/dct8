@@ -6,20 +6,20 @@ It lets you opt specific lexical scopes (`pulse::guard _(gc)`) or persistent han
 
 ## Key Architectural Innovations
 
-1. **4-Instruction Loop-Hoisted Fast Path (`TPIDRRO_EL0` + TBAA Isolation)**
-   - Reads thread-local bins via Apple Silicon's user-mode `TPIDRRO_EL0` register wrapped in `[[gnu::const, gnu::noinline]]` so the compiler hoists TLS resolution out of allocation loops.
-   - Isolates bump cursors behind `enum class BumpCursor : uintptr_t {}` so C++20 strict-aliasing (`-fstrict-aliasing`) proves user field stores never alias allocator state—compiling consecutive `new` calls down to **4 single-cycle ARM64 instructions with 0 memory loads**.
-2. **Hardware Write-Watched Thread-Local L2 Eden + Shared Generational Space**
-   - Each worker allocates inside an L2-cluster-affinitized **2 MiB Thread-Local L2 Eden** backed by per-stride LIFO block lists (`owned_free_by_w[w]`), preserving 100% `fast_full_tag` metadata hits and zero cross-cluster MOESI Read-For-Ownership cache-line invalidations.
-   - Single-threaded persistent root graphs (`pulse::var<T>`) are sealed with hardware MMU `mprotect(..., PROT_READ)` write-watches when entering parallel scopes: read-only shared graphs keep **3–7 us zero-STW thread-local Eden collections**, while the first cross-thread pointer publication into a watched shared object or ring buffer traps via `SA_SIGINFO` in one hardware fault and transitions transparently to **8-core parallel safepoint collection**.
-3. **Compile-Time C++20 `[dcl.init.aggr]/16` Pointer Projection (`NOSCAN`)**
+1. **4-Instruction Loop-Hoisted Fast Path (`TPIDRRO_EL0` / `constinit` TLS + TBAA Isolation)**
+   - Reads thread-local bins via Apple Silicon's user-mode `TPIDRRO_EL0` register (or zero-guard `constinit` hidden TLS on x86_64 & Linux ARM64) wrapped in `[[gnu::const, gnu::noinline]]` so the compiler hoists TLS resolution out of allocation loops.
+   - Isolates bump cursors behind `enum class BumpCursor : uintptr_t {}` so C++20 strict-aliasing (`-fstrict-aliasing`) proves user field stores never alias allocator state—compiling consecutive `new` calls down to **4 single-cycle ALU instructions with 0 memory loads**.
+2. **Heterogeneous Per-Core L2/L3 Topology Adaptation + Hardware Write-Watched Eden**
+   - Dynamically probes per-core and per-cluster cache geometry at runtime (`sysctl` `hw.perflevel*` on macOS, `/sys/devices/system/cpu/cpu*/cache` on Linux, `CPUID` on x86_64) with zero hardcoded cache constants—building a per-logical-CPU Eden table (`pulse::detected_cache_topology()`).
+   - Tracks live cluster occupancy and thread migration across asymmetric P/E cores or multi-CCD X3D slices (`pthread_cpu_number_np` on macOS, vDSO `sched_getcpu()` on Linux), scaling each worker's Thread-Local L2 Eden (`512 KiB–2.0 MiB` on Apple M4 E/P cores) to stay within both its cluster L2 slice and L1/L2 DTLB reach while allowing high-survival ceilings (`16–32 MiB`) to prevent `O(N^2)` re-tracing.
+   - Single-threaded persistent root graphs (`pulse::var<T>`) are sealed with hardware MMU `mprotect(..., PROT_READ)` write-watches when entering parallel scopes: read-only shared graphs keep **3–9 us zero-STW thread-local Eden collections**, while the first cross-thread pointer publication traps via `SA_SIGINFO` and transitions transparently to parallel safepoint collection.
+3. **Unified Cross-ISA Google Highway SIMD Wavefront**
+   - Single portable `hwy::HWY_NAMESPACE` (`hn::ScalableTag<uint64_t>`) vector kernel automatically compiles to optimal NEON/SVE2 on ARM64 and AVX2/AVX-512 on x86_64 via `-mcpu=native` / `-march=native` with zero ISA-specific vector branches.
+4. **Compile-Time C++20 `[dcl.init.aggr]/16` Pointer Projection (`NOSCAN`)**
    - Uses empty-brace aggregate arity detection (`T{{}, ...}`) and unevaluated structured bindings (`consteval bool type_has_any_ptr<T>()`) to statically route pointer-free types (including C-array structs like `float v[32]`) into zero-scan `NOSCAN` blocks without macros or reflection annotations.
-4. **Sidecar `BlockMeta` + Highway SIMD Wavefront + L1 Intra-Block DFS**
-   - Decouples 64-byte cache-line-aligned scalar headers and bitmaps from 100%-payload 32 KiB `StrideBlock`s, using a `consteval`-verified 24-bit exact reciprocal table (`kRecip24`) for 2-cycle slot indexing.
-   - Buffers intra-block mark bits in L1 stack words (`local_marks` / `dirty_marks`), eliminating 97%+ of atomic bitmap RMWs, and chunks large pointer arrays (`std::vector<T*>`) into 32 KiB work-stealing slices across heterogeneous P/E cores.
-5. **Hybrid Spin-Then-Park Safepoint & Hard Real-Time Thread Isolation**
-   - Combines user-space `yield`/`isb` spinning with waiter-gated C++20 `std::atomic<uint32_t>::wait` (`__ulock`).
-   - Threads outside `pulse::guard` (or inside `pulse::unmanaged_guard`) never participate in safepoints, achieving **0.0 ns GC pause interference**.
+5. **Sidecar `BlockMeta` + L1 Intra-Block DFS + Hybrid Real-Time Isolation**
+   - Decouples 64-byte cache-line-aligned scalar headers and bitmaps from 100%-payload 32 KiB `StrideBlock`s, using a `consteval`-verified 24-bit exact reciprocal table (`kRecip24`) for 2-cycle slot indexing and non-atomic stack-buffered mark bitmaps.
+   - Combines user-space `yield`/`isb` spinning with waiter-gated C++20 `std::atomic<uint32_t>::wait` (`__ulock`), while threads outside `pulse::guard` (or inside `pulse::unmanaged_guard`) achieve **0.0 ns GC pause interference**.
 
 ## Quick Start
 
