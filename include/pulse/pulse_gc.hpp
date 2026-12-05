@@ -23,6 +23,8 @@
 // ============================================================================
 #pragma once
 
+#include "lexical_arena.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -4252,78 +4254,8 @@ struct allocator {
     bool operator==(const allocator<U>&) const noexcept { return true; }
 };
 
-// ============================================================================
-// Lexical LIFO Scratch Region (`pulse::lexical_region`)
-// ----------------------------------------------------------------------------
-// Hides per-CPU-topology L2 slab sizing (`detected_cache_topology()`) and
-// nested-frame-safe overflow reclamation behind an O(1) `enter`/`alloc`/`leave`
-// contract for JIT activation frames and escape-analyzed local aggregates.
-// ============================================================================
-class lexical_region {
-    struct TlsState {
-        std::uint8_t* base = nullptr;
-        std::size_t cap = 0;
-        std::size_t off = 0;
-        detail::InternalVec<void*> overflow;
-
-        void init_slow() noexcept {
-            if (base) return;
-            const std::size_t target = std::max<std::size_t>(
-                detected_cache_topology().default_eden_bytes * 2, 2ULL << 20);
-            void* p = ::mmap(nullptr, target, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED) {
-                base = static_cast<std::uint8_t*>(p);
-                cap = target;
-            }
-        }
-
-        ~TlsState() {
-            for (void* p : overflow) std::free(p);
-            if (base && cap) ::munmap(base, cap);
-        }
-    };
-
-    static TlsState& tls() noexcept {
-        thread_local TlsState s;
-        return s;
-    }
-
-public:
-    [[nodiscard]] static std::uint64_t enter() noexcept {
-        TlsState& s = tls();
-        if (HWY_UNLIKELY(!s.base)) s.init_slow();
-        return (static_cast<std::uint64_t>(s.overflow.size()) << 40) |
-               (static_cast<std::uint64_t>(s.off) << 1) | 1ULL;
-    }
-
-    [[nodiscard]] static void* alloc(std::size_t bytes) noexcept {
-        TlsState& s = tls();
-        if (HWY_UNLIKELY(!s.base)) s.init_slow();
-        const std::size_t aligned = ((bytes ? bytes : 16U) + 15U) & ~std::size_t(15U);
-        if (HWY_LIKELY(s.base && s.off + aligned <= s.cap)) {
-            void* p = s.base + s.off;
-            s.off += aligned;
-            return p;
-        }
-        void* ext = nullptr;
-        if (::posix_memalign(&ext, 16, aligned) != 0) return nullptr;
-        s.overflow.push_back(ext);
-        return ext;
-    }
-
-    static void leave(std::uint64_t mark) noexcept {
-        if ((mark & 1ULL) == 0) return;
-        TlsState& s = tls();
-        const std::size_t target_off = static_cast<std::size_t>((mark >> 1) & ((1ULL << 39) - 1ULL));
-        const std::size_t target_ovf = static_cast<std::size_t>(mark >> 40);
-        if (target_off <= s.off) s.off = target_off;
-        while (s.overflow.size() > target_ovf) {
-            std::free(s.overflow.back());
-            s.overflow.pop_back();
-        }
-    }
-};
+// `pulse::lexical_arena` / `pulse::lexical_region` lives in <pulse/lexical_arena.hpp>
+// as a zero-scan virtual-address-isolated substrate usable without the full tracing GC.
 
 } // namespace pulse
 
