@@ -114,8 +114,10 @@ inline constexpr size_t    kTotalPoolBlocks = kGlobalPoolBytes >> kBlockShift;
 inline constexpr size_t    kMaxSmallWords   = 32;          // w = 1..32 (8 B .. 256 B)
 inline constexpr size_t    kMaxSmallSize    = kMaxSmallWords * 8;
 inline constexpr size_t    kSlotWords       = 64;          // 64 * 64 = 4,096 slots max
-inline constexpr size_t    kCommitSlabBytes = 4ULL << 20;  // 4 MiB physical commit quantum
-inline constexpr size_t    kMagCap          = 24;          // 24 blocks = 768 KiB L2-hot magazine
+inline constexpr size_t    kCommitSlabBytes   = 4ULL << 20;  // 4 MiB physical commit quantum
+inline constexpr size_t    kCacheNurseryBytes = 20ULL << 20; // 20 MiB M4 aggregate L2 cache nursery target
+inline constexpr size_t    kMagCap            = 16;          // 16 blocks = 512 KiB max thread magazine
+inline constexpr size_t    kMagRefill         = 4;           // 4 blocks = 128 KiB dynamic L2 refill batch
 
 consteval std::array<uint32_t, kMaxSmallWords + 1> make_recip24_table() {
     std::array<uint32_t, kMaxSmallWords + 1> t{};
@@ -154,9 +156,15 @@ struct ArenaRegion {
     size_t     meta_bytes      = 0;
 };
 
+inline constexpr size_t kMaxArenaIds = 4096;
+
 struct GlobalVaPool {
     uintptr_t                base = 0;
     std::atomic<uint8_t>*    wp_flags = nullptr;
+    std::atomic<uint16_t>*   wp_arena_id = nullptr;
+    std::atomic<uint8_t>     arena_tripped[kMaxArenaIds]{};
+    std::atomic<uintptr_t>   arena_lwatch_lo[kMaxArenaIds]{};
+    std::atomic<uintptr_t>   arena_lwatch_hi[kMaxArenaIds]{};
     struct sigaction         prev_sigbus{};
     struct sigaction         prev_sigsegv{};
     std::atomic<uintptr_t>   cursor{0};
@@ -178,6 +186,11 @@ struct GlobalVaPool {
         if (wf == MAP_FAILED) std::abort();
         wp_flags = static_cast<std::atomic<uint8_t>*>(wf);
 
+        void* wa = ::mmap(nullptr, kTotalPoolBlocks * sizeof(std::atomic<uint16_t>),
+                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (wa == MAP_FAILED) std::abort();
+        wp_arena_id = static_cast<std::atomic<uint16_t>*>(wa);
+
         struct sigaction sa{};
         sa.sa_sigaction = &GlobalVaPool::wp_signal_handler;
         sa.sa_flags     = SA_SIGINFO | SA_RESTART;
@@ -195,9 +208,13 @@ PULSE_HIDDEN inline GlobalVaPool& global_pool() noexcept {
     return pool;
 }
 
-PULSE_HIDDEN inline uintptr_t             g_va_base  = global_pool().base;
-PULSE_HIDDEN inline std::atomic<uint8_t>* g_wp_flags = global_pool().wp_flags;
-PULSE_HIDDEN inline std::atomic<uint64_t> g_next_space_uid{1};
+PULSE_HIDDEN inline uintptr_t              g_va_base       = global_pool().base;
+PULSE_HIDDEN inline std::atomic<uint8_t>*  g_wp_flags      = global_pool().wp_flags;
+PULSE_HIDDEN inline std::atomic<uint16_t>*  g_wp_arena_id     = global_pool().wp_arena_id;
+PULSE_HIDDEN inline std::atomic<uint8_t>*   g_arena_tripped   = global_pool().arena_tripped;
+PULSE_HIDDEN inline std::atomic<uintptr_t>* g_arena_lwatch_lo = global_pool().arena_lwatch_lo;
+PULSE_HIDDEN inline std::atomic<uintptr_t>* g_arena_lwatch_hi = global_pool().arena_lwatch_hi;
+PULSE_HIDDEN inline std::atomic<uint64_t>  g_next_space_uid{1};
 
 inline void GlobalVaPool::wp_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr);
@@ -206,9 +223,24 @@ inline void GlobalVaPool::wp_signal_handler(int sig, siginfo_t* info, void* uctx
         const size_t blk_idx = off >> kBlockShift;
         const uint8_t st = g_wp_flags[blk_idx].load(std::memory_order_acquire);
         if (st == kWpMatureClean || st == kWpMatureDirty) {
+            const uint16_t aid = g_wp_arena_id[blk_idx].load(std::memory_order_relaxed) & (kMaxArenaIds - 1);
             const uintptr_t blk_addr = g_va_base + (blk_idx << kBlockShift);
-            ::mprotect(reinterpret_cast<void*>(blk_addr), kBlockSize, PROT_READ | PROT_WRITE);
-            g_wp_flags[blk_idx].store(kWpMatureDirty, std::memory_order_release);
+            const uintptr_t l_lo = g_arena_lwatch_lo[aid].load(std::memory_order_acquire);
+            const uintptr_t l_hi = g_arena_lwatch_hi[aid].load(std::memory_order_acquire);
+            if (l_lo < l_hi && blk_addr >= l_lo && blk_addr < l_hi) {
+                ::mprotect(reinterpret_cast<void*>(l_lo), l_hi - l_lo, PROT_READ | PROT_WRITE);
+                const size_t b0 = (l_lo - g_va_base) >> kBlockShift;
+                const size_t b1 = (l_hi - g_va_base) >> kBlockShift;
+                for (size_t b = b0; b < b1; ++b) {
+                    g_wp_flags[b].store(kWpMatureDirty, std::memory_order_release);
+                }
+                g_arena_lwatch_lo[aid].store(0, std::memory_order_release);
+                g_arena_lwatch_hi[aid].store(0, std::memory_order_release);
+            } else {
+                ::mprotect(reinterpret_cast<void*>(blk_addr), kBlockSize, PROT_READ | PROT_WRITE);
+                g_wp_flags[blk_idx].store(kWpMatureDirty, std::memory_order_release);
+            }
+            g_arena_tripped[aid].store(1, std::memory_order_release);
             return;
         }
     }
@@ -413,13 +445,11 @@ enum WorkState : uint32_t {
 };
 
 struct alignas(64) BlockMeta {
-    uint64_t              alloc_bits[kSlotWords];
-    std::atomic<uint64_t> mark_bits[kSlotWords];
-    std::atomic<uint64_t> pending_slots[kSlotWords];
-
+    // Hot 64-byte scalar header at offset 0 (prefetched directly by `dst_m`)
     uintptr_t             block_addr    = 0;
     uint64_t              fast_full_tag = 0;
     ThreadSlot*           owner_slot    = nullptr;
+    ThreadSlot*           eden_slot     = nullptr;
     uint32_t              global_idx    = 0;
     uint16_t              word_stride   = 1;
     uint16_t              byte_stride   = 8;
@@ -435,6 +465,10 @@ struct alignas(64) BlockMeta {
     uint8_t               survive_age   = 0;
     uint16_t              live_slots    = 0;
     uint16_t              search_word   = 0;
+
+    alignas(64) uint64_t              alloc_bits[kSlotWords];
+    alignas(64) std::atomic<uint64_t> mark_bits[kSlotWords];
+    alignas(64) std::atomic<uint64_t> pending_slots[kSlotWords];
 };
 
 inline ArenaRegion GlobalVaPool::acquire_arena(size_t bytes) noexcept {
@@ -472,8 +506,6 @@ inline void configure_empty_meta(BlockMeta* m, uintptr_t blk_addr, uint16_t w,
     const uint16_t cap     = static_cast<uint16_t>(kBlockSize / bstride);
     const uint16_t bwords  = static_cast<uint16_t>((cap + 63) >> 6);
 
-    std::memset(m->mark_bits,     0, bwords * sizeof(uint64_t));
-    std::memset(m->pending_slots, 0, bwords * sizeof(uint64_t));
     m->alloc_bits[bwords - 1] = 0;
 
     m->block_addr    = blk_addr;
@@ -558,15 +590,19 @@ HWY_INLINE bool mark_stride_object(BlockMeta* m, uintptr_t addr,
 
 struct alignas(16) LargeHeader {
     size_t                payload_bytes;
+    uintptr_t             alloc_base;
+    size_t                alloc_total;
+    ThreadSlot*           eden_slot;
     std::atomic<uint8_t>  marked_epoch{0};
     std::atomic<uint32_t> work_state{kWorkIdle};
     bool                  is_noscan;
+    bool                  is_write_watched;
 
     uintptr_t payload_addr() const noexcept {
-        return reinterpret_cast<uintptr_t>(this) + 32;
+        return reinterpret_cast<uintptr_t>(this) + 48;
     }
 };
-static_assert(sizeof(LargeHeader) <= 32);
+static_assert(sizeof(LargeHeader) <= 48);
 
 struct DtorEntry {
     void*        obj;
@@ -600,9 +636,10 @@ inline uint16_t simd_sweep_stride_meta(BlockMeta* m) noexcept {
         if (v != 0) marks_raw[i] = 0;
         if (pend_raw[i] != 0) pend_raw[i] = 0;
     }
-    m->live_slots  = live;
-    m->is_recycled = (live > 0);
-    m->search_word = 0;
+    m->fast_full_tag = 0;
+    m->live_slots    = live;
+    m->is_recycled   = (live > 0);
+    m->search_word   = 0;
     m->work_state.store(kWorkIdle, std::memory_order_relaxed);
     return live;
 }
@@ -648,6 +685,74 @@ inline std::pair<uint32_t, uint32_t> find_free_slot_run(BlockMeta* m) noexcept {
     return {cap, cap};
 }
 
+struct BatchMarkAcc {
+    BlockMeta* m     = nullptr;
+    uint32_t   sw    = 0;
+    uint64_t   bits  = 0;
+    ThreadSlot* filter_eden = nullptr;
+    uint8_t     epoch = 0;
+    bool        minor = false;
+    bool        pin   = false;
+
+    HWY_INLINE void flush(InternalVec<BlockMeta*>& local_q) noexcept {
+        if (!m || bits == 0) return;
+        if (pin && !m->pinned.load(std::memory_order_relaxed)) {
+            m->pinned.store(true, std::memory_order_relaxed);
+        }
+        const uint64_t existing = m->mark_bits[sw].load(std::memory_order_relaxed);
+        const uint64_t todo = bits & ~existing;
+        if (todo != 0) {
+            const uint64_t prev = m->mark_bits[sw].fetch_or(todo, std::memory_order_relaxed);
+            const uint64_t newly_marked = todo & ~prev;
+            if (newly_marked != 0) {
+                if (m->touched_epoch.load(std::memory_order_relaxed) != epoch) {
+                    m->touched_epoch.store(epoch, std::memory_order_relaxed);
+                }
+                if (!m->is_noscan && m->slot_ptr_mask != 0) {
+                    const uint64_t prev_pend = m->pending_slots[sw].fetch_or(newly_marked, std::memory_order_release);
+                    if (prev_pend == 0) {
+                        enqueue_block(m, local_q);
+                    }
+                }
+            }
+        }
+        bits = 0;
+    }
+
+    HWY_INLINE void add(BlockMeta* dst_m, uintptr_t addr, InternalVec<BlockMeta*>& local_q) noexcept {
+        if (filter_eden != nullptr && dst_m->eden_slot != filter_eden) {
+            return;
+        }
+        if (minor && g_wp_flags[dst_m->global_idx].load(std::memory_order_relaxed) != kWpNursery) {
+            return;
+        }
+        const uint32_t word_off = static_cast<uint32_t>((addr & (kBlockSize - 1)) >> 3);
+        const uint32_t slot     = static_cast<uint32_t>((static_cast<uint64_t>(word_off) * dst_m->recip24) >> 24);
+        if (slot >= dst_m->capacity) {
+            if (pin && !dst_m->pinned.load(std::memory_order_relaxed)) {
+                dst_m->pinned.store(true, std::memory_order_relaxed);
+            }
+            return;
+        }
+        const uint32_t dsw  = slot >> 6;
+        const uint64_t sbit = 1ULL << (slot & 63);
+        if ((dst_m->alloc_bits[dsw] & sbit) == 0) {
+            if (pin && !dst_m->pinned.load(std::memory_order_relaxed)) {
+                dst_m->pinned.store(true, std::memory_order_relaxed);
+            }
+            return;
+        }
+        if (dst_m == m && dsw == sw) {
+            bits |= sbit;
+            return;
+        }
+        flush(local_q);
+        m    = dst_m;
+        sw   = dsw;
+        bits = sbit;
+    }
+};
+
 inline void simd_scan_stride_wavefront(
     BlockMeta* m,
     BlockMeta* meta_table,
@@ -658,6 +763,7 @@ inline void simd_scan_stride_wavefront(
     uint8_t live_epoch,
     bool minor_gc,
     bool single_worker,
+    ThreadSlot* filter_eden,
     InternalVec<BlockMeta*>& local_q,
     InternalVec<LargeHeader*>& large_hits) noexcept
 {
@@ -674,39 +780,32 @@ inline void simd_scan_stride_wavefront(
         m->touched_epoch.store(live_epoch, std::memory_order_relaxed);
     }
 
+    const uintptr_t combined_span = (large_size > 0) ? ((large_base - small_base) + large_size) : small_size;
     const hn::ScalableTag<uint64_t> d64;
     const size_t N = hn::Lanes(d64);
     const auto v_sbase = hn::Set(d64, static_cast<uint64_t>(small_base));
-    const auto v_ssize = hn::Set(d64, static_cast<uint64_t>(small_size));
-    const auto v_lbase = hn::Set(d64, static_cast<uint64_t>(large_base));
-    const auto v_lsize = hn::Set(d64, static_cast<uint64_t>(large_size));
-    const auto v_align = hn::Set(d64, 7ULL);
-    const auto v_zero  = hn::Zero(d64);
+    const auto v_cspan = hn::Set(d64, static_cast<uint64_t>(combined_span));
 
     const uint32_t full_w_mask = (wstride >= 32) ? ~0U : ((1U << wstride) - 1U);
     const bool use_simd_obj    = (wstride >= 8) && (pmask_tmpl == full_w_mask);
 
     alignas(64) uint64_t ext_ptrs[32];
-    alignas(64) uint64_t simd_hits[16];
+    uint64_t local_marks[kSlotWords];
+    uint64_t dirty_marks[kSlotWords];
     uint16_t intra_stack[4096];
+    const bool pow2_w4 = (wstride == 4);
 
     auto push_intra = [&](uint64_t val, size_t& intra_sp) noexcept {
-        const uint32_t woff  = static_cast<uint32_t>((val & (kBlockSize - 1)) >> 3);
-        const uint32_t dslot = static_cast<uint32_t>((static_cast<uint64_t>(woff) * recip) >> 24);
+        const uint32_t dslot = pow2_w4
+            ? static_cast<uint32_t>((val & (kBlockSize - 1)) >> 5)
+            : static_cast<uint32_t>((static_cast<uint64_t>((val & (kBlockSize - 1)) >> 3) * recip) >> 24);
         if (dslot < cap) {
             const uint32_t dsw  = dslot >> 6;
             const uint64_t dbit = 1ULL << (dslot & 63);
-            if ((m->alloc_bits[dsw] & dbit) != 0) {
-                if (single_worker) {
-                    if ((raw_marks[dsw] & dbit) == 0) {
-                        raw_marks[dsw] |= dbit;
-                        intra_stack[intra_sp++] = static_cast<uint16_t>(dslot);
-                    }
-                } else if ((m->mark_bits[dsw].load(std::memory_order_relaxed) & dbit) == 0) {
-                    if ((m->mark_bits[dsw].fetch_or(dbit, std::memory_order_relaxed) & dbit) == 0) {
-                        intra_stack[intra_sp++] = static_cast<uint16_t>(dslot);
-                    }
-                }
+            if ((local_marks[dsw] & dbit) == 0 && (m->alloc_bits[dsw] & dbit) != 0) {
+                local_marks[dsw] |= dbit;
+                dirty_marks[dsw] |= dbit;
+                intra_stack[intra_sp++] = static_cast<uint16_t>(dslot);
             }
         }
     };
@@ -714,16 +813,33 @@ inline void simd_scan_stride_wavefront(
     auto flush_ext = [&](size_t& ext_cnt) noexcept {
         for (size_t i = 0; i < ext_cnt; ++i) {
             BlockMeta* dst_m = &meta_table[(ext_ptrs[i] - small_base) >> kBlockShift];
+            if (filter_eden != nullptr && dst_m->eden_slot != filter_eden) continue;
             __builtin_prefetch(dst_m, 1, 1);
             __builtin_prefetch(reinterpret_cast<const void*>(ext_ptrs[i] & ~uintptr_t{63}), 0, 1);
         }
+        BatchMarkAcc acc{nullptr, 0, 0, filter_eden, live_epoch, minor_gc, false};
         for (size_t i = 0; i < ext_cnt; ++i) {
             BlockMeta* dst_m = &meta_table[(ext_ptrs[i] - small_base) >> kBlockShift];
-            if (mark_stride_object(dst_m, ext_ptrs[i], live_epoch, minor_gc)) {
-                enqueue_block(dst_m, local_q);
-            }
+            acc.add(dst_m, ext_ptrs[i], local_q);
         }
+        acc.flush(local_q);
         ext_cnt = 0;
+    };
+
+    auto inspect_word = [&](uint64_t val, size_t& intra_sp, size_t& ext_cnt) noexcept {
+        if (HWY_LIKELY((val - small_base) >= combined_span)) return;
+        if (HWY_LIKELY((val ^ blk_addr) < kBlockSize)) {
+            if ((val & 7ULL) == 0) push_intra(val, intra_sp);
+            return;
+        }
+        if ((val - small_base) < small_size) {
+            if ((val & 7ULL) == 0) {
+                ext_ptrs[ext_cnt++] = val;
+                if (ext_cnt == 32) flush_ext(ext_cnt);
+            }
+        } else if (HWY_UNLIKELY(large_size > 0 && (val - large_base) < large_size)) {
+            large_hits.push_back(reinterpret_cast<LargeHeader*>(val));
+        }
     };
 
     for (;;) {
@@ -733,10 +849,13 @@ inline void simd_scan_stride_wavefront(
         size_t ext_cnt  = 0;
 
         for (size_t sw = 0; sw < M; ++sw) {
+            local_marks[sw] = single_worker ? raw_marks[sw] : m->mark_bits[sw].load(std::memory_order_relaxed);
+            dirty_marks[sw] = 0ULL;
             if (m->pending_slots[sw].load(std::memory_order_relaxed) == 0) continue;
             uint64_t smask = single_worker
                 ? std::exchange(reinterpret_cast<uint64_t*>(m->pending_slots)[sw], 0ULL)
                 : m->pending_slots[sw].exchange(0, std::memory_order_acquire);
+            local_marks[sw] |= smask;
             while (smask != 0) {
                 const size_t sbit = std::countr_zero(smask);
                 smask &= (smask - 1ULL);
@@ -749,43 +868,52 @@ inline void simd_scan_stride_wavefront(
                 const uint32_t cur_slot = intra_stack[--intra_sp];
                 const uint64_t* obj_w   = payload_words + cur_slot * wstride;
                 size_t f = 0;
-                for (; f + N <= wstride; f += N) {
-                    const auto v_cand = hn::LoadU(d64, obj_w + f);
-                    const auto in_large = hn::Lt(hn::Sub(v_cand, v_lbase), v_lsize);
-                    if (HWY_UNLIKELY(!hn::AllFalse(d64, in_large))) {
-                        const size_t lcnt = hn::CompressStore(v_cand, in_large, d64, simd_hits);
-                        for (size_t i = 0; i < lcnt; ++i) {
-                            large_hits.push_back(reinterpret_cast<LargeHeader*>(simd_hits[i]));
-                        }
-                    }
-                    const auto in_small = hn::And(hn::Lt(hn::Sub(v_cand, v_sbase), v_ssize),
-                                                  hn::Eq(hn::And(v_cand, v_align), v_zero));
-                    if (!hn::AllFalse(d64, in_small)) {
-                        const size_t vcnt = hn::CompressStore(v_cand, in_small, d64, simd_hits);
-                        for (size_t i = 0; i < vcnt; ++i) {
-                            const uint64_t val = simd_hits[i];
-                            if ((val ^ blk_addr) < kBlockSize) {
-                                push_intra(val, intra_sp);
-                            } else {
-                                ext_ptrs[ext_cnt++] = val;
-                                if (ext_cnt == 32) flush_ext(ext_cnt);
-                            }
+                for (; f + 4 * N <= wstride; f += 4 * N) {
+                    const auto v0 = hn::LoadU(d64, obj_w + f);
+                    const auto v1 = hn::LoadU(d64, obj_w + f + N);
+                    const auto v2 = hn::LoadU(d64, obj_w + f + 2 * N);
+                    const auto v3 = hn::LoadU(d64, obj_w + f + 3 * N);
+                    const auto m0 = hn::Lt(hn::Sub(v0, v_sbase), v_cspan);
+                    const auto m1 = hn::Lt(hn::Sub(v1, v_sbase), v_cspan);
+                    const auto m2 = hn::Lt(hn::Sub(v2, v_sbase), v_cspan);
+                    const auto m3 = hn::Lt(hn::Sub(v3, v_sbase), v_cspan);
+                    const auto any = hn::Or(hn::Or(m0, m1), hn::Or(m2, m3));
+                    if (HWY_UNLIKELY(!hn::AllFalse(d64, any))) {
+                        for (size_t k = 0; k < 4 * N; ++k) {
+                            inspect_word(obj_w[f + k], intra_sp, ext_cnt);
                         }
                     }
                 }
                 for (; f < wstride; ++f) {
-                    const uint64_t val = obj_w[f];
-                    if ((val - small_base) < small_size) {
-                        if ((val & 7ULL) != 0) continue;
-                        if ((val ^ blk_addr) < kBlockSize) push_intra(val, intra_sp);
-                        else {
-                            ext_ptrs[ext_cnt++] = val;
-                            if (ext_cnt == 32) flush_ext(ext_cnt);
-                        }
-                    } else if (HWY_UNLIKELY((val - large_base) < large_size)) {
-                        large_hits.push_back(reinterpret_cast<LargeHeader*>(val));
-                    }
+                    inspect_word(obj_w[f], intra_sp, ext_cnt);
                 }
+            }
+        } else if (wstride == 4 && pmask_tmpl == 0xFU) {
+            while (intra_sp > 0) {
+                const uint32_t cur_slot = intra_stack[--intra_sp];
+                const uint64_t* obj_w   = payload_words + (static_cast<size_t>(cur_slot) << 2);
+                const uint64_t w0 = obj_w[0], w1 = obj_w[1], w2 = obj_w[2], w3 = obj_w[3];
+                inspect_word(w0, intra_sp, ext_cnt);
+                inspect_word(w1, intra_sp, ext_cnt);
+                inspect_word(w2, intra_sp, ext_cnt);
+                inspect_word(w3, intra_sp, ext_cnt);
+            }
+        } else if (wstride == 3 && pmask_tmpl == 0x7U) {
+            while (intra_sp > 0) {
+                const uint32_t cur_slot = intra_stack[--intra_sp];
+                const uint64_t* obj_w   = payload_words + static_cast<size_t>(cur_slot) * 3;
+                const uint64_t w0 = obj_w[0], w1 = obj_w[1], w2 = obj_w[2];
+                inspect_word(w0, intra_sp, ext_cnt);
+                inspect_word(w1, intra_sp, ext_cnt);
+                inspect_word(w2, intra_sp, ext_cnt);
+            }
+        } else if (wstride == 2 && pmask_tmpl == 0x3U) {
+            while (intra_sp > 0) {
+                const uint32_t cur_slot = intra_stack[--intra_sp];
+                const uint64_t* obj_w   = payload_words + (static_cast<size_t>(cur_slot) << 1);
+                const uint64_t w0 = obj_w[0], w1 = obj_w[1];
+                inspect_word(w0, intra_sp, ext_cnt);
+                inspect_word(w1, intra_sp, ext_cnt);
             }
         } else {
             while (intra_sp > 0) {
@@ -795,22 +923,22 @@ inline void simd_scan_stride_wavefront(
                 while (pm != 0) {
                     const uint32_t f = std::countr_zero(pm);
                     pm &= (pm - 1U);
-                    const uint64_t val = obj_w[f];
-                    if ((val - small_base) < small_size) {
-                        if ((val & 7ULL) != 0) continue;
-                        if ((val ^ blk_addr) < kBlockSize) {
-                            push_intra(val, intra_sp);
-                        } else {
-                            ext_ptrs[ext_cnt++] = val;
-                            if (ext_cnt == 32) flush_ext(ext_cnt);
-                        }
-                    } else if (HWY_UNLIKELY((val - large_base) < large_size)) {
-                        large_hits.push_back(reinterpret_cast<LargeHeader*>(val));
-                    }
+                    inspect_word(obj_w[f], intra_sp, ext_cnt);
                 }
             }
         }
         if (ext_cnt > 0) flush_ext(ext_cnt);
+        if (single_worker) {
+            for (size_t sw = 0; sw < M; ++sw) {
+                if (dirty_marks[sw] != 0) raw_marks[sw] |= dirty_marks[sw];
+            }
+        } else {
+            for (size_t sw = 0; sw < M; ++sw) {
+                if (dirty_marks[sw] != 0) {
+                    m->mark_bits[sw].fetch_or(dirty_marks[sw], std::memory_order_relaxed);
+                }
+            }
+        }
 
         uint32_t expected = kWorkRunning;
         if (m->work_state.compare_exchange_strong(
@@ -837,6 +965,7 @@ inline bool simd_scan_dirty_mature_block(
     const size_t wstride      = m->word_stride;
     const uint32_t pmask_tmpl = m->slot_ptr_mask;
     bool has_young_ptr        = false;
+    BatchMarkAcc acc{nullptr, 0, 0, nullptr, live_epoch, true, false};
 
     for (size_t sw = 0; sw < M; ++sw) {
         uint64_t amask = m->alloc_bits[sw];
@@ -854,16 +983,15 @@ inline bool simd_scan_dirty_mature_block(
                     BlockMeta* dst_m = &meta_table[(target - small_base) >> kBlockShift];
                     if (g_wp_flags[dst_m->global_idx].load(std::memory_order_relaxed) == kWpNursery) {
                         has_young_ptr = true;
-                        if (mark_stride_object(dst_m, target, live_epoch, /*minor_gc=*/true)) {
-                            enqueue_block(dst_m, local_q);
-                        }
+                        acc.add(dst_m, target, local_q);
                     }
-                } else if (HWY_UNLIKELY((target - large_base) < large_size)) {
+                } else if (HWY_UNLIKELY(large_size > 0 && (target - large_base) < large_size)) {
                     large_hits.push_back(reinterpret_cast<LargeHeader*>(target));
                 }
             }
         }
     }
+    acc.flush(local_q);
     return has_young_ptr;
 }
 
@@ -878,16 +1006,17 @@ __attribute__((no_sanitize("address"))) inline void simd_scan_raw_range(
     uint8_t live_epoch,
     bool minor_gc,
     bool pin_blocks,
+    ThreadSlot* filter_eden,
     InternalVec<BlockMeta*>& local_q,
     InternalVec<LargeHeader*>& large_hits) noexcept
 {
     if (!lo || !hi || lo >= hi) return;
+    const uintptr_t combined_span = (large_size > 0) ? ((large_base - small_base) + large_size) : small_size;
     const hn::ScalableTag<uint64_t> d64;
     const size_t N = hn::Lanes(d64);
     const auto v_sbase = hn::Set(d64, static_cast<uint64_t>(small_base));
+    const auto v_cspan = hn::Set(d64, static_cast<uint64_t>(combined_span));
     const auto v_ssize = hn::Set(d64, static_cast<uint64_t>(small_size));
-    const auto v_lbase = hn::Set(d64, static_cast<uint64_t>(large_base));
-    const auto v_lsize = hn::Set(d64, static_cast<uint64_t>(large_size));
     const auto v_align = hn::Set(d64, 7ULL);
     const auto v_zero  = hn::Zero(d64);
 
@@ -896,44 +1025,60 @@ __attribute__((no_sanitize("address"))) inline void simd_scan_raw_range(
     const uint64_t* p   = reinterpret_cast<const uint64_t*>(lo_aligned);
     const uint64_t* end = reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(hi) & ~uintptr_t{7});
 
-    for (; p + N <= end; p += N) {
-        const auto v_cand = hn::LoadU(d64, p);
-        const auto in_large = hn::Lt(hn::Sub(v_cand, v_lbase), v_lsize);
-        if (HWY_UNLIKELY(!hn::AllFalse(d64, in_large))) {
-            const size_t lcnt = hn::CompressStore(v_cand, in_large, d64, hits);
-            for (size_t i = 0; i < lcnt; ++i) {
-                large_hits.push_back(reinterpret_cast<LargeHeader*>(hits[i]));
-            }
-        }
+    BatchMarkAcc acc{nullptr, 0, 0, filter_eden, live_epoch, minor_gc, pin_blocks};
+
+    auto process_vec = [&](const auto& v_cand) noexcept {
         const auto valid = hn::And(hn::Lt(hn::Sub(v_cand, v_sbase), v_ssize),
                                    hn::Eq(hn::And(v_cand, v_align), v_zero));
         if (!hn::AllFalse(d64, valid)) {
             const size_t cnt = hn::CompressStore(v_cand, valid, d64, hits);
             for (size_t i = 0; i < cnt; ++i) {
                 BlockMeta* dst_m = &meta_table[(hits[i] - small_base) >> kBlockShift];
-                if (pin_blocks && !dst_m->pinned.load(std::memory_order_relaxed)) {
-                    dst_m->pinned.store(true, std::memory_order_relaxed);
-                }
-                if (mark_stride_object(dst_m, hits[i], live_epoch, minor_gc)) {
-                    enqueue_block(dst_m, local_q);
+                acc.add(dst_m, hits[i], local_q);
+            }
+        }
+        if (HWY_UNLIKELY(large_size > 0)) {
+            const auto v_lbase = hn::Set(d64, static_cast<uint64_t>(large_base));
+            const auto v_lsize = hn::Set(d64, static_cast<uint64_t>(large_size));
+            const auto in_large = hn::Lt(hn::Sub(v_cand, v_lbase), v_lsize);
+            if (HWY_UNLIKELY(!hn::AllFalse(d64, in_large))) {
+                const size_t lcnt = hn::CompressStore(v_cand, in_large, d64, hits);
+                for (size_t i = 0; i < lcnt; ++i) {
+                    large_hits.push_back(reinterpret_cast<LargeHeader*>(hits[i]));
                 }
             }
+        }
+    };
+
+    for (; p + 4 * N <= end; p += 4 * N) {
+        const auto v0 = hn::LoadU(d64, p);
+        const auto v1 = hn::LoadU(d64, p + N);
+        const auto v2 = hn::LoadU(d64, p + 2 * N);
+        const auto v3 = hn::LoadU(d64, p + 3 * N);
+        const auto m0 = hn::Lt(hn::Sub(v0, v_sbase), v_cspan);
+        const auto m1 = hn::Lt(hn::Sub(v1, v_sbase), v_cspan);
+        const auto m2 = hn::Lt(hn::Sub(v2, v_sbase), v_cspan);
+        const auto m3 = hn::Lt(hn::Sub(v3, v_sbase), v_cspan);
+        const auto any = hn::Or(hn::Or(m0, m1), hn::Or(m2, m3));
+        if (!hn::AllFalse(d64, any)) {
+            process_vec(v0);
+            process_vec(v1);
+            process_vec(v2);
+            process_vec(v3);
         }
     }
     for (; p < end; ++p) {
         const uint64_t cand = *p;
-        if (HWY_UNLIKELY((cand - large_base) < large_size)) {
+        if ((cand - small_base) < small_size) {
+            if ((cand & 7ULL) == 0) {
+                BlockMeta* dst_m = &meta_table[(cand - small_base) >> kBlockShift];
+                acc.add(dst_m, cand, local_q);
+            }
+        } else if (HWY_UNLIKELY(large_size > 0 && (cand - large_base) < large_size)) {
             large_hits.push_back(reinterpret_cast<LargeHeader*>(cand));
-        } else if ((cand - small_base) < small_size && (cand & 7ULL) == 0) {
-            BlockMeta* dst_m = &meta_table[(cand - small_base) >> kBlockShift];
-            if (pin_blocks && !dst_m->pinned.load(std::memory_order_relaxed)) {
-                dst_m->pinned.store(true, std::memory_order_relaxed);
-            }
-            if (mark_stride_object(dst_m, cand, live_epoch, minor_gc)) {
-                enqueue_block(dst_m, local_q);
-            }
         }
     }
+    acc.flush(local_q);
 }
 
 // ----------------------------------------------------------------------------
@@ -1145,7 +1290,38 @@ struct alignas(64) ThreadSlot {
     std::unique_ptr<SavedBins>    nested_saved{};
     BlockMeta*                    local_empty[kMagCap]{};
     size_t                        local_empty_cnt = 0;
+    size_t                        local_credit_bytes = 0;
+    size_t                        eden_bytes = 0;
+    size_t                        eden_collect_bytes = 2ULL << 20;
+    uint8_t                       eden_epoch = 1;
+    std::atomic<size_t>           eden_collections{0};
+    std::atomic<uint64_t>         eden_total_pause_ns{0};
+    std::atomic<uint64_t>         eden_max_pause_ns{0};
+    std::atomic<uint64_t>         eden_last_pause_ns{0};
+    InternalVec<BlockMeta*>       eden_blocks;
+    InternalVec<LargeHeader*>     eden_large;
+    InternalVec<BlockMeta*>       eden_mark_q;
+    InternalVec<LargeHeader*>     eden_large_hits;
+    InternalVec<LargeHeader*>     eden_large_q;
+    InternalVec<BlockMeta*>       eden_rec_scan[kMaxSmallWords + 1];
+    InternalVec<BlockMeta*>       eden_rec_noscan[kMaxSmallWords + 1];
+    InternalVec<BlockMeta*>       owned_free_by_w[kMaxSmallWords + 1];
+    InternalVec<BlockMeta*>       owned_free_any;
     InternalVec<DtorEntry>        local_dtors;
+
+    void clear_owned_free() noexcept {
+        local_empty_cnt = 0;
+        local_credit_bytes = 0;
+        eden_bytes = 0;
+        eden_blocks.clear();
+        eden_large.clear();
+        owned_free_any.clear();
+        for (size_t w = 1; w <= kMaxSmallWords; ++w) {
+            owned_free_by_w[w].clear();
+            eden_rec_scan[w].clear();
+            eden_rec_noscan[w].clear();
+        }
+    }
 };
 
 uintptr_t refill_stride_bin(TlsFastState& tls, space* sp, ThreadSlot* slot,
@@ -1196,6 +1372,9 @@ public:
         large_bump_.store(large_base_, std::memory_order_relaxed);
         large_committed_.store(region_.large_committed, std::memory_order_relaxed);
         effective_collect_bytes_.store(cfg_.collect_bytes, std::memory_order_relaxed);
+        detail::g_arena_tripped[arena_slot_id_].store(0, std::memory_order_relaxed);
+        detail::g_arena_lwatch_lo[arena_slot_id_].store(0, std::memory_order_relaxed);
+        detail::g_arena_lwatch_hi[arena_slot_id_].store(0, std::memory_order_relaxed);
     }
 
     ~space() {
@@ -1238,6 +1417,16 @@ public:
     stats get_stats() const noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
         stats st = stats_;
+        for (auto* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
+            const size_t ec = s->eden_collections.load(std::memory_order_relaxed);
+            if (ec > 0) {
+                st.collections       += ec;
+                st.minor_collections += ec;
+                st.total_pause_ns    += s->eden_total_pause_ns.load(std::memory_order_relaxed);
+                st.last_pause_ns      = std::max(st.last_pause_ns, s->eden_last_pause_ns.load(std::memory_order_relaxed));
+                st.max_pause_ns       = std::max(st.max_pause_ns, s->eden_max_pause_ns.load(std::memory_order_relaxed));
+            }
+        }
         st.committed_bytes =
             (small_bump_.load(std::memory_order_relaxed) - small_base_) +
             (large_bump_.load(std::memory_order_relaxed) - large_base_);
@@ -1293,6 +1482,21 @@ private:
         }
         batch_mprotect_blocks(clean_list, PROT_READ | PROT_WRITE, detail::kWpNursery);
         mature_blocks_.clear();
+
+        for (auto* lh : large_objects_) {
+            if (lh->is_write_watched) {
+                const size_t b0 = detail::global_block_index(lh->alloc_base);
+                const size_t nb = lh->alloc_total >> detail::kBlockShift;
+                for (size_t k = 0; k < nb; ++k) {
+                    detail::g_wp_flags[b0 + k].store(detail::kWpNursery, std::memory_order_relaxed);
+                }
+                ::mprotect(reinterpret_cast<void*>(lh->alloc_base), lh->alloc_total, PROT_READ | PROT_WRITE);
+                lh->is_write_watched = false;
+            }
+        }
+        detail::g_arena_tripped[arena_slot_id_].store(0, std::memory_order_relaxed);
+        detail::g_arena_lwatch_lo[arena_slot_id_].store(0, std::memory_order_relaxed);
+        detail::g_arena_lwatch_hi[arena_slot_id_].store(0, std::memory_order_relaxed);
     }
 
     static void save_nested_tls(detail::TlsFastState& tls, detail::ThreadSlot* slot) {
@@ -1324,9 +1528,31 @@ private:
         tls.dirty_noscan  = s.dirty_noscan;
     }
 
+    HWY_INLINE bool can_use_local_eden() const noexcept {
+        return !shared_roots_dirty_.load(std::memory_order_acquire) &&
+               !needs_root_seal_.load(std::memory_order_acquire) &&
+               detail::g_arena_tripped[arena_slot_id_].load(std::memory_order_acquire) == 0;
+    }
+
+    void note_root_mutation(uintptr_t ptr_val) noexcept {
+        if (ptr_val == 0) return;
+        if (active_threads_.load(std::memory_order_acquire) > 1) {
+            shared_roots_dirty_.store(true, std::memory_order_release);
+        } else {
+            needs_root_seal_.store(true, std::memory_order_release);
+        }
+    }
+
     uintptr_t* alloc_root_slot(uintptr_t init_val) {
         std::lock_guard<std::mutex> lk(mtx_);
         has_persistent_roots_.store(true, std::memory_order_relaxed);
+        if (init_val != 0) {
+            if (active_threads_.load(std::memory_order_relaxed) > 1) {
+                shared_roots_dirty_.store(true, std::memory_order_release);
+            } else {
+                needs_root_seal_.store(true, std::memory_order_release);
+            }
+        }
         if (root_slabs_.empty() || root_slab_pos_ >= 4096) {
             auto* slab = static_cast<uintptr_t*>(std::calloc(4096, sizeof(uintptr_t)));
             if (!slab) std::abort();
@@ -1392,10 +1618,120 @@ private:
         chosen->in_unmanaged.store(false, std::memory_order_relaxed);
         chosen->in_gc_helper.store(false, std::memory_order_relaxed);
         chosen->nesting = 1;
+        chosen->eden_collect_bytes = std::min<size_t>(cfg_.collect_bytes, size_t{2UL << 20});
         active_threads_.fetch_add(1, std::memory_order_acq_rel);
         tls.last_space_uid = space_uid_;
         tls.last_slot      = chosen;
         return chosen;
+    }
+
+    void drain_slot_eden_to_global_locked(detail::ThreadSlot* s) noexcept {
+        s->local_credit_bytes = 0;
+        s->eden_bytes = 0;
+        for (auto* m : s->eden_blocks) {
+            m->eden_slot = nullptr;
+            m->touched_epoch.store(0, std::memory_order_relaxed);
+            if (m->capacity == 0) empty_blocks_.push_back(m);
+            else nursery_blocks_.push_back(m);
+        }
+        s->eden_blocks.clear();
+        for (size_t w = 1; w <= detail::kMaxSmallWords; ++w) {
+            s->eden_rec_scan[w].clear();
+            s->eden_rec_noscan[w].clear();
+        }
+        for (auto* lh : s->eden_large) {
+            lh->eden_slot = nullptr;
+            lh->marked_epoch.store(0, std::memory_order_relaxed);
+            large_objects_.push_back(lh);
+        }
+        s->eden_large.clear();
+        while (s->local_empty_cnt > 0) {
+            detail::BlockMeta* m = s->local_empty[--s->local_empty_cnt];
+            m->eden_slot = nullptr;
+            m->capacity = 0;
+            empty_blocks_.push_back(m);
+        }
+        for (auto* m : s->owned_free_any) {
+            m->eden_slot = nullptr;
+            m->capacity = 0;
+            empty_blocks_.push_back(m);
+        }
+        s->owned_free_any.clear();
+        for (size_t w = 1; w <= detail::kMaxSmallWords; ++w) {
+            for (auto* m : s->owned_free_by_w[w]) {
+                m->eden_slot = nullptr;
+                m->capacity = 0;
+                empty_blocks_.push_back(m);
+            }
+            s->owned_free_by_w[w].clear();
+        }
+    }
+
+    void seal_shared_roots_locked() noexcept {
+        prep_parallel_collection_locked(1, /*force_major=*/true);
+        run_parallel_mark_worker(0, 1);
+        run_dtors_before_sweep_locked();
+        run_parallel_sweep_worker();
+        finish_parallel_collection_locked();
+
+        std::lock_guard<std::mutex> blk_lk(block_mtx_);
+        for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
+            drain_slot_eden_to_global_locked(s);
+        }
+        detail::InternalVec<detail::BlockMeta*> to_prot;
+        for (auto* m : nursery_blocks_) {
+            if (m->capacity > 0 && m->live_slots > 0) {
+                m->eden_slot = nullptr;
+                mature_blocks_.push_back(m);
+                if (!m->is_noscan && m->slot_ptr_mask != 0) {
+                    detail::g_wp_arena_id[m->global_idx].store(arena_slot_id_, std::memory_order_relaxed);
+                    to_prot.push_back(m);
+                } else {
+                    detail::g_wp_flags[m->global_idx].store(detail::kWpMatureNoScan, std::memory_order_relaxed);
+                }
+            } else {
+                m->capacity = 0;
+                empty_blocks_.push_back(m);
+            }
+        }
+        nursery_blocks_.clear();
+        for (size_t w = 1; w <= detail::kMaxSmallWords; ++w) {
+            recyclable_scan_[w].clear();
+            recyclable_noscan_[w].clear();
+        }
+        for (auto* m : mature_blocks_) {
+            m->eden_slot = nullptr;
+            if (!m->is_noscan && m->slot_ptr_mask != 0 &&
+                detail::g_wp_flags[m->global_idx].load(std::memory_order_relaxed) != detail::kWpMatureClean) {
+                detail::g_wp_arena_id[m->global_idx].store(arena_slot_id_, std::memory_order_relaxed);
+                to_prot.push_back(m);
+            }
+        }
+        batch_mprotect_blocks(to_prot, PROT_READ, detail::kWpMatureClean);
+
+        uintptr_t lw_lo = ~uintptr_t{0};
+        uintptr_t lw_hi = 0;
+        for (auto* lh : large_objects_) {
+            lh->eden_slot = nullptr;
+            if (!lh->is_noscan && !lh->is_write_watched) {
+                lw_lo = std::min(lw_lo, lh->alloc_base);
+                lw_hi = std::max(lw_hi, lh->alloc_base + lh->alloc_total);
+                const size_t b0 = detail::global_block_index(lh->alloc_base);
+                const size_t nb = lh->alloc_total >> detail::kBlockShift;
+                for (size_t k = 0; k < nb; ++k) {
+                    detail::g_wp_arena_id[b0 + k].store(arena_slot_id_, std::memory_order_relaxed);
+                    detail::g_wp_flags[b0 + k].store(detail::kWpMatureClean, std::memory_order_release);
+                }
+                ::mprotect(reinterpret_cast<void*>(lh->alloc_base), lh->alloc_total, PROT_READ);
+                lh->is_write_watched = true;
+            }
+        }
+        if (lw_lo < lw_hi) {
+            detail::g_arena_lwatch_lo[arena_slot_id_].store(lw_lo, std::memory_order_release);
+            detail::g_arena_lwatch_hi[arena_slot_id_].store(lw_hi, std::memory_order_release);
+        }
+        needs_root_seal_.store(false, std::memory_order_release);
+        gc_requested_.store(false, std::memory_order_release);
     }
 
     void release_thread_slot(detail::TlsFastState& tls, detail::ThreadSlot* slot, uintptr_t escaped_ptr) noexcept {
@@ -1404,6 +1740,7 @@ private:
 
         if (HWY_UNLIKELY(escaped_ptr != 0)) {
             has_persistent_roots_.store(true, std::memory_order_release);
+            shared_roots_dirty_.store(true, std::memory_order_release);
         }
 
         std::unique_lock<std::mutex> lk(mtx_);
@@ -1416,21 +1753,21 @@ private:
             global_dtors_.empty())
         {
             tls.drop_dirty_bins_fast();
-            slot->local_empty_cnt = 0;
+            slot->clear_owned_free();
             const size_t n = all_blocks_.size();
-            const size_t keep = std::min(n, detail::kMagCap);
             empty_blocks_.clear();
             nursery_blocks_.clear();
-            for (size_t i = keep; i < n; ++i) {
-                all_blocks_[i]->capacity = 0;
-                empty_blocks_.push_back(all_blocks_[i]);
-            }
-            for (size_t i = keep; i > 0; --i) {
+            for (size_t i = n; i > 0; --i) {
                 detail::BlockMeta* m = all_blocks_[i - 1];
-                m->capacity = 0;
-                nursery_blocks_.push_back(m);
-                if (slot && slot->local_empty_cnt < detail::kMagCap) slot->local_empty[slot->local_empty_cnt++] = m;
-                else empty_blocks_.push_back(m);
+                const uint16_t prev_w = m->word_stride;
+                m->capacity  = 0;
+                m->eden_slot = nullptr;
+                m->owner_slot = slot;
+                if (prev_w >= 1 && prev_w <= detail::kMaxSmallWords) {
+                    slot->owned_free_by_w[prev_w].push_back(m);
+                } else {
+                    slot->owned_free_any.push_back(m);
+                }
             }
             large_objects_.clear();
             large_bump_.store(large_base_, std::memory_order_relaxed);
@@ -1444,6 +1781,14 @@ private:
         lk.unlock();
         tls.trim_and_deactivate();
         lk.lock();
+        if (slot->local_credit_bytes > 0) {
+            bytes_since_gc_.fetch_add(slot->local_credit_bytes, std::memory_order_relaxed);
+            slot->local_credit_bytes = 0;
+        }
+        {
+            std::lock_guard<std::mutex> blk_lk(block_mtx_);
+            drain_slot_eden_to_global_locked(slot);
+        }
         if (!slot->local_dtors.empty()) {
             for (auto& d : slot->local_dtors) global_dtors_.push_back(d);
             slot->local_dtors.clear();
@@ -1455,10 +1800,14 @@ private:
         if (gc_requested_.load(std::memory_order_relaxed)) {
             helper_arrivals_.fetch_add(1U, std::memory_order_acq_rel);
             ulock_notify_one(helper_arrivals_);
-        } else if (rem == 0 &&
-                   !has_persistent_roots_.load(std::memory_order_relaxed) &&
-                   global_dtors_.empty()) {
-            fast_reset_all_locked();
+        } else if (rem == 0) {
+            if (!has_persistent_roots_.load(std::memory_order_relaxed) && global_dtors_.empty()) {
+                fast_reset_all_locked();
+            } else if (needs_root_seal_.load(std::memory_order_acquire) &&
+                       !shared_roots_dirty_.load(std::memory_order_acquire) &&
+                       detail::g_arena_tripped[arena_slot_id_].load(std::memory_order_acquire) == 0) {
+                seal_shared_roots_locked();
+            }
         }
     }
 
@@ -1466,7 +1815,7 @@ private:
         std::lock_guard<std::mutex> blk_lk(block_mtx_);
         unprotect_all_mature_locked();
         for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
-            s->local_empty_cnt = 0;
+            s->clear_owned_free();
         }
         empty_blocks_.clear();
         nursery_blocks_.clear();
@@ -1475,7 +1824,8 @@ private:
             recyclable_noscan_[w].clear();
         }
         for (size_t i = all_blocks_.size(); i > 0; --i) {
-            all_blocks_[i - 1]->capacity = 0;
+            all_blocks_[i - 1]->capacity  = 0;
+            all_blocks_[i - 1]->eden_slot = nullptr;
             empty_blocks_.push_back(all_blocks_[i - 1]);
         }
         large_objects_.clear();
@@ -1487,40 +1837,288 @@ private:
         if (HWY_UNLIKELY(needed_end > limit)) std::abort();
     }
 
+    HWY_NOINLINE void collect_thread_local_eden(detail::TlsFastState& tls,
+                                                detail::ThreadSlot* slot) noexcept
+    {
+        tls.in_gc_internal = true;
+        tls.trim_and_deactivate();
+
+        (void)_setjmp(slot->reg_snapshot);
+        uintptr_t sp_marker = 0;
+        asm volatile("" : "+m"(sp_marker));
+
+        if (!can_use_local_eden() || gc_requested_.load(std::memory_order_acquire)) {
+            if (slot->eden_bytes > 0) {
+                const size_t b = std::exchange(slot->eden_bytes, 0);
+                const size_t cur = bytes_since_gc_.fetch_add(b, std::memory_order_relaxed) + b;
+                if (cur >= effective_collect_bytes_.load(std::memory_order_relaxed)) {
+                    gc_requested_.store(true, std::memory_order_release);
+                }
+            }
+            if (gc_requested_.load(std::memory_order_acquire)) {
+                safepoint_and_collect(slot, &sp_marker);
+            }
+            tls.in_gc_internal = false;
+            return;
+        }
+
+        const uint64_t t0 = now_ns();
+        uint8_t next_ep = slot->eden_epoch;
+        if (next_ep >= 254) {
+            next_ep = 1;
+            for (auto* m : slot->eden_blocks) m->touched_epoch.store(0, std::memory_order_relaxed);
+            for (auto* lh : slot->eden_large) lh->marked_epoch.store(0, std::memory_order_relaxed);
+        } else {
+            ++next_ep;
+        }
+        slot->eden_epoch = next_ep;
+        slot->eden_bytes = 0;
+
+        for (size_t w = 1; w <= detail::kMaxSmallWords; ++w) {
+            slot->eden_rec_scan[w].clear();
+            slot->eden_rec_noscan[w].clear();
+        }
+
+        const size_t active_small_sz = small_bump_.load(std::memory_order_relaxed) - small_base_;
+        const size_t active_large_sz = large_bump_.load(std::memory_order_relaxed) - large_base_;
+
+        auto& local_q    = slot->eden_mark_q;
+        auto& large_hits = slot->eden_large_hits;
+        auto& large_q    = slot->eden_large_q;
+        local_q.clear();
+        large_hits.clear();
+        large_q.clear();
+
+        auto resolve_eden_large = [&]() noexcept {
+            for (auto* raw_lh : large_hits) {
+                const uintptr_t cand = reinterpret_cast<uintptr_t>(raw_lh);
+                for (auto* lh : slot->eden_large) {
+                    const uintptr_t p0 = lh->payload_addr();
+                    if (cand >= p0 && cand < p0 + lh->payload_bytes) {
+                        if (lh->marked_epoch.load(std::memory_order_relaxed) != next_ep) {
+                            lh->marked_epoch.store(next_ep, std::memory_order_relaxed);
+                            if (!lh->is_noscan) large_q.push_back(lh);
+                        }
+                        break;
+                    }
+                }
+            }
+            large_hits.clear();
+        };
+
+        const auto* jb_lo = reinterpret_cast<const uintptr_t*>(&slot->reg_snapshot);
+        const auto* jb_hi = jb_lo + (sizeof(jmp_buf) / sizeof(uintptr_t));
+        detail::simd_scan_raw_range(
+            jb_lo, jb_hi, meta_table_,
+            small_base_, active_small_sz, large_base_, active_large_sz,
+            next_ep, /*minor_gc=*/false, /*pin_blocks=*/true, slot, local_q, large_hits);
+
+        if (&sp_marker < slot->sp_hi) {
+            detail::simd_scan_raw_range(
+                &sp_marker, slot->sp_hi, meta_table_,
+                small_base_, active_small_sz, large_base_, active_large_sz,
+                next_ep, /*minor_gc=*/false, /*pin_blocks=*/true, slot, local_q, large_hits);
+        }
+        if (!large_hits.empty()) resolve_eden_large();
+
+        while (!large_q.empty() || !local_q.empty()) {
+            while (!large_q.empty()) {
+                detail::LargeHeader* lh = large_q.back();
+                large_q.pop_back();
+                const auto* p0 = reinterpret_cast<const uintptr_t*>(lh->payload_addr());
+                const auto* p1 = reinterpret_cast<const uintptr_t*>(lh->payload_addr() + (lh->payload_bytes & ~size_t{7}));
+                detail::simd_scan_raw_range(
+                    p0, p1, meta_table_,
+                    small_base_, active_small_sz, large_base_, active_large_sz,
+                    next_ep, /*minor_gc=*/false, /*pin_blocks=*/false, slot, local_q, large_hits);
+                if (!large_hits.empty()) resolve_eden_large();
+            }
+            if (!local_q.empty()) {
+                detail::BlockMeta* m = local_q.back();
+                local_q.pop_back();
+                detail::simd_scan_stride_wavefront(
+                    m, meta_table_,
+                    small_base_, active_small_sz, large_base_, active_large_sz,
+                    next_ep, /*minor_gc=*/false, /*single_worker=*/true, slot, local_q, large_hits);
+                if (!large_hits.empty()) resolve_eden_large();
+            }
+        }
+
+        // Run dead RAII destructors registered on this thread before clearing mark_bits
+        const size_t pre_dtor_cnt = slot->local_dtors.size();
+        if (pre_dtor_cnt > 0) {
+            size_t d_write = 0;
+            for (size_t i = 0; i < slot->local_dtors.size(); ++i) {
+                auto& d = slot->local_dtors[i];
+                bool alive = true;
+                if (d.meta && d.meta->eden_slot == slot) {
+                    alive = (d.meta->touched_epoch.load(std::memory_order_relaxed) == next_ep) &&
+                            ((reinterpret_cast<uint64_t*>(d.meta->mark_bits)[d.slot_idx >> 6] &
+                              (1ULL << (d.slot_idx & 63))) != 0);
+                } else if (d.large && d.large->eden_slot == slot) {
+                    alive = (d.large->marked_epoch.load(std::memory_order_relaxed) == next_ep);
+                }
+                if (alive) slot->local_dtors[d_write++] = d;
+                else       d.destroy(d.obj);
+            }
+            slot->local_dtors.resize(d_write);
+        }
+
+        // Sweep thread-local Eden blocks right back into L2-warm owned_free_by_w!
+        size_t e_write = 0;
+        size_t live_bytes = 0;
+        for (size_t i = 0; i < slot->eden_blocks.size(); ++i) {
+            detail::BlockMeta* m = slot->eden_blocks[i];
+            const bool was_pinned = m->pinned.load(std::memory_order_relaxed)
+                                    ? m->pinned.exchange(false, std::memory_order_relaxed)
+                                    : false;
+            if (m->capacity == 0 || m->touched_epoch.load(std::memory_order_relaxed) != next_ep) {
+                const uint16_t pw = m->word_stride;
+                m->live_slots  = 0;
+                m->survive_age = 0;
+                m->capacity    = 0;
+                m->eden_slot   = nullptr;
+                if (pw >= 1 && pw <= detail::kMaxSmallWords) slot->owned_free_by_w[pw].push_back(m);
+                else slot->owned_free_any.push_back(m);
+                continue;
+            }
+            const uint16_t live = detail::simd_sweep_stride_meta(m);
+            if (live == 0 && !was_pinned) {
+                const uint16_t pw = m->word_stride;
+                m->survive_age = 0;
+                m->capacity    = 0;
+                m->eden_slot   = nullptr;
+                if (pw >= 1 && pw <= detail::kMaxSmallWords) slot->owned_free_by_w[pw].push_back(m);
+                else slot->owned_free_any.push_back(m);
+                continue;
+            }
+            slot->eden_blocks[e_write++] = m;
+            live_bytes += static_cast<size_t>(live) * m->byte_stride;
+            if (live <= (m->capacity / 2)) {
+                if (m->is_noscan) slot->eden_rec_noscan[m->word_stride].push_back(m);
+                else              slot->eden_rec_scan[m->word_stride].push_back(m);
+            }
+        }
+        slot->eden_blocks.resize(e_write);
+
+        size_t l_write = 0;
+        for (auto* lh : slot->eden_large) {
+            if (lh->marked_epoch.load(std::memory_order_relaxed) == next_ep) {
+                slot->eden_large[l_write++] = lh;
+            }
+        }
+        slot->eden_large.resize(l_write);
+
+        const size_t base_eden = (pre_dtor_cnt >= 1024) ? size_t{16UL << 20} : size_t{2UL << 20};
+        const size_t min_eden  = std::min<size_t>(cfg_.collect_bytes, base_eden);
+        const size_t max_eden  = std::max<size_t>(min_eden, size_t{10UL << 20});
+        const size_t mult      = (live_bytes >= size_t{512UL << 10}) ? 8UL : 5UL;
+        slot->eden_collect_bytes = std::clamp<size_t>(live_bytes * mult, min_eden, max_eden);
+
+        const uint64_t pause = now_ns() - t0;
+        slot->eden_collections.fetch_add(1, std::memory_order_relaxed);
+        slot->eden_total_pause_ns.fetch_add(pause, std::memory_order_relaxed);
+        slot->eden_last_pause_ns.store(pause, std::memory_order_relaxed);
+        uint64_t prev_max = slot->eden_max_pause_ns.load(std::memory_order_relaxed);
+        while (pause > prev_max &&
+               !slot->eden_max_pause_ns.compare_exchange_weak(prev_max, pause, std::memory_order_relaxed)) {}
+
+        tls.in_gc_internal = false;
+    }
+
     detail::BlockMeta* acquire_stride_block(detail::ThreadSlot* slot, uint16_t w,
                                             uint32_t ptr_mask, bool noscan, bool& is_recycled_out) noexcept
     {
         is_recycled_out = false;
+        const bool local_eden = (slot != nullptr) && can_use_local_eden();
+
         auto account_credit = [&](size_t credit) noexcept {
+            if (local_eden) {
+                slot->eden_bytes += credit;
+                return;
+            }
+            constexpr size_t kCreditBatch = 8 * detail::kBlockSize;
+            if (slot) {
+                slot->local_credit_bytes += credit + std::exchange(slot->eden_bytes, 0);
+                if (slot->local_credit_bytes < kCreditBatch) return;
+                credit = std::exchange(slot->local_credit_bytes, 0);
+            }
             const size_t cur_b = bytes_since_gc_.fetch_add(credit, std::memory_order_relaxed) + credit;
             if (cur_b >= effective_collect_bytes_.load(std::memory_order_relaxed)) {
                 gc_requested_.store(true, std::memory_order_release);
             }
         };
 
-        const uint64_t want_tag = (stats_.collections == 0)
-            ? ((space_uid_ << 16) | (static_cast<uint64_t>(w) << 2) | (noscan ? 2ULL : 1ULL))
-            : 0ULL;
-        if (slot && slot->local_empty_cnt > 0) {
-            detail::BlockMeta* m = slot->local_empty[--slot->local_empty_cnt];
+        const uint64_t want_tag =
+            (space_uid_ << 16) | (static_cast<uint64_t>(w) << 2) | (noscan ? 2ULL : 1ULL);
+        auto prep_empty_block = [&](detail::BlockMeta* m) noexcept {
             m->owner_slot = slot;
-            if (want_tag != 0 && m->fast_full_tag == want_tag) {
+            m->eden_slot  = local_eden ? slot : nullptr;
+            if (m->fast_full_tag == want_tag) {
                 m->capacity      = static_cast<uint16_t>(detail::kBlockSize / (w * 8));
                 m->slot_ptr_mask = noscan ? 0U : ptr_mask;
+                m->is_recycled   = false;
+                m->survive_age   = 0;
+                m->live_slots    = 0;
+                m->search_word   = 0;
+                if (m->pinned.load(std::memory_order_relaxed)) {
+                    m->pinned.store(false, std::memory_order_relaxed);
+                }
             } else {
                 detail::configure_empty_meta(m, m->block_addr, w, ptr_mask, noscan);
                 m->fast_full_tag = 0;
             }
-            account_credit(detail::kBlockSize);
-            return m;
+        };
+
+        // 1. Zero-lock L2-cluster-affinitized per-stride LIFO hit (`100%` fast_full_tag match!)
+        if (slot) {
+            auto& wvec = slot->owned_free_by_w[w];
+            if (HWY_LIKELY(!wvec.empty())) {
+                detail::BlockMeta* m = wvec.back();
+                wvec.pop_back();
+                prep_empty_block(m);
+                if (local_eden) slot->eden_blocks.push_back(m);
+                account_credit(detail::kBlockSize);
+                return m;
+            }
+            if (local_eden) {
+                auto& lrec = noscan ? slot->eden_rec_noscan[w] : slot->eden_rec_scan[w];
+                if (!lrec.empty()) {
+                    detail::BlockMeta* m = lrec.back();
+                    lrec.pop_back();
+                    if (!noscan) m->slot_ptr_mask |= ptr_mask;
+                    is_recycled_out = true;
+                    account_credit(detail::kBlockSize >> 1);
+                    return m;
+                }
+            }
+            if (!slot->owned_free_any.empty()) {
+                detail::BlockMeta* m = slot->owned_free_any.back();
+                slot->owned_free_any.pop_back();
+                prep_empty_block(m);
+                if (local_eden) slot->eden_blocks.push_back(m);
+                account_credit(detail::kBlockSize);
+                return m;
+            }
+            for (size_t ow = detail::kMaxSmallWords; ow >= 1; --ow) {
+                if (!slot->owned_free_by_w[ow].empty()) {
+                    detail::BlockMeta* m = slot->owned_free_by_w[ow].back();
+                    slot->owned_free_by_w[ow].pop_back();
+                    prep_empty_block(m);
+                    if (local_eden) slot->eden_blocks.push_back(m);
+                    account_credit(detail::kBlockSize);
+                    return m;
+                }
+            }
         }
 
+        // 2. Shared recyclable / global empty pool
         detail::BlockMeta* chosen = nullptr;
         size_t credit = 0;
         {
             std::lock_guard<std::mutex> lk(block_mtx_);
             auto& rec_bin = noscan ? recyclable_noscan_[w] : recyclable_scan_[w];
-            if (!rec_bin.empty()) {
+            if (!local_eden && !rec_bin.empty()) {
                 chosen = rec_bin.back();
                 rec_bin.pop_back();
                 if (!noscan) chosen->slot_ptr_mask |= ptr_mask;
@@ -1530,28 +2128,37 @@ private:
             } else if (!empty_blocks_.empty()) {
                 chosen = empty_blocks_.back();
                 empty_blocks_.pop_back();
-                nursery_blocks_.push_back(chosen);
+                if (!local_eden) nursery_blocks_.push_back(chosen);
                 credit = detail::kBlockSize;
                 if (slot) {
                     const size_t min_keep = active_threads_.load(std::memory_order_relaxed);
-                    while (slot->local_empty_cnt < 3 && empty_blocks_.size() > min_keep) {
+                    size_t grabbed = 0;
+                    while (grabbed < 7 && empty_blocks_.size() > min_keep) {
                         detail::BlockMeta* eb = empty_blocks_.back();
                         empty_blocks_.pop_back();
-                        nursery_blocks_.push_back(eb);
-                        slot->local_empty[slot->local_empty_cnt++] = eb;
+                        eb->owner_slot = slot;
+                        eb->eden_slot  = nullptr;
+                        if (!local_eden) nursery_blocks_.push_back(eb);
+                        if (eb->word_stride == w) slot->owned_free_by_w[w].push_back(eb);
+                        else slot->owned_free_any.push_back(eb);
+                        ++grabbed;
                     }
                 }
             }
         }
         if (chosen) {
-            chosen->owner_slot = slot;
             if (!is_recycled_out) {
-                detail::configure_empty_meta(chosen, chosen->block_addr, w, ptr_mask, noscan);
+                prep_empty_block(chosen);
+                if (local_eden) slot->eden_blocks.push_back(chosen);
+            } else {
+                chosen->owner_slot = slot;
+                chosen->eden_slot  = nullptr;
             }
             account_credit(credit);
             return chosen;
         }
 
+        // 3. Carve fresh 8-block (256 KiB) L2-aligned slab
         constexpr size_t kCarveBatch = 8;
         const size_t batch_cnt = slot ? kCarveBatch : 1;
         const uintptr_t addr = small_bump_.fetch_add(batch_cnt * detail::kBlockSize, std::memory_order_relaxed);
@@ -1560,21 +2167,24 @@ private:
         const size_t base_idx = (addr - small_base_) >> detail::kBlockShift;
         detail::BlockMeta* first_m = &meta_table_[base_idx];
         first_m->owner_slot = slot;
+        first_m->eden_slot  = local_eden ? slot : nullptr;
         detail::configure_empty_meta(first_m, addr, w, ptr_mask, noscan);
+        if (local_eden) slot->eden_blocks.push_back(first_m);
 
         {
             std::lock_guard<std::mutex> lk(block_mtx_);
             all_blocks_.push_back(first_m);
-            nursery_blocks_.push_back(first_m);
+            if (!local_eden) nursery_blocks_.push_back(first_m);
             for (size_t i = batch_cnt - 1; i >= 1; --i) {
                 detail::BlockMeta* m = &meta_table_[base_idx + i];
                 m->block_addr = addr + i * detail::kBlockSize;
                 m->owner_slot = slot;
+                m->eden_slot  = nullptr;
                 m->global_idx = static_cast<uint32_t>(detail::global_block_index(m->block_addr));
                 m->capacity   = 0;
                 all_blocks_.push_back(m);
-                nursery_blocks_.push_back(m);
-                if (slot && slot->local_empty_cnt < detail::kMagCap) slot->local_empty[slot->local_empty_cnt++] = m;
+                if (!local_eden) nursery_blocks_.push_back(m);
+                if (slot) slot->owned_free_any.push_back(m);
                 else empty_blocks_.push_back(m);
             }
         }
@@ -1583,18 +2193,32 @@ private:
     }
 
     void* alloc_large(size_t sz, size_t align, bool noscan) noexcept {
-        const size_t hdr_space = std::max(size_t{32}, align);
-        const size_t total = (hdr_space + sz + 63) & ~size_t{63};
+        const size_t hdr_space = std::max(size_t{48}, align);
+        const size_t total = (hdr_space + sz + detail::kBlockSize - 1) & ~(detail::kBlockSize - 1);
         const uintptr_t addr = large_bump_.fetch_add(total, std::memory_order_relaxed);
         ensure_committed(large_committed_, addr + total, large_base_ + large_size_);
 
         const uintptr_t payload = (addr + hdr_space + align - 1) & ~(align - 1);
-        auto* hdr = reinterpret_cast<detail::LargeHeader*>(payload - 32);
-        hdr->payload_bytes = sz;
-        hdr->marked_epoch.store(epoch_, std::memory_order_relaxed);
+        auto* hdr = reinterpret_cast<detail::LargeHeader*>(payload - 48);
+        hdr->payload_bytes    = sz;
+        hdr->alloc_base       = addr;
+        hdr->alloc_total      = total;
         hdr->work_state.store(detail::kWorkIdle, std::memory_order_relaxed);
-        hdr->is_noscan = noscan;
+        hdr->is_noscan        = noscan;
+        hdr->is_write_watched = false;
 
+        auto* tls = detail::try_get_tls_fast();
+        detail::ThreadSlot* slot = (tls && tls->active_space == this) ? tls->slot : nullptr;
+        if (slot && can_use_local_eden()) {
+            hdr->eden_slot = slot;
+            hdr->marked_epoch.store(slot->eden_epoch, std::memory_order_relaxed);
+            slot->eden_large.push_back(hdr);
+            slot->eden_bytes += total;
+            return reinterpret_cast<void*>(payload);
+        }
+
+        hdr->eden_slot = nullptr;
+        hdr->marked_epoch.store(epoch_, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(block_mtx_);
             large_objects_.push_back(hdr);
@@ -1620,7 +2244,7 @@ private:
 
     template <typename Pred>
     static bool spin_yield_wait(Pred&& pred) noexcept {
-        for (int i = 0; i < 1024; ++i) {
+        for (int i = 0; i < 16384; ++i) {
             if (pred()) return true;
             #if defined(__aarch64__)
             asm volatile("yield");
@@ -1628,7 +2252,7 @@ private:
             _mm_pause();
             #endif
         }
-        for (int i = 0; i < 512; ++i) {
+        for (int i = 0; i < 4096; ++i) {
             if (pred()) return true;
             #if defined(__aarch64__)
             asm volatile("isb");
@@ -1636,14 +2260,14 @@ private:
             _mm_pause();
             #endif
         }
-        for (int r = 0; r < 20; ++r) {
-            for (int i = 0; i < 128; ++i) {
+        for (int r = 0; r < 4; ++r) {
+            ::sched_yield();
+            for (int i = 0; i < 512; ++i) {
                 if (pred()) return true;
                 #if defined(__aarch64__)
-                asm volatile("isb");
+                asm volatile("yield");
                 #endif
             }
-            ::sched_yield();
         }
         return pred();
     }
@@ -1735,8 +2359,8 @@ private:
                 run_dtors_before_sweep_locked();
 
                 const size_t sweep_cnt = cur_is_minor_ ? nursery_blocks_.size() : all_blocks_.size();
-                if (sweep_cnt <= 4096) {
-                    // Fast inline sweep on Coordinator (~2-8 us, zero Phase-2 barrier wakeup!)
+                if (sweep_cnt <= 192) {
+                    // Fast inline sweep on Coordinator (~2-4 us for <= 8 MiB nursery)
                     run_parallel_sweep_worker();
                 } else {
                     // Phase 2: Parallel Sweep for huge (>128 MiB) heaps
@@ -1853,9 +2477,22 @@ private:
 
     void prep_parallel_collection_locked(size_t num_workers, bool force_major) noexcept {
         block_mtx_.lock();
-        const uint8_t next_epoch = (epoch_ >= 254) ? 1 : (epoch_ + 1);
-        epoch_ = next_epoch;
+        if (epoch_ >= 254) {
+            epoch_ = 1;
+            for (auto* m : all_blocks_) m->touched_epoch.store(0, std::memory_order_relaxed);
+            for (auto* lh : large_objects_) lh->marked_epoch.store(0, std::memory_order_relaxed);
+        } else {
+            ++epoch_;
+        }
         bytes_since_gc_.store(0, std::memory_order_relaxed);
+
+        slot_snapshot_.clear();
+        for (auto* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
+            slot_snapshot_.push_back(s);
+            for (auto& d : s->local_dtors) global_dtors_.push_back(d);
+            s->local_dtors.clear();
+            drain_slot_eden_to_global_locked(s);
+        }
 
         const size_t mat_cnt = mature_blocks_.size();
         const bool want_major = force_major ||
@@ -1863,43 +2500,19 @@ private:
                                 (mat_cnt > std::max(size_t{256}, major_mature_threshold_));
         cur_is_minor_ = !want_major && (mat_cnt > 0);
 
-        slot_snapshot_.clear();
-        for (auto* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
-            slot_snapshot_.push_back(s);
-            for (auto& d : s->local_dtors) global_dtors_.push_back(d);
-            s->local_dtors.clear();
-            while (s->local_empty_cnt > 0) {
-                detail::BlockMeta* unused_m = s->local_empty[--s->local_empty_cnt];
-                unused_m->capacity = 0;
-                empty_blocks_.push_back(unused_m);
-            }
-        }
-
         dirty_mature_snapshot_.clear();
         clean_upgrade_candidates_.clear();
         if (cur_is_minor_) {
-            for (auto* m : nursery_blocks_) {
-                m->fast_full_tag = 0;
-                if (m->capacity == 0) continue;
-                m->pinned.store(false, std::memory_order_relaxed);
-                m->work_state.store(detail::kWorkIdle, std::memory_order_relaxed);
-            }
             for (auto* m : mature_blocks_) {
                 if (detail::g_wp_flags[m->global_idx].load(std::memory_order_acquire) == detail::kWpMatureDirty) {
                     dirty_mature_snapshot_.push_back(m);
                 }
             }
             clean_upgrade_flags_.assign(dirty_mature_snapshot_.size(), 0);
-        } else {
-            for (auto* m : all_blocks_) {
-                m->fast_full_tag = 0;
-                if (m->capacity == 0) continue;
-                m->pinned.store(false, std::memory_order_relaxed);
-                m->work_state.store(detail::kWorkIdle, std::memory_order_relaxed);
-            }
         }
 
         shared_worklist_.clear();
+        shared_large_slices_.clear();
         shared_worklist_len_.store(0, std::memory_order_relaxed);
         par_num_workers_.store(num_workers, std::memory_order_release);
         active_mark_workers_.store(static_cast<int>(num_workers), std::memory_order_relaxed);
@@ -1919,16 +2532,43 @@ private:
         to_unprotect_blocks_.clear();
     }
 
+    struct LargeSlice {
+        const uintptr_t* lo;
+        const uintptr_t* hi;
+    };
+
     void resolve_large_hits(const detail::InternalVec<detail::LargeHeader*>& hits,
                             uint8_t next_epoch,
-                            detail::InternalVec<detail::LargeHeader*>& large_q) noexcept {
+                            bool single_worker,
+                            detail::InternalVec<LargeSlice>& large_q) noexcept {
+        constexpr size_t kSliceBytes = 32768;
         for (auto* raw_lh : hits) {
             const uintptr_t cand = reinterpret_cast<uintptr_t>(raw_lh);
             for (auto* lh : large_objects_) {
                 const uintptr_t p0 = lh->payload_addr();
                 if (cand >= p0 && cand < p0 + lh->payload_bytes) {
                     if (lh->marked_epoch.exchange(next_epoch, std::memory_order_relaxed) != next_epoch) {
-                        if (!lh->is_noscan) large_q.push_back(lh);
+                        if (!lh->is_noscan) {
+                            const uintptr_t pend = p0 + (lh->payload_bytes & ~size_t{7});
+                            if (single_worker || (pend - p0) <= kSliceBytes) {
+                                large_q.push_back({reinterpret_cast<const uintptr_t*>(p0),
+                                                   reinterpret_cast<const uintptr_t*>(pend)});
+                            } else {
+                                large_q.push_back({reinterpret_cast<const uintptr_t*>(p0),
+                                                   reinterpret_cast<const uintptr_t*>(p0 + kSliceBytes)});
+                                std::lock_guard<std::mutex> qlk(worklist_mtx_);
+                                for (uintptr_t cur = p0 + kSliceBytes; cur < pend; cur += kSliceBytes) {
+                                    const uintptr_t nxt = std::min(pend, cur + kSliceBytes);
+                                    shared_large_slices_.push_back({reinterpret_cast<const uintptr_t*>(cur),
+                                                                    reinterpret_cast<const uintptr_t*>(nxt)});
+                                }
+                                shared_worklist_len_.store(
+                                    shared_worklist_.size() + shared_large_slices_.size(),
+                                    std::memory_order_release);
+                                mark_event_.fetch_add(1U, std::memory_order_release);
+                                ulock_notify_all(mark_event_);
+                            }
+                        }
                     }
                     break;
                 }
@@ -1945,7 +2585,7 @@ private:
 
         detail::InternalVec<detail::BlockMeta*>   local_q;
         detail::InternalVec<detail::LargeHeader*> large_hits;
-        detail::InternalVec<detail::LargeHeader*> large_q;
+        detail::InternalVec<LargeSlice>           large_q;
         local_q.reserve(128);
 
         for (size_t i = worker_id; i < root_slabs_.size(); i += num_workers) {
@@ -1953,7 +2593,7 @@ private:
             detail::simd_scan_raw_range(
                 slab, slab + 4096, meta_table_,
                 small_base_, active_small_sz, large_base_, active_large_sz,
-                next_epoch, minor_gc, /*pin_blocks=*/false, local_q, large_hits);
+                next_epoch, minor_gc, /*pin_blocks=*/false, nullptr, local_q, large_hits);
         }
 
         for (size_t i = worker_id; i < slot_snapshot_.size(); i += num_workers) {
@@ -1964,14 +2604,14 @@ private:
             detail::simd_scan_raw_range(
                 jb_lo, jb_hi, meta_table_,
                 small_base_, active_small_sz, large_base_, active_large_sz,
-                next_epoch, minor_gc, /*pin_blocks=*/true, local_q, large_hits);
+                next_epoch, minor_gc, /*pin_blocks=*/true, nullptr, local_q, large_hits);
 
             const uintptr_t* sp_lo = s->safepoint_sp_lo.load(std::memory_order_relaxed);
             if (sp_lo && s->sp_hi && sp_lo < s->sp_hi) {
                 detail::simd_scan_raw_range(
                     sp_lo, s->sp_hi, meta_table_,
                     small_base_, active_small_sz, large_base_, active_large_sz,
-                    next_epoch, minor_gc, /*pin_blocks=*/true, local_q, large_hits);
+                    next_epoch, minor_gc, /*pin_blocks=*/true, nullptr, local_q, large_hits);
             }
         }
 
@@ -1989,42 +2629,65 @@ private:
         }
 
         if (!large_hits.empty()) {
-            resolve_large_hits(large_hits, next_epoch, large_q);
+            resolve_large_hits(large_hits, next_epoch, single_worker, large_q);
             large_hits.clear();
         }
 
         auto maybe_share_local_work = [&]() noexcept {
-            if (!single_worker && local_q.size() >= 10 &&
-                shared_worklist_len_.load(std::memory_order_relaxed) == 0 &&
+            if (!single_worker && local_q.size() >= 2 &&
+                shared_worklist_len_.load(std::memory_order_relaxed) < num_workers &&
                 active_mark_workers_.load(std::memory_order_relaxed) < static_cast<int>(num_workers))
             {
                 std::lock_guard<std::mutex> qlk(worklist_mtx_);
-                if (shared_worklist_.empty()) {
+                if (shared_worklist_.size() < num_workers && local_q.size() >= 2) {
                     const size_t move_cnt = local_q.size() / 2;
                     for (size_t k = 0; k < move_cnt; ++k) {
                         shared_worklist_.push_back(local_q.back());
                         local_q.pop_back();
                     }
-                    shared_worklist_len_.store(shared_worklist_.size(), std::memory_order_release);
+                    shared_worklist_len_.store(
+                        shared_worklist_.size() + shared_large_slices_.size(),
+                        std::memory_order_release);
                     mark_event_.fetch_add(1U, std::memory_order_release);
                     ulock_notify_all(mark_event_);
                 }
             }
         };
 
+        auto try_steal_locked = [&]() noexcept -> bool {
+            if (!shared_large_slices_.empty()) {
+                large_q.push_back(shared_large_slices_.back());
+                shared_large_slices_.pop_back();
+                shared_worklist_len_.store(
+                    shared_worklist_.size() + shared_large_slices_.size(),
+                    std::memory_order_release);
+                return true;
+            }
+            if (!shared_worklist_.empty()) {
+                const size_t steal = std::min(size_t{2}, shared_worklist_.size());
+                for (size_t k = 0; k < steal; ++k) {
+                    local_q.push_back(shared_worklist_.back());
+                    shared_worklist_.pop_back();
+                }
+                shared_worklist_len_.store(
+                    shared_worklist_.size() + shared_large_slices_.size(),
+                    std::memory_order_release);
+                return true;
+            }
+            return false;
+        };
+
         bool is_working = true;
         for (;;) {
             while (!large_q.empty()) {
-                detail::LargeHeader* lh = large_q.back();
+                LargeSlice sl = large_q.back();
                 large_q.pop_back();
-                const auto* p0 = reinterpret_cast<const uintptr_t*>(lh->payload_addr());
-                const auto* p1 = reinterpret_cast<const uintptr_t*>(lh->payload_addr() + (lh->payload_bytes & ~size_t{7}));
                 detail::simd_scan_raw_range(
-                    p0, p1, meta_table_,
+                    sl.lo, sl.hi, meta_table_,
                     small_base_, active_small_sz, large_base_, active_large_sz,
-                    next_epoch, minor_gc, /*pin_blocks=*/false, local_q, large_hits);
+                    next_epoch, minor_gc, /*pin_blocks=*/false, nullptr, local_q, large_hits);
                 if (!large_hits.empty()) {
-                    resolve_large_hits(large_hits, next_epoch, large_q);
+                    resolve_large_hits(large_hits, next_epoch, single_worker, large_q);
                     large_hits.clear();
                 }
                 maybe_share_local_work();
@@ -2037,9 +2700,9 @@ private:
                 detail::simd_scan_stride_wavefront(
                     m, meta_table_,
                     small_base_, active_small_sz, large_base_, active_large_sz,
-                    next_epoch, minor_gc, single_worker, local_q, large_hits);
+                    next_epoch, minor_gc, single_worker, nullptr, local_q, large_hits);
                 if (!large_hits.empty()) {
-                    resolve_large_hits(large_hits, next_epoch, large_q);
+                    resolve_large_hits(large_hits, next_epoch, single_worker, large_q);
                     large_hits.clear();
                 }
                 continue;
@@ -2049,15 +2712,7 @@ private:
 
             if (is_working) {
                 std::lock_guard<std::mutex> qlk(worklist_mtx_);
-                if (!shared_worklist_.empty()) {
-                    const size_t steal = std::min(size_t{4}, shared_worklist_.size());
-                    for (size_t k = 0; k < steal; ++k) {
-                        local_q.push_back(shared_worklist_.back());
-                        shared_worklist_.pop_back();
-                    }
-                    shared_worklist_len_.store(shared_worklist_.size(), std::memory_order_release);
-                    continue;
-                }
+                if (try_steal_locked()) continue;
                 is_working = false;
                 if (active_mark_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     mark_event_.fetch_add(1U, std::memory_order_release);
@@ -2078,15 +2733,10 @@ private:
                 }
                 if (shared_worklist_len_.load(std::memory_order_acquire) > 0) {
                     std::lock_guard<std::mutex> qlk(worklist_mtx_);
-                    if (!shared_worklist_.empty()) {
+                    if (!shared_large_slices_.empty() || !shared_worklist_.empty()) {
                         active_mark_workers_.fetch_add(1, std::memory_order_acq_rel);
                         is_working = true;
-                        const size_t steal = std::min(size_t{4}, shared_worklist_.size());
-                        for (size_t k = 0; k < steal; ++k) {
-                            local_q.push_back(shared_worklist_.back());
-                            shared_worklist_.pop_back();
-                        }
-                        shared_worklist_len_.store(shared_worklist_.size(), std::memory_order_release);
+                        try_steal_locked();
                         continue;
                     }
                 }
@@ -2181,6 +2831,10 @@ private:
 
                 const uint8_t old_wp = detail::g_wp_flags[m->global_idx].load(std::memory_order_relaxed);
 
+                const bool was_pinned = m->pinned.load(std::memory_order_relaxed)
+                                        ? m->pinned.exchange(false, std::memory_order_relaxed)
+                                        : false;
+
                 if (m->touched_epoch.load(std::memory_order_relaxed) != next_epoch) {
                     if (old_wp == detail::kWpMatureClean) {
                         loc_unprotect.push_back(m);
@@ -2195,7 +2849,7 @@ private:
                 }
 
                 const uint16_t live = detail::simd_sweep_stride_meta(m);
-                if (live == 0 && !m->pinned.load(std::memory_order_relaxed)) {
+                if (live == 0 && !was_pinned) {
                     if (old_wp == detail::kWpMatureClean) {
                         loc_unprotect.push_back(m);
                     } else if (old_wp != detail::kWpNursery) {
@@ -2289,58 +2943,62 @@ private:
             major_mature_threshold_ = std::max(size_t{512}, mature_blocks_.size() * 2);
         }
 
+        size_t active_cnt = 0;
+        for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
+            if (s->active.load(std::memory_order_relaxed)) ++active_cnt;
+        }
+
         size_t live_payload_bytes = 0;
         for (auto* m : nursery_blocks_) {
             live_payload_bytes += static_cast<size_t>(m->live_slots) * m->byte_stride;
         }
-        size_t next_target = std::max(cfg_.collect_bytes, live_payload_bytes * 4);
-        const uint64_t end_ns = now_ns();
-        if (cfg_.collect_bytes >= (8ULL << 20) && cur_gc_start_ns_ > 0) {
+        const size_t min_nursery = (active_cnt <= 1)
+                                   ? std::min(cfg_.collect_bytes, size_t{12ULL << 20})
+                                   : cfg_.collect_bytes;
+        const size_t max_cap     = std::min(small_size_ / 4, std::max(cfg_.collect_bytes * 2, size_t{96ULL << 20}));
+        size_t next_target       = std::clamp(live_payload_bytes * 4, min_nursery, max_cap);
+        const uint64_t end_ns    = now_ns();
+        if (cfg_.collect_bytes >= (16ULL << 20) && cur_gc_start_ns_ > 0 && last_gc_end_ns_ > 0 &&
+            cur_gc_start_ns_ > last_gc_end_ns_) {
             const uint64_t pause_ns = end_ns - cur_gc_start_ns_;
-            const uint64_t mut_ns   = (last_gc_end_ns_ > 0 && cur_gc_start_ns_ > last_gc_end_ns_)
-                                      ? (cur_gc_start_ns_ - last_gc_end_ns_) : (pause_ns * 8);
+            const uint64_t mut_ns   = cur_gc_start_ns_ - last_gc_end_ns_;
             const size_t prev_eff   = effective_collect_bytes_.load(std::memory_order_relaxed);
-            const size_t slc_cap    = size_t{96ULL << 20};
-            const size_t max_cap    = std::min(small_size_ / 4, std::max(cfg_.collect_bytes, slc_cap));
-            if (pause_ns * 10 > mut_ns) {
+            if (pause_ns * 5 > mut_ns) {
                 next_target = std::min(max_cap, std::max(next_target, prev_eff + (prev_eff >> 1)));
-            } else {
-                next_target = std::min(max_cap, std::max(next_target, prev_eff));
+            } else if (prev_eff > next_target) {
+                next_target = prev_eff; // sticky expansion prevents oscillating back down!
             }
         }
         last_gc_end_ns_ = end_ns;
         effective_collect_bytes_.store(next_target, std::memory_order_relaxed);
 
-        // Return empty blocks preferentially to their L2-affinitized `owner_slot` first!
-        size_t active_cnt = 0;
-        for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
-            if (s->active.load(std::memory_order_relaxed)) ++active_cnt;
-        }
+        // Return up to 50% of empty blocks directly to their L2-cluster-affinitized owner_slot's
+        // per-stride LIFO list (preserving 100% fast_full_tag & L2 cache residency!), while keeping
+        // the other 50% in empty_blocks_ so faster P-core threads never starve!
         if (active_cnt > 0 && !empty_blocks_.empty()) {
-            const size_t per_slot = std::min(detail::kMagCap, empty_blocks_.size() / active_cnt);
-            if (per_slot > 0) {
-                size_t keep_idx = 0;
-                for (size_t i = 0; i < empty_blocks_.size(); ++i) {
-                    detail::BlockMeta* eb = empty_blocks_[i];
-                    detail::ThreadSlot* ow = eb->owner_slot;
-                    if (ow && ow->active.load(std::memory_order_relaxed) && ow->local_empty_cnt < per_slot) {
-                        nursery_blocks_.push_back(eb);
-                        ow->local_empty[ow->local_empty_cnt++] = eb;
-                    } else {
-                        empty_blocks_[keep_idx++] = eb;
-                    }
+            const size_t cap_per_slot = (active_cnt == 1)
+                ? empty_blocks_.size()
+                : std::max(size_t{8}, (empty_blocks_.size() / (active_cnt * 2)));
+            for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
+                s->local_empty_cnt = 0; // temporarily count assigned blocks
+            }
+            size_t keep_idx = 0;
+            for (size_t i = 0; i < empty_blocks_.size(); ++i) {
+                detail::BlockMeta* eb = empty_blocks_[i];
+                detail::ThreadSlot* ow = eb->owner_slot;
+                if (ow && ow->active.load(std::memory_order_relaxed) && ow->local_empty_cnt < cap_per_slot) {
+                    ++ow->local_empty_cnt;
+                    if (!can_use_local_eden()) nursery_blocks_.push_back(eb);
+                    const uint16_t ew = eb->word_stride;
+                    if (ew >= 1 && ew <= detail::kMaxSmallWords) ow->owned_free_by_w[ew].push_back(eb);
+                    else ow->owned_free_any.push_back(eb);
+                } else {
+                    empty_blocks_[keep_idx++] = eb;
                 }
-                empty_blocks_.resize(keep_idx);
-                for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
-                    if (!s->active.load(std::memory_order_relaxed)) continue;
-                    while (s->local_empty_cnt < std::min(size_t{8}, per_slot) && !empty_blocks_.empty()) {
-                        detail::BlockMeta* eb = empty_blocks_.back();
-                        empty_blocks_.pop_back();
-                        eb->owner_slot = s;
-                        nursery_blocks_.push_back(eb);
-                        s->local_empty[s->local_empty_cnt++] = eb;
-                    }
-                }
+            }
+            empty_blocks_.resize(keep_idx);
+            for (auto* s = slots_head_.load(std::memory_order_relaxed); s != nullptr; s = s->next_slot) {
+                s->local_empty_cnt = 0;
             }
         }
 
@@ -2348,6 +3006,14 @@ private:
         for (auto* lh : large_objects_) {
             if (lh->marked_epoch.load(std::memory_order_relaxed) == next_epoch) {
                 large_objects_[l_write++] = lh;
+            } else if (lh->is_write_watched) {
+                const size_t b0 = detail::global_block_index(lh->alloc_base);
+                const size_t nb = lh->alloc_total >> detail::kBlockShift;
+                for (size_t k = 0; k < nb; ++k) {
+                    detail::g_wp_flags[b0 + k].store(detail::kWpNursery, std::memory_order_relaxed);
+                }
+                ::mprotect(reinterpret_cast<void*>(lh->alloc_base), lh->alloc_total, PROT_READ | PROT_WRITE);
+                lh->is_write_watched = false;
             }
         }
         large_objects_.resize(l_write);
@@ -2364,6 +3030,7 @@ private:
     }
 
     uint64_t            space_uid_ = detail::g_next_space_uid.fetch_add(1, std::memory_order_relaxed);
+    uint16_t            arena_slot_id_ = static_cast<uint16_t>(space_uid_ & (detail::kMaxArenaIds - 1));
     uint64_t            last_gc_end_ns_ = 0;
     uint64_t            cur_gc_start_ns_ = 0;
     config              cfg_;
@@ -2384,6 +3051,8 @@ private:
     std::atomic<bool>   gc_requested_{false};
     std::atomic<bool>   gc_in_progress_{false};
     std::atomic<bool>   has_persistent_roots_{false};
+    std::atomic<bool>   shared_roots_dirty_{false};
+    std::atomic<bool>   needs_root_seal_{false};
     uint8_t             epoch_            = 1;
     bool                cur_is_minor_     = false;
     bool                force_major_next_ = false;
@@ -2411,6 +3080,7 @@ private:
     std::mutex               worklist_mtx_;
     std::atomic<size_t>      shared_worklist_len_{0};
     detail::InternalVec<detail::BlockMeta*> shared_worklist_;
+    detail::InternalVec<LargeSlice>         shared_large_slices_;
 
     std::atomic<detail::ThreadSlot*>         slots_head_{nullptr};
     std::atomic<size_t>                      num_slots_{0};
@@ -2461,7 +3131,11 @@ public:
     }
 
     var& operator=(T* ptr) noexcept {
-        if (slot_) *slot_ = reinterpret_cast<uintptr_t>(ptr);
+        if (slot_) {
+            const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+            *slot_ = v;
+            if (sp_ && v != 0) sp_->note_root_mutation(v);
+        }
         return *this;
     }
 
@@ -2470,7 +3144,11 @@ public:
     }
 
     void reset(T* ptr = nullptr) noexcept {
-        if (slot_) *slot_ = reinterpret_cast<uintptr_t>(ptr);
+        if (slot_) {
+            const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+            *slot_ = v;
+            if (sp_ && v != 0) sp_->note_root_mutation(v);
+        }
     }
 
     T* get() const noexcept { return slot_ ? reinterpret_cast<T*>(*slot_) : nullptr; }
@@ -2692,6 +3370,8 @@ HWY_NOINLINE uintptr_t refill_stride_bin(TlsFastState& tls, space* sp, ThreadSlo
         sp->safepoint_and_collect(slot, &sp_marker);
 
         tls.in_gc_internal = false;
+    } else if (slot && HWY_UNLIKELY(slot->eden_bytes >= slot->eden_collect_bytes)) {
+        sp->collect_thread_local_eden(tls, slot);
     }
 
     const bool is_noscan = (ch_kind == kChNoScan);
@@ -2726,10 +3406,9 @@ HWY_NOINLINE uintptr_t refill_stride_bin(TlsFastState& tls, space* sp, ThreadSlo
         bm.meta = m;
 
         if (!is_recycled) {
-            const uint64_t tag = (sp->stats_.collections == 0)
-                ? ((sp->space_uid_ << 16) | (static_cast<uint64_t>(w) << 2) | (is_noscan ? 2ULL : 1ULL))
-                : 0ULL;
-            if (tag == 0 || m->fast_full_tag != tag) {
+            const uint64_t tag =
+                (sp->space_uid_ << 16) | (static_cast<uint64_t>(w) << 2) | (is_noscan ? 2ULL : 1ULL);
+            if (m->fast_full_tag != tag) {
                 set_slot_range_bits(m->alloc_bits, 0, m->capacity);
                 m->fast_full_tag = tag;
             }
@@ -2822,7 +3501,7 @@ inline void register_dtor_entry(void* obj, void (*destroy)(void*) noexcept) noex
         const uint16_t slot_idx = static_cast<uint16_t>((static_cast<uint64_t>(word_off) * m->recip24) >> 24);
         tls->slot->local_dtors.push_back({obj, m, nullptr, slot_idx, destroy});
     } else if ((addr - sp->large_base_) < sp->large_size_) {
-        auto* lh = reinterpret_cast<LargeHeader*>(addr - 32);
+        auto* lh = reinterpret_cast<LargeHeader*>(addr - 48);
         tls->slot->local_dtors.push_back({obj, nullptr, lh, 0, destroy});
     }
 }

@@ -1,13 +1,13 @@
 // ============================================================================
-// bench_cpp.cpp — Comprehensive 7-Scenario Benchmark Suite on Apple Silicon M4
+// bench_cpp.cpp — Comprehensive W1-W8 Benchmark Suite on Apple Silicon M4
 // Compares:
 //   1. PulseGC (Unmodified `new`)  — Zero struct & zero call-site intrusion
 //   2. PulseGC (Typed `pulse::make`) — Zero struct intrusion + compile-time NOSCAN
-//   3. Mimalloc-3List              — 32MiB Segment + 64KiB Page 3-List Sharded FreeList
+//   3. Microsoft mimalloc          — Official upstream microsoft/mimalloc (<mimalloc.h>)
 //   4. Apple libmalloc             — macOS native std::malloc / std::free
 // ============================================================================
 #include "pulse/pulse_gc.hpp"
-#include "mimalloc_sharded.hpp"
+#include <mimalloc.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory_resource>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -26,6 +26,37 @@ using Clock = std::chrono::steady_clock;
 
 static inline double elapsed_sec(Clock::time_point t0, Clock::time_point t1) {
     return std::chrono::duration<double>(t1 - t0).count();
+}
+
+// Steel-manned inline helpers calling official upstream Microsoft mimalloc fast paths
+template <size_t kSize>
+[[gnu::always_inline]] static inline void* real_mi_alloc() noexcept {
+    if constexpr (kSize <= MI_SMALL_SIZE_MAX) {
+        return ::mi_malloc_small(kSize);
+    } else {
+        return ::mi_malloc(kSize);
+    }
+}
+
+template <size_t kSize>
+[[gnu::always_inline]] static inline void real_mi_free(void* p) noexcept {
+    ::mi_free_size(p, kSize);
+}
+
+static std::string mimalloc_label() {
+    char buf[64];
+#if MI_MALLOC_VERSION >= 10000
+    std::snprintf(buf, sizeof(buf), "mimalloc v%d.%d.%d",
+                  MI_MALLOC_VERSION / 10000,
+                  (MI_MALLOC_VERSION / 100) % 100,
+                  MI_MALLOC_VERSION % 100);
+#else
+    std::snprintf(buf, sizeof(buf), "mimalloc v%d.%d.%d",
+                  MI_MALLOC_VERSION / 100,
+                  (MI_MALLOC_VERSION / 10) % 10,
+                  MI_MALLOC_VERSION % 10);
+#endif
+    return std::string(buf);
 }
 
 // ============================================================================
@@ -107,9 +138,9 @@ TreeNode* build_tree_pulse_make(int depth, int64_t item) {
     return pulse::make<TreeNode>(item, l, r);
 }
 
-// 3. Mimalloc 3-List Sharded
+// 3. Official Microsoft mimalloc (<mimalloc.h>)
 TreeNode* build_tree_mi(int depth, int64_t item) {
-    auto* mem = static_cast<TreeNode*>(mi_bench::mi_alloc(sizeof(TreeNode)));
+    auto* mem = static_cast<TreeNode*>(real_mi_alloc<sizeof(TreeNode)>());
     if (depth == 0) return ::new (mem) TreeNode{item, nullptr, nullptr};
     TreeNode* l = build_tree_mi(depth - 1, item * 2 - 1);
     TreeNode* r = build_tree_mi(depth - 1, item * 2);
@@ -120,7 +151,7 @@ void free_tree_mi(TreeNode* n) noexcept {
     if (!n) return;
     free_tree_mi(n->left);
     free_tree_mi(n->right);
-    mi_bench::mi_free(n, sizeof(TreeNode));
+    real_mi_free<sizeof(TreeNode)>(n);
 }
 
 // 4. Apple System malloc/free
@@ -160,7 +191,7 @@ static void record_row(const char* wl, const char* eng, uint64_t total_objs, dou
                        size_t gcs = 0, double avg_us = 0.0, double max_us = 0.0) {
     const double mops = (total_objs / 1e6) / sec;
     g_results.push_back({wl, eng, sec, mops, gcs, avg_us, max_us});
-    std::printf("  %-18s | %-22s | %7.3f s | %8.2f M objs/s | GCs: %4zu | Pause avg/max: %6.1f / %6.1f us\n",
+    std::printf("  %-18s | %-24s | %7.3f s | %8.2f M objs/s | GCs: %4zu | Pause avg/max: %6.1f / %6.1f us\n",
                 wl, eng, sec, mops, gcs, avg_us, max_us);
     std::fflush(stdout);
 }
@@ -174,6 +205,7 @@ void run_w1_ephemeral() {
     constexpr int kDepth = 11; // (2^12 - 1) = 4095 nodes/req
     constexpr uint64_t kNodesPerTree = (1ULL << (kDepth + 1)) - 1;
     constexpr uint64_t kTotalObjs = kThreads * kReqsPerThread * kNodesPerTree; // 16,380,000
+    const std::string mi_name = mimalloc_label();
 
     std::printf("\n=== [W1] 8-Thread Ephemeral Request AST Burst (%llu objs, 0%% escape) ===\n",
                 static_cast<unsigned long long>(kTotalObjs));
@@ -229,9 +261,9 @@ void run_w1_ephemeral() {
                    st.max_pause_ns / 1000.0);
     }
 
-    // 3. Mimalloc 3-List Sharded
+    // 3. Official Microsoft mimalloc
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -248,7 +280,7 @@ void run_w1_ephemeral() {
         }
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load());
-        record_row("W1_Ephemeral_8T", "Mimalloc-3List", kTotalObjs, elapsed_sec(t0, Clock::now()));
+        record_row("W1_Ephemeral_8T", mi_name.c_str(), kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
     // 4. Apple System libmalloc
@@ -283,6 +315,7 @@ void run_w2_binary_trees(int num_threads, const char* label) {
     const uint64_t resident_objs = (1ULL << (kResidentDepth + 1)) - 1;
     const uint64_t total_objs    = resident_objs +
         static_cast<uint64_t>(num_threads) * trees_per_thread * ((1ULL << (kChurnDepth + 1)) - 1);
+    const std::string mi_name = mimalloc_label();
 
     std::printf("\n=== [%s] BinaryTrees (%dT, %llu objs, Resident Depth-15 Tree Pinned) ===\n",
                 label, num_threads, static_cast<unsigned long long>(total_objs));
@@ -345,9 +378,9 @@ void run_w2_binary_trees(int num_threads, const char* label) {
                    st.max_pause_ns / 1000.0);
     }
 
-    // 3. Mimalloc-3List
+    // 3. Official Microsoft mimalloc
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         auto t0 = Clock::now();
         TreeNode* long_lived = build_tree_mi(kResidentDepth, 42);
         std::vector<std::thread> ts;
@@ -366,7 +399,7 @@ void run_w2_binary_trees(int num_threads, const char* label) {
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load() + check_tree(long_lived));
         free_tree_mi(long_lived);
-        record_row(label, "Mimalloc-3List", total_objs, elapsed_sec(t0, Clock::now()));
+        record_row(label, mi_name.c_str(), total_objs, elapsed_sec(t0, Clock::now()));
     }
 
     // 4. Apple libmalloc
@@ -422,6 +455,7 @@ void run_w3_cross_thread() {
     constexpr size_t kMsgsPerPair = 2'000'000; // 2 objects per msg = 4M objs/pair = 16M objs total!
     constexpr size_t kBatchesPerPair = kMsgsPerPair / MsgBatch::kBatch;
     constexpr uint64_t kTotalObjs = kPairs * kMsgsPerPair * 2;
+    const std::string mi_name = mimalloc_label();
 
     std::printf("\n=== [W3] Cross-Thread Producer->Consumer (4P->4C, 64-Batch, %llu 32B objs) ===\n",
                 static_cast<unsigned long long>(kTotalObjs));
@@ -495,9 +529,9 @@ void run_w3_cross_thread() {
                    st.max_pause_ns / 1000.0);
     }
 
-    // 2. Mimalloc-3List (64-Batch, Consumer calls mi_free across threads -> xthread_free CAS!)
+    // 2. Official Microsoft mimalloc (64-Batch, Consumer calls mi_free_size across threads!)
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         SpscBatchRing rings[kPairs];
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
@@ -509,9 +543,9 @@ void run_w3_cross_thread() {
                 for (size_t b = 0; b < kBatchesPerPair; ++b) {
                     for (size_t k = 0; k < MsgBatch::kBatch; ++k) {
                         const int64_t seq = static_cast<int64_t>(b * MsgBatch::kBatch + k);
-                        auto* sub = ::new (mi_bench::mi_alloc(sizeof(MsgPacket)))
+                        auto* sub = ::new (real_mi_alloc<sizeof(MsgPacket)>())
                             MsgPacket{seq, 1, nullptr, p};
-                        local_batch[k] = ::new (mi_bench::mi_alloc(sizeof(MsgPacket)))
+                        local_batch[k] = ::new (real_mi_alloc<sizeof(MsgPacket)>())
                             MsgPacket{seq, 2, sub, p};
                     }
                     size_t h = r.head.load(std::memory_order_relaxed);
@@ -536,8 +570,8 @@ void run_w3_cross_thread() {
                     for (size_t k = 0; k < MsgBatch::kBatch; ++k) {
                         MsgPacket* pkt = local_batch[k];
                         acc += pkt->payload + pkt->sub->payload;
-                        mi_bench::mi_free(pkt->sub, sizeof(MsgPacket));
-                        mi_bench::mi_free(pkt, sizeof(MsgPacket));
+                        real_mi_free<sizeof(MsgPacket)>(pkt->sub);
+                        real_mi_free<sizeof(MsgPacket)>(pkt);
                     }
                 }
                 sum.fetch_add(acc, std::memory_order_relaxed);
@@ -545,7 +579,7 @@ void run_w3_cross_thread() {
         }
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load());
-        record_row("W3_CrossThread_8T", "Mimalloc-3List", kTotalObjs, elapsed_sec(t0, Clock::now()));
+        record_row("W3_CrossThread_8T", mi_name.c_str(), kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
     // 3. Apple libmalloc (64-Batch)
@@ -609,6 +643,7 @@ void run_w4_cyclic_cache() {
     constexpr size_t kWindow = 16384; // 16384 pairs * 2 * 8T = 262,144 permanently live cyclic objects
     constexpr size_t kStepsPerThread = 1'000'000; // 2M objs/thread = 16M cyclic objects
     constexpr uint64_t kTotalObjs = kThreads * kStepsPerThread * 2;
+    const std::string mi_name = mimalloc_label();
 
     std::printf("\n=== [W4] High-Survival Cyclic Graph Window (8T, 262K live cyclic objs, %llu total) ===\n",
                 static_cast<unsigned long long>(kTotalObjs));
@@ -643,9 +678,9 @@ void run_w4_cyclic_cache() {
                    st.max_pause_ns / 1000.0);
     }
 
-    // 2. Mimalloc-3List (Must manually break cycles & free old pair on eviction)
+    // 2. Official Microsoft mimalloc (Must manually break cycles & free old pair on eviction)
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -655,12 +690,12 @@ void run_w4_cyclic_cache() {
                 for (size_t i = 0; i < kStepsPerThread; ++i) {
                     const size_t slot = i & (kWindow - 1);
                     if (CycleNode* old = win[slot]) {
-                        mi_bench::mi_free(old->next, sizeof(CycleNode));
-                        mi_bench::mi_free(old, sizeof(CycleNode));
+                        real_mi_free<sizeof(CycleNode)>(old->next);
+                        real_mi_free<sizeof(CycleNode)>(old);
                     }
-                    auto* a = ::new (mi_bench::mi_alloc(sizeof(CycleNode)))
+                    auto* a = ::new (real_mi_alloc<sizeof(CycleNode)>())
                         CycleNode{static_cast<int64_t>(i), nullptr, nullptr, t};
-                    auto* b = ::new (mi_bench::mi_alloc(sizeof(CycleNode)))
+                    auto* b = ::new (real_mi_alloc<sizeof(CycleNode)>())
                         CycleNode{static_cast<int64_t>(i + 1), a, nullptr, t};
                     a->next = b;
                     win[slot] = a;
@@ -669,8 +704,8 @@ void run_w4_cyclic_cache() {
                 for (auto* p : win) {
                     if (p) {
                         acc += p->val + p->next->val;
-                        mi_bench::mi_free(p->next, sizeof(CycleNode));
-                        mi_bench::mi_free(p, sizeof(CycleNode));
+                        real_mi_free<sizeof(CycleNode)>(p->next);
+                        real_mi_free<sizeof(CycleNode)>(p);
                     }
                 }
                 sum.fetch_add(acc, std::memory_order_relaxed);
@@ -678,7 +713,7 @@ void run_w4_cyclic_cache() {
         }
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load());
-        record_row("W4_CyclicCache_8T", "Mimalloc-3List", kTotalObjs, elapsed_sec(t0, Clock::now()));
+        record_row("W4_CyclicCache_8T", mi_name.c_str(), kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
     // 3. Apple libmalloc
@@ -727,6 +762,7 @@ void run_w5_heterogeneous() {
     constexpr size_t kDocsPerThread = 400'000; // 4 allocs/doc = 1.6M objs/thread = 12.8M mixed objs
     constexpr size_t kWindow = 2048;
     constexpr uint64_t kTotalObjs = kThreads * kDocsPerThread * 4;
+    const std::string mi_name = mimalloc_label();
 
     std::printf("\n=== [W5] Heterogeneous Mixed Sizes + 128B Scalar Embedding (8T, %llu objs) ===\n",
                 static_cast<unsigned long long>(kTotalObjs));
@@ -795,9 +831,9 @@ void run_w5_heterogeneous() {
                    st.max_pause_ns / 1000.0);
     }
 
-    // 3. Mimalloc-3List
+    // 3. Official Microsoft mimalloc
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -807,26 +843,26 @@ void run_w5_heterogeneous() {
                 for (size_t i = 0; i < kDocsPerThread; ++i) {
                     const size_t slot = i & (kWindow - 1);
                     if (DocHeader* old = win[slot]) {
-                        mi_bench::mi_free(old->terms->next, sizeof(TermNode));
-                        mi_bench::mi_free(old->terms, sizeof(TermNode));
-                        mi_bench::mi_free(old->emb, sizeof(Embedding128));
-                        mi_bench::mi_free(old, sizeof(DocHeader));
+                        real_mi_free<sizeof(TermNode)>(old->terms->next);
+                        real_mi_free<sizeof(TermNode)>(old->terms);
+                        real_mi_free<sizeof(Embedding128)>(old->emb);
+                        real_mi_free<sizeof(DocHeader)>(old);
                     }
-                    auto* t1  = ::new (mi_bench::mi_alloc(sizeof(TermNode))) TermNode{static_cast<int64_t>(i), nullptr, 1};
-                    auto* t2  = ::new (mi_bench::mi_alloc(sizeof(TermNode))) TermNode{static_cast<int64_t>(i + 1), t1, 2};
-                    auto* emb = ::new (mi_bench::mi_alloc(sizeof(Embedding128))) Embedding128{};
+                    auto* t1  = ::new (real_mi_alloc<sizeof(TermNode)>()) TermNode{static_cast<int64_t>(i), nullptr, 1};
+                    auto* t2  = ::new (real_mi_alloc<sizeof(TermNode)>()) TermNode{static_cast<int64_t>(i + 1), t1, 2};
+                    auto* emb = ::new (real_mi_alloc<sizeof(Embedding128)>()) Embedding128{};
                     emb->v[0] = static_cast<float>(i & 255);
-                    auto* doc = ::new (mi_bench::mi_alloc(sizeof(DocHeader))) DocHeader{static_cast<int64_t>(i), t2, emb, t};
+                    auto* doc = ::new (real_mi_alloc<sizeof(DocHeader)>()) DocHeader{static_cast<int64_t>(i), t2, emb, t};
                     win[slot] = doc;
                 }
                 int64_t acc = 0;
                 for (auto* d : win) {
                     if (d) {
                         acc += d->terms->tf + static_cast<int64_t>(d->emb->v[0]);
-                        mi_bench::mi_free(d->terms->next, sizeof(TermNode));
-                        mi_bench::mi_free(d->terms, sizeof(TermNode));
-                        mi_bench::mi_free(d->emb, sizeof(Embedding128));
-                        mi_bench::mi_free(d, sizeof(DocHeader));
+                        real_mi_free<sizeof(TermNode)>(d->terms->next);
+                        real_mi_free<sizeof(TermNode)>(d->terms);
+                        real_mi_free<sizeof(Embedding128)>(d->emb);
+                        real_mi_free<sizeof(DocHeader)>(d);
                     }
                 }
                 sum.fetch_add(acc, std::memory_order_relaxed);
@@ -834,7 +870,7 @@ void run_w5_heterogeneous() {
         }
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load());
-        record_row("W5_HeteroNOSCAN_8T", "Mimalloc-3List", kTotalObjs, elapsed_sec(t0, Clock::now()));
+        record_row("W5_HeteroNOSCAN_8T", mi_name.c_str(), kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
     // 4. Apple libmalloc
@@ -936,7 +972,6 @@ void run_w7_realtime_isolation() {
     pulse::space gc({.arena_bytes = 2ULL << 30, .collect_bytes = 8ULL << 20}); // Frequent GC cycles!
     std::atomic<bool> stop{false};
 
-    // 2 Dedicated Unmanaged Real-Time Threads (NOT attached to `pulse::space`!)
     std::vector<uint64_t> rt_samples[2];
     rt_samples[0].reserve(250'000);
     rt_samples[1].reserve(250'000);
@@ -947,7 +982,6 @@ void run_w7_realtime_isolation() {
             double state = 1.0 + r;
             while (!stop.load(std::memory_order_relaxed)) {
                 const auto t0 = Clock::now();
-                // Tight ~3-4 us deterministic DSP/HFT math kernel
                 for (int k = 0; k < 2000; ++k) {
                     state = state * 0.999999 + 0.000001 * k;
                 }
@@ -960,7 +994,6 @@ void run_w7_realtime_isolation() {
         });
     }
 
-    // 6 Heavy GC Threads churning cyclic windows continuously
     std::vector<std::thread> gc_workers;
     for (int t = 0; t < 6; ++t) {
         gc_workers.emplace_back([&, t] {
@@ -997,13 +1030,8 @@ void run_w7_realtime_isolation() {
                 all_samples.size(), pct(0.50), pct(0.99), pct(0.999), pct(0.9999), pct(1.0));
 }
 
-
 // ============================================================================
-// W8: Multi-Parent Shared DAG + Cyclic Equivalence e-Graph IR Pass (8T, 32.77M)
-// Models realistic function-wide compiler/e-Graph IR optimization passes
-// (8,192 32B SSA/e-Graph nodes = 256 KiB per pass > L1D cache) with function-wide
-// diamond CSE sharing + 3-node equivalence cycles, where naive tree-free crashes
-// with double-free / infinite-loop UB.
+// W8: Multi-Parent Shared DAG + Cyclic Equivalence e-Graph IR Pass (8T, 39.32M)
 // ============================================================================
 struct DagNode {
     int64_t  op_hash;
@@ -1018,16 +1046,6 @@ struct DagNodeSp {
     std::shared_ptr<DagNodeSp>  in0;
     std::shared_ptr<DagNodeSp>  in1;
     std::shared_ptr<DagNodeSp>  equiv;
-};
-
-template <typename T>
-struct MiStlAlloc {
-    using value_type = T;
-    MiStlAlloc() noexcept = default;
-    template <typename U> constexpr MiStlAlloc(const MiStlAlloc<U>&) noexcept {}
-    T* allocate(std::size_t n) { return static_cast<T*>(mi_bench::mi_alloc(n * sizeof(T))); }
-    void deallocate(T* p, std::size_t n) noexcept { mi_bench::mi_free(p, n * sizeof(T)); }
-    template <typename U> bool operator==(const MiStlAlloc<U>&) const noexcept { return true; }
 };
 
 struct FlatPtrVisitedSet {
@@ -1077,6 +1095,8 @@ void run_w8_complex_dag() {
     constexpr int kPassesPerThread = 600;
     constexpr int kNodesPerPass    = 8192; // 256 KiB IR DAG per pass (>128 KiB L1D)
     constexpr uint64_t kTotalObjs  = static_cast<uint64_t>(kThreads) * kPassesPerThread * kNodesPerPass; // 39,321,600
+    const std::string mi_dedup_name = mimalloc_label() + " (Dedup)";
+    const std::string mi_sp_name    = mimalloc_label() + " (shared_ptr)";
 
     std::printf("\n=== [W8] Shared Multi-Parent Cyclic e-Graph / IR DAG (8T, %llu 32B nodes) ===\n",
                 static_cast<unsigned long long>(kTotalObjs));
@@ -1095,7 +1115,7 @@ void run_w8_complex_dag() {
                     pulse::guard _(local_gc);
                     DagNode* prev = nullptr;
                     for (int i = 0; i < kNodesPerPass; ++i) {
-                        DagNode* p0 = prev; // spanning spine ensures 100% reachability of all 8,192 nodes
+                        DagNode* p0 = prev;
                         DagNode* p1 = (i >= 16) ? ssa[((static_cast<uint32_t>(i) * 2654435761U) >> 23) & (i < 512 ? 15 : 511)] : prev;
                         auto* n = new DagNode{static_cast<int64_t>(i ^ p ^ t), p0, p1, nullptr};
                         if (i >= 16 && (i & 3) == 3) {
@@ -1103,7 +1123,7 @@ void run_w8_complex_dag() {
                             DagNode* b = ssa[(i - 2) & 511];
                             a->equiv = b;
                             b->equiv = n;
-                            n->equiv = a; // 3-node equivalence ring!
+                            n->equiv = a;
                         }
                         ssa[i & 511] = n;
                         prev = n;
@@ -1120,9 +1140,9 @@ void run_w8_complex_dag() {
         record_row("W8_ComplexDAG_8T", "PulseGC (raw new)", kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
-    // 2. Mimalloc-3List (Steel-manned Flat Open-Addressed Hash Visited-Set Deduplicated Free)
+    // 2. Official Microsoft mimalloc (Steel-manned Flat Open-Addressed Hash Visited-Set Deduplicated Free)
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
@@ -1138,7 +1158,7 @@ void run_w8_complex_dag() {
                     for (int i = 0; i < kNodesPerPass; ++i) {
                         DagNode* p0 = prev;
                         DagNode* p1 = (i >= 16) ? ssa[((static_cast<uint32_t>(i) * 2654435761U) >> 23) & (i < 512 ? 15 : 511)] : prev;
-                        auto* n = ::new (mi_bench::mi_alloc(sizeof(DagNode)))
+                        auto* n = ::new (real_mi_alloc<sizeof(DagNode)>())
                             DagNode{static_cast<int64_t>(i ^ p ^ t), p0, p1, nullptr};
                         if (i >= 16 && (i & 3) == 3) {
                             DagNode* a = ssa[((static_cast<uint32_t>(i) * 2246822519U) >> 23) & (i < 512 ? 15 : 511)];
@@ -1165,7 +1185,7 @@ void run_w8_complex_dag() {
                         if (cur->in0 && visited->insert(cur->in0)) stack.push_back(cur->in0);
                         if (cur->in1 && visited->insert(cur->in1)) stack.push_back(cur->in1);
                         if (cur->equiv && visited->insert(cur->equiv)) stack.push_back(cur->equiv);
-                        mi_bench::mi_free(cur, sizeof(DagNode));
+                        real_mi_free<sizeof(DagNode)>(cur);
                     }
                 }
                 sum.fetch_add(acc, std::memory_order_relaxed);
@@ -1173,18 +1193,18 @@ void run_w8_complex_dag() {
         }
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load());
-        record_row("W8_ComplexDAG_8T", "Mimalloc-3List (Dedup)", kTotalObjs, elapsed_sec(t0, Clock::now()));
+        record_row("W8_ComplexDAG_8T", mi_dedup_name.c_str(), kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
-    // 3. Mimalloc-3List + Idiomatic C++20 `std::allocate_shared` Reference-Counted DAG
+    // 3. Official Microsoft mimalloc (`mi_stl_allocator`) + C++20 `std::allocate_shared`
     {
-        mi_bench::reset_arena();
+        ::mi_collect(true);
         auto t0 = Clock::now();
         std::vector<std::thread> ts;
         std::atomic<int64_t> sum{0};
         for (int t = 0; t < kThreads; ++t) {
             ts.emplace_back([&, t] {
-                MiStlAlloc<DagNodeSp> alloc{};
+                mi_stl_allocator<DagNodeSp> alloc{};
                 std::vector<std::shared_ptr<DagNodeSp>> arena_handles(kNodesPerPass);
                 std::shared_ptr<DagNodeSp> ssa[512];
                 int64_t acc = 0;
@@ -1228,7 +1248,7 @@ void run_w8_complex_dag() {
         }
         for (auto& th : ts) th.join();
         g_sink.fetch_add(sum.load());
-        record_row("W8_ComplexDAG_8T", "Mimalloc (shared_ptr)", kTotalObjs, elapsed_sec(t0, Clock::now()));
+        record_row("W8_ComplexDAG_8T", mi_sp_name.c_str(), kTotalObjs, elapsed_sec(t0, Clock::now()));
     }
 
     // 4. Apple libmalloc (Flat Open-Addressed Hash Visited-Set Deduplicated Free)
@@ -1288,9 +1308,10 @@ void run_w8_complex_dag() {
 }
 
 int main() {
-    std::printf("====================================================================================================\n");
-    std::printf("  C++20 PulseGC (Google Highway NEON) vs Mimalloc-3List vs Apple libmalloc Benchmark Suite\n");
-    std::printf("====================================================================================================\n");
+    std::printf("======================================================================================================\n");
+    std::printf("  C++20 PulseGC (Google Highway NEON) vs Official Microsoft %s (MI_MALLOC_VERSION=%d) vs libmalloc\n",
+                mimalloc_label().c_str(), MI_MALLOC_VERSION);
+    std::printf("======================================================================================================\n");
 
     run_w1_ephemeral();
     run_w2_binary_trees(1, "W2a_BinTrees_1T");
