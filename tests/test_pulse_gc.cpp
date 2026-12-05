@@ -264,6 +264,33 @@ int main() {
         assert(custom_eden_gc.get_stats().collections >= 1);
     }
 
-    std::printf("[7/7] ALL PulseGC correctness, topology adaptation, MMU write-watch & concurrency tests PASSED!\n");
+    // [8] Verify `pulse::lexical_region` nested LIFO rewind & overflow safety
+    {
+        const uint64_t m_outer = pulse::lexical_region::enter();
+        auto* p_small = static_cast<uint64_t*>(pulse::lexical_region::alloc(64));
+        assert(p_small != nullptr);
+        p_small[0] = 0xCAFEBABE12345678ULL;
+        auto* p_outer_big = static_cast<uint64_t*>(pulse::lexical_region::alloc(64ULL << 20));
+        assert(p_outer_big != nullptr);
+        p_outer_big[0] = 0x1122334455667788ULL;
+
+        const uint64_t m_inner = pulse::lexical_region::enter();
+        auto* p_inner_big = static_cast<uint64_t*>(pulse::lexical_region::alloc(32ULL << 20));
+        assert(p_inner_big != nullptr);
+        p_inner_big[0] = 0x99AABBCCDDEEFF00ULL;
+        pulse::lexical_region::leave(m_inner);
+
+        // Outer allocations must remain intact after inner lexical rewind!
+        assert(p_small[0] == 0xCAFEBABE12345678ULL);
+        assert(p_outer_big[0] == 0x1122334455667788ULL);
+        pulse::lexical_region::leave(m_outer);
+
+        const uint64_t m_reuse = pulse::lexical_region::enter();
+        auto* p_reused = static_cast<uint64_t*>(pulse::lexical_region::alloc(64));
+        assert(p_reused == p_small); (void)p_reused;
+        pulse::lexical_region::leave(m_reuse);
+    }
+
+    std::printf("[8/8] ALL PulseGC correctness, lexical_region, topology adaptation, MMU write-watch & concurrency tests PASSED!\n");
     return 0;
 }
