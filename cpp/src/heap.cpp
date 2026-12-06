@@ -3,8 +3,7 @@
 // - Deterministic type registration & exclusive reclaim modes (TRACED / TRACED_LAZY_FIN / MANUAL)
 // - 3-Tier allocation (Tier 1 <=256B, Tier 2 320B..8KiB geometric Immix, Tier 3 >8KiB spans + >4MiB kLargeSpan)
 // - Thread-local Eden collection + parallel spin-then-park STW + Dekker-safe dct8_foreign_call
-// - Signal-free full default (BARRIER_NONE), card-table generational (BARRIER_CARD_TABLE),
-//   and opt-in MMU write-watch (BARRIER_WRITE_WATCH)
+// - Signal-free full default (BARRIER_NONE) and card-table generational (BARRIER_CARD_TABLE)
 #include "internal.hpp"
 
 #include <algorithm>
@@ -21,13 +20,6 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h> // Only _mm_pause() in spin-wait
-#endif
-
-#if defined(__APPLE__) && defined(__aarch64__)
-#include <arm_acle.h>
-#define DCT8_FAST_APPLE_ARM64_TSD 1
-#else
-#define DCT8_FAST_APPLE_ARM64_TSD 0
 #endif
 
 namespace dct8::detail {
@@ -85,7 +77,6 @@ struct alignas(64) HeapAttachment {
     std::atomic<bool>                  in_gc_helper{false};
     bool                               is_inline          = false;
     std::uint8_t                       eden_epoch         = 1;
-    int                                last_cpu_id        = -1;
     std::size_t                        assigned_worker_id = ~std::size_t{0};
     std::size_t                        nesting            = 0;
     std::size_t                        eden_bytes         = 0;
@@ -579,7 +570,6 @@ struct dct8_heap {
     std::atomic<bool>        gc_requested_{false};
     std::atomic<bool>        has_persistent_roots_{false};
     std::atomic<bool>        shared_roots_dirty_{false};
-    std::atomic<bool>        needs_root_seal_{false};
     std::atomic<bool>        has_large_spans_{false};
     std::atomic<std::size_t> live_roots_{0};
     std::atomic<std::size_t> root_walker_count_{0};
@@ -590,6 +580,7 @@ struct dct8_heap {
 
     std::uint8_t             epoch_                  = 1;
     bool                     cur_is_minor_           = false;
+    bool                     cur_explicit_major_     = false;
     std::atomic<bool>        force_major_next_{false};
     bool                     has_mature_finalizers_  = false;
     std::size_t              major_mature_threshold_ = 512;
@@ -633,13 +624,15 @@ struct dct8_heap {
     dct8::detail::InternalVec<HeapAttachment*> slot_snapshot_;
 
     // Off-heap roots (inline 32-slot fast buffer + 4096-slot overflow slabs) & VM root walkers
+    // (All root & walker mutations serialize under block_mtx_, which is also held continuously
+    // across prep_parallel_collection_locked..finish_parallel_collection_locked.)
     std::uintptr_t                          inline_roots_[INLINE_ROOT_CAP]{};
     std::atomic<std::size_t>                inline_roots_used_{0};
     dct8::detail::InternalVec<std::uintptr_t*> root_slabs_;
     std::atomic<std::size_t>                   root_slab_pos_{0};
     dct8::detail::InternalVec<std::uintptr_t*> free_root_slots_;
     dct8::detail::InternalVec<dct8::detail::RootWalkerEntry> root_walkers_;
-    std::uint32_t                              next_walker_id_ = 1;
+    std::uint32_t                              next_walker_id_       = 1;
 
     // Deterministic type registry (0 = UNTYPED_TYPE_DESC; 1..N = types_[tid-1])
     mutable std::mutex                         type_mtx_;
@@ -656,7 +649,6 @@ struct dct8_heap {
     dct8::detail::InternalVec<BlockMeta*>              mature_blocks_;
     dct8::detail::InternalVec<BlockMeta*>              dirty_mature_snapshot_;
     dct8::detail::InternalVec<std::uint8_t>            clean_upgrade_flags_;
-    dct8::detail::InternalVec<BlockMeta*>              to_unprotect_blocks_;
     dct8::detail::SmallInternalVec<BlockMeta*, 32>     next_nursery_blocks_;
     dct8::detail::InternalVec<BlockMeta*>      next_mature_blocks_;
     dct8::detail::InternalVec<BlockMeta*>      empty_blocks_;
@@ -695,28 +687,22 @@ struct dct8_heap {
         heap_id_ = dct8::detail::alloc_heap_id();
         if (cfg_in) cfg_ = *cfg_in;
 
-        if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-            dct8::detail::ensure_write_watch_installed();
-        }
-        dct8::detail::g_wp_tripped_hints[heap_id_ & (dct8::detail::kWpHintBuckets - 1U)].store(
-            0U, std::memory_order_relaxed);
-
-        const auto&         topo    = dct8::detail::detected_cache_topology();
+        const auto&         sizing  = dct8::detail::detected_cache_sizing();
         const std::uint32_t n_heaps = dct8::detail::g_active_heap_count.fetch_add(1U, std::memory_order_relaxed) + 1U;
         resolved_collect_bytes_     = (cfg_.collect_bytes != 0)
                                           ? dct8::detail::align_block_size(cfg_.collect_bytes)
-                                          : topo.default_collect_bytes;
-        std::size_t auto_eden       = topo.default_eden_bytes;
+                                          : sizing.default_collect_bytes;
+        std::size_t auto_eden       = sizing.default_eden_bytes;
         if (n_heaps > 1U) {
             const std::size_t l2_share = dct8::detail::align_block_size(
-                std::max<std::size_t>(std::size_t{256ULL << 10}, topo.l2_per_cluster_bytes / n_heaps));
+                std::max<std::size_t>(std::size_t{256ULL << 10}, sizing.l2_bytes / n_heaps));
             auto_eden = std::min(auto_eden, l2_share);
         }
         resolved_eden_bytes_ = (cfg_.eden_bytes != 0)
                                    ? dct8::detail::align_block_size(cfg_.eden_bytes)
                                    : std::min(resolved_collect_bytes_, auto_eden);
-        allow_adaptive_expand_  = (cfg_.collect_bytes == 0)
-                                  || (resolved_collect_bytes_ >= (topo.default_collect_bytes >> 1));
+        allow_adaptive_expand_ = (cfg_.collect_bytes == 0)
+                                 || (resolved_collect_bytes_ >= (sizing.default_collect_bytes >> 1));
         effective_collect_bytes_.store(resolved_collect_bytes_, std::memory_order_relaxed);
 
         // Link pre-allocated inline attachment slots (zero posix_memalign up to 4 concurrent threads!)
@@ -741,8 +727,6 @@ struct dct8_heap {
 
         std::lock_guard<std::mutex> lk(mtx_);
         std::lock_guard<std::mutex> blk_lk(block_mtx_);
-
-        unprotect_all_mature_locked();
 
         if (auto* tls = dct8::detail::current_thread_slot_try()) {
             if (tls->last_heap_id == heap_id_) {
@@ -1070,97 +1054,21 @@ struct dct8_heap {
     }
 
     // ------------------------------------------------------------------------
-    // Write-Watch & Card-Table Helpers
-    // ------------------------------------------------------------------------
-    static void batch_mprotect_blocks(dct8::detail::InternalVec<BlockMeta*>& blks,
-                                      bool                                   writable,
-                                      dct8::detail::WpBlockState             new_state) noexcept {
-        if (blks.empty()) return;
-        if (blks.size() > 1) {
-            std::sort(blks.begin(), blks.end(),
-                      [](const BlockMeta* a, const BlockMeta* b) { return a->block_addr < b->block_addr; });
-        }
-        std::size_t i = 0;
-        while (i < blks.size()) {
-            const std::uintptr_t run_start = blks[i]->block_addr;
-            std::uintptr_t       run_end   = run_start + dct8::detail::kBlockSize;
-            blks[i]->wp_state.store(new_state, std::memory_order_release);
-            ++i;
-            while (i < blks.size() && blks[i]->block_addr == run_end) {
-                blks[i]->wp_state.store(new_state, std::memory_order_release);
-                run_end += dct8::detail::kBlockSize;
-                ++i;
-            }
-            dct8::detail::os_vm_protect(reinterpret_cast<void*>(run_start), run_end - run_start, writable);
-        }
-    }
-
-    void unprotect_all_mature_locked() noexcept {
-        if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-            dct8::detail::InternalVec<BlockMeta*> clean_list;
-            for (BlockMeta* m : mature_blocks_) {
-                if (m->wp_state.load(std::memory_order_relaxed) == dct8::detail::kWpMatureClean) {
-                    clean_list.push_back(m);
-                } else {
-                    m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
-                }
-            }
-            batch_mprotect_blocks(clean_list, /*writable=*/true, dct8::detail::kWpNursery);
-            for (BlockMeta* sp : tier3_spans_) {
-                if (sp->wp_state.load(std::memory_order_relaxed) == dct8::detail::kWpMatureClean) {
-                    dct8::detail::os_vm_protect(reinterpret_cast<void*>(sp->block_addr),
-                                                sp->span_blocks * dct8::detail::kBlockSize, /*writable=*/true);
-                }
-                for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                    sp[k].wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
-                }
-            }
-            for (ChunkHeader* ch : large_spans_) {
-                if (ch->large_wp_state.load(std::memory_order_relaxed) == dct8::detail::kWpMatureClean) {
-                    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ch) & ~dct8::detail::kChunkMask;
-                    dct8::detail::os_vm_protect(reinterpret_cast<void*>(base + dct8::detail::kChunkHeaderBytes),
-                                                ch->mmap_bytes - dct8::detail::kChunkHeaderBytes, /*writable=*/true);
-                }
-                ch->large_wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
-            }
-        } else {
-            for (BlockMeta* m : mature_blocks_) {
-                m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
-            }
-            for (BlockMeta* sp : tier3_spans_) {
-                sp->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
-            }
-            for (ChunkHeader* ch : large_spans_) {
-                ch->large_wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
-            }
-        }
-        mature_blocks_.clear();
-        dct8::detail::g_wp_tripped_hints[heap_id_ & (dct8::detail::kWpHintBuckets - 1U)].store(
-            0U, std::memory_order_relaxed);
-    }
-
-    // ------------------------------------------------------------------------
     // Off-Heap Roots & Walkers
     // ------------------------------------------------------------------------
     void note_root_mutation(std::uintptr_t ptr_val) noexcept {
         if (ptr_val == 0) return;
         if (active_thread_count(std::memory_order_acquire) > 1U) {
             shared_roots_dirty_.store(true, std::memory_order_release);
-        } else {
-            needs_root_seal_.store(true, std::memory_order_release);
         }
     }
 
     std::uintptr_t* alloc_root_slot(std::uintptr_t init_val) noexcept {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<std::mutex> lk(block_mtx_);
         has_persistent_roots_.store(true, std::memory_order_relaxed);
         live_roots_.fetch_add(1U, std::memory_order_relaxed);
-        if (init_val != 0) {
-            if (active_thread_count(std::memory_order_relaxed) > 1U) {
-                shared_roots_dirty_.store(true, std::memory_order_release);
-            } else {
-                needs_root_seal_.store(true, std::memory_order_release);
-            }
+        if (init_val != 0 && active_thread_count(std::memory_order_relaxed) > 1U) {
+            shared_roots_dirty_.store(true, std::memory_order_release);
         }
         std::uintptr_t* slot = nullptr;
         if (!free_root_slots_.empty()) {
@@ -1194,7 +1102,7 @@ struct dct8_heap {
 
     void free_root_slot(std::uintptr_t* slot) noexcept {
         if (!slot) return;
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<std::mutex> lk(block_mtx_);
         __atomic_store_n(slot, std::uintptr_t{0}, __ATOMIC_RELEASE);
         free_root_slots_.push_back(slot);
         live_roots_.fetch_sub(1U, std::memory_order_relaxed);
@@ -1202,13 +1110,14 @@ struct dct8_heap {
 
     void set_root_slot(std::uintptr_t* slot, std::uintptr_t new_ptr) noexcept {
         if (!slot) return;
+        std::lock_guard<std::mutex> lk(block_mtx_);
         __atomic_store_n(slot, new_ptr, __ATOMIC_RELEASE);
         if (new_ptr != 0) note_root_mutation(new_ptr);
     }
 
     std::uint32_t add_root_walker(dct8_root_walker_fn fn, void* ctx) noexcept {
         if (!fn) return 0;
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<std::mutex> lk(block_mtx_);
         has_persistent_roots_.store(true, std::memory_order_release);
         shared_roots_dirty_.store(true, std::memory_order_release);
         const std::uint32_t id = next_walker_id_++;
@@ -1218,7 +1127,7 @@ struct dct8_heap {
     }
 
     void remove_root_walker(std::uint32_t walker_id) noexcept {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<std::mutex> lk(block_mtx_);
         for (std::size_t i = 0; i < root_walkers_.size(); ++i) {
             if (root_walkers_[i].id == walker_id) {
                 root_walkers_[i] = root_walkers_.back();
@@ -1233,19 +1142,8 @@ struct dct8_heap {
     // Thread Attach / Detach / Eden Helpers
     // ------------------------------------------------------------------------
     bool can_use_local_eden() const noexcept {
-        if (shared_roots_dirty_.load(std::memory_order_acquire)
-            || needs_root_seal_.load(std::memory_order_acquire)) {
-            return false;
-        }
-        if (has_persistent_roots_.load(std::memory_order_acquire)) {
-            if (cfg_.barrier_mode != DCT8_BARRIER_WRITE_WATCH) return false;
-            if (dct8::detail::g_wp_tripped_hints[heap_id_ & (dct8::detail::kWpHintBuckets - 1U)].load(
-                    std::memory_order_acquire)
-                != 0U) {
-                return false;
-            }
-        }
-        return true;
+        return !shared_roots_dirty_.load(std::memory_order_acquire)
+               && !has_persistent_roots_.load(std::memory_order_acquire);
     }
 
     struct TlsInspectorGuard {
@@ -1459,9 +1357,11 @@ struct dct8_heap {
     void fast_reset_all_locked() noexcept {
         std::lock_guard<std::mutex> blk_lk(block_mtx_);
         const bool                  clear_cards = should_clear_cards();
-        if (!mature_blocks_.empty() || active_span_count_.load(std::memory_order_relaxed) > 0) {
-            unprotect_all_mature_locked();
+        for (BlockMeta* m : mature_blocks_) {
+            if (clear_cards) dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
+            m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
         }
+        mature_blocks_.clear();
         for (HeapAttachment* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
             if (auto* e = s->eden) {
                 for (BlockMeta* sp : e->eden_tier3_spans) {
@@ -1493,6 +1393,8 @@ struct dct8_heap {
         for (std::size_t i = all_blocks_.size(); i > 0; --i) {
             BlockMeta*      m   = all_blocks_[i - 1U];
             HeapAttachment* ow  = m->owner_slot;
+            if (clear_cards) dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
+            m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
             m->capacity         = 0;
             m->eden_slot.store(nullptr, std::memory_order_relaxed);
             m->live_slots       = 0;
@@ -1514,22 +1416,14 @@ struct dct8_heap {
     }
 
     void promote_and_seal_nursery_locked() noexcept {
-        if (cfg_.barrier_mode == DCT8_BARRIER_NONE) {
-            needs_root_seal_.store(false, std::memory_order_release);
-            return;
-        }
-        dct8::detail::InternalVec<BlockMeta*> to_prot;
+        if (cfg_.barrier_mode != DCT8_BARRIER_CARD_TABLE) return;
         for (BlockMeta* m : nursery_blocks_) {
             if (m->capacity > 0 && m->live_slots > 0) {
                 m->eden_slot.store(nullptr, std::memory_order_relaxed);
                 mature_blocks_.push_back(m);
                 if (m->is_noscan == 0U) {
-                    if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-                        to_prot.push_back(m);
-                    } else {
-                        dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
-                        m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                    }
+                    dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
+                    m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                 } else {
                     m->wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
                 }
@@ -1545,97 +1439,35 @@ struct dct8_heap {
 
         for (BlockMeta* m : mature_blocks_) {
             m->eden_slot.store(nullptr, std::memory_order_relaxed);
-            if (m->is_noscan == 0U
-                && m->wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpMatureClean) {
-                if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-                    to_prot.push_back(m);
-                } else {
-                    dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
-                    m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                }
+            if (m->is_noscan == 0U) {
+                dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
+                m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
             }
         }
-        if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-            batch_mprotect_blocks(to_prot, /*writable=*/false, dct8::detail::kWpMatureClean);
-            for (BlockMeta* sp : tier3_spans_) {
+        for (BlockMeta* sp : tier3_spans_) {
+            for (std::size_t k = 0; k < sp->span_blocks; ++k) {
+                sp[k].eden_slot.store(nullptr, std::memory_order_relaxed);
+            }
+            if (sp->is_noscan == 0U) {
                 for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                    sp[k].eden_slot.store(nullptr, std::memory_order_relaxed);
+                    dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(sp + k));
                 }
-                if (sp->is_noscan == 0U
-                    && sp->wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpMatureClean) {
-                    for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                        sp[k].wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                    }
-                    dct8::detail::os_vm_protect(reinterpret_cast<void*>(sp->block_addr),
-                                                sp->span_blocks * dct8::detail::kBlockSize, /*writable=*/false);
-                } else if (sp->is_noscan != 0U) {
-                    sp->wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
-                }
-            }
-            for (ChunkHeader* ch : large_spans_) {
-                ch->large_eden_slot.store(nullptr, std::memory_order_relaxed);
-                if (ch->large_is_noscan == 0U
-                    && ch->large_wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpMatureClean) {
-                    ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ch) & ~dct8::detail::kChunkMask;
-                    dct8::detail::os_vm_protect(reinterpret_cast<void*>(base + dct8::detail::kChunkHeaderBytes),
-                                                ch->mmap_bytes - dct8::detail::kChunkHeaderBytes, /*writable=*/false);
-                } else if (ch->large_is_noscan != 0U) {
-                    ch->large_wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
-                }
-            }
-        } else if (cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE) {
-            for (BlockMeta* sp : tier3_spans_) {
-                for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                    sp[k].eden_slot.store(nullptr, std::memory_order_relaxed);
-                }
-                if (sp->is_noscan == 0U) {
-                    for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                        dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(sp + k));
-                    }
-                    sp->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                } else {
-                    sp->wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
-                }
-            }
-            constexpr std::size_t kDefLargeCard = dct8::detail::kChunkHeaderBytes >> dct8::detail::kCardShift;
-            for (ChunkHeader* ch : large_spans_) {
-                ch->large_eden_slot.store(nullptr, std::memory_order_relaxed);
-                if (ch->large_is_noscan == 0U) {
-                    auto* cl = dct8::detail::chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(ch));
-                    __atomic_store_n(&cl->cards[dct8::detail::large_span_head_card_idx(ch)],
-                                     static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
-                    __atomic_store_n(&cl->cards[kDefLargeCard], static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
-                    ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                } else {
-                    ch->large_wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
-                }
+                sp->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
+            } else {
+                sp->wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
             }
         }
-        needs_root_seal_.store(false, std::memory_order_release);
-    }
-
-    void seal_shared_roots_locked() noexcept {
-        prep_parallel_collection_locked(1, /*force_major=*/true);
-        run_parallel_mark_worker(0, 1);
-        run_finalizers_before_sweep_locked();
-        run_parallel_sweep_worker();
-        finish_parallel_collection_locked();
-
-        if (cfg_.barrier_mode == DCT8_BARRIER_NONE) {
-            needs_root_seal_.store(false, std::memory_order_release);
-            gc_requested_.store(false, std::memory_order_release);
-            return;
-        }
-
-        std::lock_guard<std::mutex> blk_lk(block_mtx_);
-        for (HeapAttachment* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
-            if (s->has_pending_blocks()) {
-                drain_slot_eden_to_global_locked(s);
+        constexpr std::size_t LARGE_HEAD_CARD = dct8::detail::kChunkHeaderBytes >> dct8::detail::kCardShift;
+        for (ChunkHeader* ch : large_spans_) {
+            ch->large_eden_slot.store(nullptr, std::memory_order_relaxed);
+            if (ch->large_is_noscan == 0U) {
+                auto* cl = dct8::detail::chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(ch));
+                __atomic_store_n(&cl->cards[LARGE_HEAD_CARD], static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
+                ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
+            } else {
+                ch->large_wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
             }
         }
-        promote_and_seal_nursery_locked();
-        gc_requested_.store(false, std::memory_order_release);
     }
 
     void release_attachment(ThreadSlot& tls, HeapAttachment* slot) noexcept {
@@ -1910,14 +1742,14 @@ struct dct8_heap {
 
         traced_live_bytes_.store(live_bytes, std::memory_order_relaxed);
 
-        const auto&       topo      = dct8::detail::detected_cache_topology();
+        const auto&       sizing    = dct8::detail::detected_cache_sizing();
         const std::size_t cur_act   = active_thread_count(std::memory_order_relaxed);
         std::size_t       core_base = resolved_eden_bytes_;
-        std::size_t       core_max  = topo.max_eden_bytes;
+        std::size_t       core_max  = sizing.max_eden_bytes;
         if (cfg_.eden_bytes == 0) {
-            dct8::detail::query_current_cpu_eden_targets(topo, cur_act, core_base, core_max, slot->last_cpu_id);
+            dct8::detail::query_eden_targets(sizing, cur_act, core_base, core_max);
         }
-        const std::size_t base_eden = (fin_blocks_seen >= 8) ? topo.dtor_eden_bytes : core_base;
+        const std::size_t base_eden = (fin_blocks_seen >= 8) ? sizing.dtor_eden_bytes : core_base;
         const std::size_t min_eden  = std::min<std::size_t>(resolved_collect_bytes_, base_eden);
         const std::size_t max_eden  = std::max<std::size_t>(min_eden, std::min<std::size_t>(resolved_collect_bytes_, core_max));
         const std::size_t mult      = (live_bytes >= (core_base >> 1)) ? 12UL : ((live_bytes >= (core_base >> 2)) ? 8UL : 5UL);
@@ -2431,7 +2263,9 @@ struct dct8_heap {
 
         const std::size_t req_bytes = (dyn_bytes > 0) ? dyn_bytes : td->byte_size;
         const std::size_t req_align = (dyn_align > 0) ? std::max<std::size_t>(dyn_align, td->align) : td->align;
-        if (req_align == 0 || (req_align & (req_align - 1U)) != 0) return nullptr;
+        if (req_align == 0 || (req_align & (req_align - 1U)) != 0 || req_align > dct8::detail::kBlockSize) {
+            return nullptr;
+        }
 
         const std::size_t eff_bytes = std::max<std::size_t>(req_bytes, dct8::detail::kMinStrideBytes);
         const std::size_t eff_align = std::max<std::size_t>(req_align, 8U);
@@ -2545,8 +2379,10 @@ struct dct8_heap {
     bool all_active_threads_parked() const noexcept {
         for (HeapAttachment* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
             if (!s->active.load(std::memory_order_acquire)) continue;
-            if (s->in_foreign.load(std::memory_order_acquire)) continue;
-            if (!s->in_gc_helper.load(std::memory_order_acquire)) return false;
+            // Formal Bug #4 (ARMv8.3-RCpc Dekker): seq_cst loads pair with seq_cst in_foreign stores
+            // so ldaprb cannot reorder ahead of GC_LOCK_BIT publication!
+            if (s->in_foreign.load(std::memory_order_seq_cst)) continue;
+            if (!s->in_gc_helper.load(std::memory_order_seq_cst)) return false;
         }
         return true;
     }
@@ -2628,7 +2464,6 @@ struct dct8_heap {
                 return;
             }
             const std::uint32_t my_cycle = gc_cycle_id_.load(std::memory_order_relaxed);
-            caller_slot->last_cpu_id     = dct8::detail::query_current_cpu_id();
             caller_slot->safepoint_sp_lo.store(sp_lo, std::memory_order_relaxed);
             caller_slot->in_gc_helper.store(true, std::memory_order_release);
 
@@ -2729,7 +2564,6 @@ struct dct8_heap {
             if (!is_gc_locked(std::memory_order_acquire) || !gc_requested_.load(std::memory_order_acquire)) {
                 return;
             }
-            caller_slot->last_cpu_id = dct8::detail::query_current_cpu_id();
             caller_slot->safepoint_sp_lo.store(sp_lo, std::memory_order_relaxed);
             caller_slot->in_gc_helper.store(true, std::memory_order_release);
             helper_arrivals_.fetch_add(1U, std::memory_order_acq_rel);
@@ -2826,27 +2660,19 @@ struct dct8_heap {
                 }
             }
         }
-        const bool gen_mode   = (cfg_.barrier_mode != DCT8_BARRIER_NONE);
+        const bool gen_mode   = (cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE);
         const bool want_major = !gen_mode || force_major || has_mature_finalizers_
                                 || (mat_cnt > std::max<std::size_t>(256U, major_mature_threshold_));
-        cur_is_minor_ = !want_major && (mat_cnt > 0 || has_mat_sp);
+        cur_is_minor_       = !want_major && (mat_cnt > 0 || has_mat_sp);
+        cur_explicit_major_ = force_major;
 
         dirty_mature_snapshot_.clear();
         if (cur_is_minor_) {
-            if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-                for (BlockMeta* m : mature_blocks_) {
-                    if (m->wp_state.load(std::memory_order_acquire) == dct8::detail::kWpMatureDirty) {
-                        dirty_mature_snapshot_.push_back(m);
-                    }
-                }
-            } else {
-                // DCT8_BARRIER_CARD_TABLE: check 64 B card line via Highway SIMD!
-                for (BlockMeta* m : mature_blocks_) {
-                    if (m->is_noscan == 0U
-                        && (m->wp_state.load(std::memory_order_relaxed) == dct8::detail::kWpMatureDirty
-                            || dct8::detail::simd_has_dirty_cards(dct8::detail::block_cards_ptr(m)) != 0U)) {
-                        dirty_mature_snapshot_.push_back(m);
-                    }
+            // Signal-free DCT8_BARRIER_CARD_TABLE: check 64 B card line via Highway SIMD!
+            for (BlockMeta* m : mature_blocks_) {
+                if (m->is_noscan == 0U
+                    && dct8::detail::simd_has_dirty_cards(dct8::detail::block_cards_ptr(m)) != 0U) {
+                    dirty_mature_snapshot_.push_back(m);
                 }
             }
             clean_upgrade_flags_.assign(dirty_mature_snapshot_.size(), 0);
@@ -2868,7 +2694,6 @@ struct dct8_heap {
         if (!cur_is_minor_) empty_blocks_.clear();
         next_nursery_blocks_.clear();
         next_mature_blocks_.clear();
-        to_unprotect_blocks_.clear();
     }
 
     static void root_walker_mark_trampoline(void* mark_ctx, const void* child_ptr) {
@@ -2892,20 +2717,20 @@ struct dct8_heap {
         MarkContext stack_ctx = root_ctx;
         stack_ctx.pin_blocks  = true;
 
-        // 1. Off-heap persistent roots (inline 32-slot fast buffer + bounded overflow slabs)
-        const std::size_t inl_cnt = inline_roots_used_.load(std::memory_order_acquire);
+        // 1. Off-heap persistent roots (inline 32-slot fast buffer + overflow slabs; immutable under block_mtx_)
+        const std::size_t inl_cnt = inline_roots_used_.load(std::memory_order_relaxed);
         if (worker_id == 0 && inl_cnt > 0) {
-            dct8::detail::simd_scan_raw_range(root_ctx, inline_roots_, inline_roots_ + inl_cnt);
+            dct8::detail::simd_scan_root_range(root_ctx, inline_roots_, inline_roots_ + inl_cnt);
         }
         const std::size_t n_slabs  = root_slabs_.size();
-        const std::size_t last_cnt = root_slab_pos_.load(std::memory_order_acquire);
+        const std::size_t last_cnt = root_slab_pos_.load(std::memory_order_relaxed);
         for (std::size_t i = worker_id; i < n_slabs; i += num_workers) {
             std::uintptr_t*   slab = root_slabs_[i];
             const std::size_t len  = (i + 1U == n_slabs) ? last_cnt : 4096U;
-            if (len > 0) dct8::detail::simd_scan_raw_range(root_ctx, slab, slab + len);
+            if (len > 0) dct8::detail::simd_scan_root_range(root_ctx, slab, slab + len);
         }
 
-        // 2. Custom VM root walkers (worker 0)
+        // 2. Custom VM root walkers (worker 0; immutable under block_mtx_)
         if (worker_id == 0 && !root_walkers_.empty()) {
             for (const auto& rw : root_walkers_) {
                 rw.fn(rw.ctx, &root_walker_mark_trampoline, &root_ctx);
@@ -2926,31 +2751,23 @@ struct dct8_heap {
             }
         }
 
-        // 4. Dirty mature blocks / spans (Minor GC remembered set)
+        // 4. Dirty mature blocks / spans (Minor GC remembered set via signal-free card table)
         if (minor_gc) {
-            const bool use_cards = (cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE);
             for (std::size_t i = worker_id; i < dirty_mature_snapshot_.size(); i += num_workers) {
                 BlockMeta* dm = dirty_mature_snapshot_[i];
-                // Freshly-promoted kWpMatureDirty blocks have zeroed cards from their nursery
-                // lifetime; scan all live slots before allowing clean upgrade to kWpMatureClean!
-                const bool filter_by_cards =
-                    use_cards && (dm->wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpMatureDirty);
-                const bool has_young = dct8::detail::simd_scan_dirty_mature_block(root_ctx, dm, filter_by_cards);
+                const bool has_young = dct8::detail::simd_scan_dirty_mature_block(root_ctx, dm);
                 if (!has_young) clean_upgrade_flags_[i] = 1;
             }
             if (worker_id == 0) {
-                constexpr std::size_t kDefLargeCard = dct8::detail::kChunkHeaderBytes >> dct8::detail::kCardShift;
+                constexpr std::size_t LARGE_HEAD_CARD = dct8::detail::kChunkHeaderBytes >> dct8::detail::kCardShift;
                 for (BlockMeta* sp : tier3_spans_) {
                     if (sp->is_noscan != 0U) continue;
-                    const std::uint8_t st = sp->wp_state.load(std::memory_order_acquire);
-                    if (st == dct8::detail::kWpNursery) continue;
-                    bool dirty = (st == dct8::detail::kWpMatureDirty);
-                    if (!dirty && use_cards && st == dct8::detail::kWpMatureClean) {
-                        for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                            if (dct8::detail::simd_has_dirty_cards(dct8::detail::block_cards_ptr(sp + k)) != 0U) {
-                                dirty = true;
-                                break;
-                            }
+                    if (sp->wp_state.load(std::memory_order_acquire) == dct8::detail::kWpNursery) continue;
+                    bool dirty = false;
+                    for (std::size_t k = 0; k < sp->span_blocks; ++k) {
+                        if (dct8::detail::simd_has_dirty_cards(dct8::detail::block_cards_ptr(sp + k)) != 0U) {
+                            dirty = true;
+                            break;
                         }
                     }
                     if (!dirty) continue;
@@ -2961,34 +2778,17 @@ struct dct8_heap {
                                                            sp->span_payload_bytes, sp->scan_kind, sp->slot_ptr_mask,
                                                            sp->scan_aux, sp->trace_fn);
                     if (!saw_young) {
-                        if (use_cards) {
-                            for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                                dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(sp + k));
-                            }
-                            sp->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                        } else {
-                            for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                                sp[k].wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                            }
-                            dct8::detail::os_vm_protect(reinterpret_cast<void*>(sp->block_addr),
-                                                        sp->span_blocks * dct8::detail::kBlockSize, /*writable=*/false);
+                        for (std::size_t k = 0; k < sp->span_blocks; ++k) {
+                            dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(sp + k));
                         }
-                    } else {
-                        sp->wp_state.store(dct8::detail::kWpMatureDirty, std::memory_order_release);
+                        sp->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                     }
                 }
                 for (ChunkHeader* ch : large_spans_) {
                     if (ch->large_is_noscan != 0U) continue;
-                    const std::uint8_t st = ch->large_wp_state.load(std::memory_order_acquire);
-                    if (st == dct8::detail::kWpNursery) continue;
-                    auto*             cl    = dct8::detail::chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(ch));
-                    const std::size_t hcard = dct8::detail::large_span_head_card_idx(ch);
-                    bool              dirty = (st == dct8::detail::kWpMatureDirty);
-                    if (!dirty && use_cards && st == dct8::detail::kWpMatureClean) {
-                        dirty = (__atomic_load_n(&cl->cards[hcard], __ATOMIC_RELAXED) != 0U)
-                                || (__atomic_load_n(&cl->cards[kDefLargeCard], __ATOMIC_RELAXED) != 0U);
-                    }
-                    if (!dirty) continue;
+                    if (ch->large_wp_state.load(std::memory_order_acquire) == dct8::detail::kWpNursery) continue;
+                    auto* cl = dct8::detail::chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(ch));
+                    if (__atomic_load_n(&cl->cards[LARGE_HEAD_CARD], __ATOMIC_RELAXED) == 0U) continue;
                     bool        saw_young = false;
                     MarkContext span_ctx  = root_ctx;
                     span_ctx.saw_young    = &saw_young;
@@ -2996,20 +2796,8 @@ struct dct8_heap {
                                                            ch->large_scan_kind, ch->large_ptr_mask, ch->large_scan_aux,
                                                            ch->large_trace_fn);
                     if (!saw_young) {
-                        if (use_cards) {
-                            __atomic_store_n(&cl->cards[hcard], static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
-                            __atomic_store_n(&cl->cards[kDefLargeCard], static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
-                            ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                        } else {
-                            ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                            const std::uintptr_t base =
-                                reinterpret_cast<std::uintptr_t>(ch) & ~dct8::detail::kChunkMask;
-                            dct8::detail::os_vm_protect(
-                                reinterpret_cast<void*>(base + dct8::detail::kChunkHeaderBytes),
-                                ch->mmap_bytes - dct8::detail::kChunkHeaderBytes, /*writable=*/false);
-                        }
-                    } else {
-                        ch->large_wp_state.store(dct8::detail::kWpMatureDirty, std::memory_order_release);
+                        __atomic_store_n(&cl->cards[LARGE_HEAD_CARD], static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
+                        ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                     }
                 }
             }
@@ -3141,34 +2929,35 @@ struct dct8_heap {
         bool               any_mature  = false;
         for (BlockMeta* m : target_vec) {
             if (m->capacity == 0 || !m->finalize_fn) continue;
+            const bool armed = (m->needs_finalize.load(std::memory_order_acquire) != 0U);
             if (cur_is_minor_ && m->wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpNursery) {
-                any_mature = true;
+                if (armed) any_mature = true;
                 continue;
             }
-            if (m->needs_finalize.load(std::memory_order_acquire) != 0U) {
+            if (armed) {
                 run_dead_block_finalizers(m, next_epoch);
+                if (m->survive_age >= 1) any_mature = true;
             }
-            if (m->survive_age >= 1) any_mature = true;
         }
         for (BlockMeta* sp : tier3_spans_) {
             if (!sp->finalize_fn) continue;
+            const bool armed = (sp->needs_finalize.load(std::memory_order_acquire) != 0U);
             if (cur_is_minor_ && sp->wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpNursery) {
-                any_mature = true;
+                if (armed) any_mature = true;
                 continue;
             }
-            if (sp->touched_epoch.load(std::memory_order_relaxed) != next_epoch
-                && sp->needs_finalize.load(std::memory_order_acquire) != 0U) {
+            if (sp->touched_epoch.load(std::memory_order_relaxed) != next_epoch && armed) {
                 sp->finalize_fn(reinterpret_cast<void*>(sp->block_addr + sp->span_payload_offset));
             }
         }
         for (ChunkHeader* ch : large_spans_) {
             if (!ch->large_finalize_fn) continue;
+            const bool armed = (ch->large_needs_finalize.load(std::memory_order_acquire) != 0U);
             if (cur_is_minor_ && ch->large_wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpNursery) {
-                any_mature = true;
+                if (armed) any_mature = true;
                 continue;
             }
-            if (ch->large_marked_epoch.load(std::memory_order_relaxed) != next_epoch
-                && ch->large_needs_finalize.load(std::memory_order_acquire) != 0U) {
+            if (ch->large_marked_epoch.load(std::memory_order_relaxed) != next_epoch && armed) {
                 ch->large_finalize_fn(reinterpret_cast<void*>(ch->large_payload_addr));
             }
         }
@@ -3178,21 +2967,20 @@ struct dct8_heap {
     void run_parallel_sweep_worker() noexcept {
         const std::uint8_t    next_epoch = epoch_;
         const bool            minor_gc   = cur_is_minor_;
-        const bool            gen_mode   = (cfg_.barrier_mode != DCT8_BARRIER_NONE);
+        const bool            gen_mode   = (cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE);
         auto&                 target_vec = minor_gc ? nursery_blocks_ : all_blocks_;
         const std::size_t     total      = target_vec.size();
-        constexpr std::size_t kSweepBatch = 32;
+        constexpr std::size_t SWEEP_BATCH = 32;
 
         dct8::detail::InternalVec<BlockMeta*> loc_empty;
         dct8::detail::InternalVec<BlockMeta*> loc_nursery;
         dct8::detail::InternalVec<BlockMeta*> loc_promoted;
-        dct8::detail::InternalVec<BlockMeta*> loc_unprotect;
         dct8::detail::InternalVec<BlockMeta*> loc_rec;
 
         for (;;) {
-            const std::size_t beg = sweep_cursor_.fetch_add(kSweepBatch, std::memory_order_relaxed);
+            const std::size_t beg = sweep_cursor_.fetch_add(SWEEP_BATCH, std::memory_order_relaxed);
             if (beg >= total) break;
-            const std::size_t end = std::min(total, beg + kSweepBatch);
+            const std::size_t end = std::min(total, beg + SWEEP_BATCH);
 
             for (std::size_t i = beg; i < end; ++i) {
                 BlockMeta* m = target_vec[i];
@@ -3207,9 +2995,7 @@ struct dct8_heap {
                                                     : false;
 
                 if (m->touched_epoch.load(std::memory_order_relaxed) != next_epoch) {
-                    if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH && old_wp == dct8::detail::kWpMatureClean) {
-                        loc_unprotect.push_back(m);
-                    } else if (old_wp != dct8::detail::kWpNursery) {
+                    if (old_wp != dct8::detail::kWpNursery) {
                         m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
                     }
                     if (m->finalize_fn != nullptr) {
@@ -3225,9 +3011,7 @@ struct dct8_heap {
 
                 const std::uint16_t live = dct8::detail::simd_sweep_block(m, /*run_finalizers=*/false);
                 if (live == 0 && !was_pinned) {
-                    if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH && old_wp == dct8::detail::kWpMatureClean) {
-                        loc_unprotect.push_back(m);
-                    } else if (old_wp != dct8::detail::kWpNursery) {
+                    if (old_wp != dct8::detail::kWpNursery) {
                         m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
                     }
                     if (m->finalize_fn != nullptr) {
@@ -3249,13 +3033,14 @@ struct dct8_heap {
 
                 if (should_be_mature) {
                     if (old_wp == dct8::detail::kWpNursery) {
-                        m->wp_state.store(dct8::detail::kWpMatureDirty, std::memory_order_release);
+                        // Freshly promoted from nursery: dirty all 64 cards so the next Minor GC
+                        // scans any pre-promotion edges into surviving nursery blocks.
+                        std::memset(dct8::detail::block_cards_ptr(m), 1, dct8::detail::kCardsPerBlock);
+                        m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                     }
                     loc_promoted.push_back(m);
                 } else {
-                    if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH && old_wp == dct8::detail::kWpMatureClean) {
-                        loc_unprotect.push_back(m);
-                    } else if (old_wp != dct8::detail::kWpNursery) {
+                    if (old_wp != dct8::detail::kWpNursery) {
                         m->wp_state.store(dct8::detail::kWpNursery, std::memory_order_relaxed);
                     }
                     loc_nursery.push_back(m);
@@ -3271,7 +3056,6 @@ struct dct8_heap {
             empty_blocks_.insert(empty_blocks_.end(), loc_empty.begin(), loc_empty.end());
             next_nursery_blocks_.append(loc_nursery.data(), loc_nursery.size());
             next_mature_blocks_.insert(next_mature_blocks_.end(), loc_promoted.begin(), loc_promoted.end());
-            to_unprotect_blocks_.insert(to_unprotect_blocks_.end(), loc_unprotect.begin(), loc_unprotect.end());
             for (BlockMeta* rm : loc_rec) {
                 if (rm->type_id != 0) {
                     type_recyclable_vec_locked(rm->type_id).push_back(rm);
@@ -3301,24 +3085,12 @@ struct dct8_heap {
     void finish_parallel_collection_locked() noexcept {
         const std::uint8_t next_epoch = epoch_;
 
-        if (!to_unprotect_blocks_.empty()) {
-            batch_mprotect_blocks(to_unprotect_blocks_, /*writable=*/true, dct8::detail::kWpNursery);
-            to_unprotect_blocks_.clear();
-        }
-
         if (cur_is_minor_ && !dirty_mature_snapshot_.empty()) {
-            dct8::detail::InternalVec<BlockMeta*> clean_cands;
             for (std::size_t i = 0; i < dirty_mature_snapshot_.size(); ++i) {
-                if (clean_upgrade_flags_[i]) clean_cands.push_back(dirty_mature_snapshot_[i]);
-            }
-            if (!clean_cands.empty()) {
-                if (cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH) {
-                    batch_mprotect_blocks(clean_cands, /*writable=*/false, dct8::detail::kWpMatureClean);
-                } else if (cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE) {
-                    for (BlockMeta* m : clean_cands) {
-                        dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
-                        m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
-                    }
+                if (clean_upgrade_flags_[i]) {
+                    BlockMeta* m = dirty_mature_snapshot_[i];
+                    dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(m));
+                    m->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                 }
             }
         }
@@ -3328,7 +3100,6 @@ struct dct8_heap {
             mature_blocks_.insert(mature_blocks_.end(), next_mature_blocks_.begin(), next_mature_blocks_.end());
         } else {
             mature_blocks_.swap(next_mature_blocks_);
-            major_mature_threshold_ = std::max<std::size_t>(512U, mature_blocks_.size() * 2U);
         }
 
         std::size_t active_cnt = 0;
@@ -3350,8 +3121,14 @@ struct dct8_heap {
             if (alive) {
                 if (!cur_is_minor_ && cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE) {
                     if (sp->is_noscan == 0U) {
-                        for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-                            dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(sp + k));
+                        if (nursery_blocks_.empty()) {
+                            for (std::size_t k = 0; k < sp->span_blocks; ++k) {
+                                dct8::detail::simd_clear_block_cards(dct8::detail::block_cards_ptr(sp + k));
+                            }
+                        } else if (sp->wp_state.load(std::memory_order_relaxed) == dct8::detail::kWpNursery) {
+                            for (std::size_t k = 0; k < sp->span_blocks; ++k) {
+                                std::memset(dct8::detail::block_cards_ptr(sp + k), 1, dct8::detail::kCardsPerBlock);
+                            }
                         }
                         sp->wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                     } else {
@@ -3369,8 +3146,8 @@ struct dct8_heap {
         tier3_spans_.resize(t3_write);
 
         // Sweep >4 MiB kLargeSpans.
-        constexpr std::size_t kDefLargeCard = dct8::detail::kChunkHeaderBytes >> dct8::detail::kCardShift;
-        std::size_t           ls_write      = 0;
+        constexpr std::size_t LARGE_HEAD_CARD = dct8::detail::kChunkHeaderBytes >> dct8::detail::kCardShift;
+        std::size_t           ls_write        = 0;
         for (ChunkHeader* ch : large_spans_) {
             const bool alive =
                 (cur_is_minor_ && ch->large_wp_state.load(std::memory_order_relaxed) != dct8::detail::kWpNursery)
@@ -3379,9 +3156,13 @@ struct dct8_heap {
                 if (!cur_is_minor_ && cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE) {
                     if (ch->large_is_noscan == 0U) {
                         auto* cl = dct8::detail::chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(ch));
-                        __atomic_store_n(&cl->cards[dct8::detail::large_span_head_card_idx(ch)],
-                                         static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
-                        __atomic_store_n(&cl->cards[kDefLargeCard], static_cast<std::uint8_t>(0U), __ATOMIC_RELAXED);
+                        if (nursery_blocks_.empty()) {
+                            __atomic_store_n(&cl->cards[LARGE_HEAD_CARD], static_cast<std::uint8_t>(0U),
+                                             __ATOMIC_RELAXED);
+                        } else if (ch->large_wp_state.load(std::memory_order_relaxed) == dct8::detail::kWpNursery) {
+                            __atomic_store_n(&cl->cards[LARGE_HEAD_CARD], static_cast<std::uint8_t>(1U),
+                                             __ATOMIC_RELAXED);
+                        }
                         ch->large_wp_state.store(dct8::detail::kWpMatureClean, std::memory_order_release);
                     } else {
                         ch->large_wp_state.store(dct8::detail::kWpMatureNoScan, std::memory_order_relaxed);
@@ -3400,15 +3181,12 @@ struct dct8_heap {
         large_spans_.resize(ls_write);
         if (ls_write == 0) has_large_spans_.store(false, std::memory_order_relaxed);
 
-        // Under MMU write-watch, if a user skipped explicit collect() after creating a root,
-        // promote & PROT_READ-seal surviving roots on the first Major GC (never prematurely seal CARD_TABLE blocks!).
-        if (!cur_is_minor_ && cfg_.barrier_mode == DCT8_BARRIER_WRITE_WATCH
-            && needs_root_seal_.load(std::memory_order_acquire)
-            && !shared_roots_dirty_.load(std::memory_order_acquire)
-            && dct8::detail::g_wp_tripped_hints[heap_id_ & (dct8::detail::kWpHintBuckets - 1U)].load(
-                   std::memory_order_acquire)
-                   == 0U) {
+        // Explicit collect() promotes all surviving nursery objects to mature with clean cards.
+        if (cur_explicit_major_ && cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE) {
             promote_and_seal_nursery_locked();
+        }
+        if (!cur_is_minor_) {
+            major_mature_threshold_ = std::max<std::size_t>(512U, mature_blocks_.size() * 2U);
         }
 
         traced_live_bytes_.store(live_payload_bytes, std::memory_order_relaxed);
@@ -3432,11 +3210,11 @@ struct dct8_heap {
             all_blocks_.resize(ab_w);
         }
 
-        const auto&       topo        = dct8::detail::detected_cache_topology();
+        const auto&       sizing      = dct8::detail::detected_cache_sizing();
         const std::size_t min_nursery = (active_cnt <= 1U)
-                                            ? std::min(resolved_collect_bytes_, topo.single_thread_nursery_bytes)
+                                            ? std::min(resolved_collect_bytes_, sizing.single_thread_nursery_bytes)
                                             : resolved_collect_bytes_;
-        const std::size_t max_cap = std::max(resolved_collect_bytes_ * 2U, topo.default_collect_bytes * 3U);
+        const std::size_t max_cap = std::max(resolved_collect_bytes_ * 2U, sizing.default_collect_bytes * 3U);
         std::size_t       next_target = std::clamp(live_payload_bytes * 4U, min_nursery, max_cap);
         const std::uint64_t end_ns    = dct8::detail::now_ns();
         if (allow_adaptive_expand_ && cur_gc_start_ns_ > 0 && last_gc_end_ns_ > 0
@@ -3486,16 +3264,12 @@ struct dct8_heap {
             if (attach_state_.compare_exchange_strong(expected, GC_LOCK_BIT, std::memory_order_seq_cst,
                                                       std::memory_order_relaxed)) {
                 const std::uint64_t t0 = dct8::detail::now_ns();
-                if (cfg_.barrier_mode != DCT8_BARRIER_NONE) {
-                    seal_shared_roots_locked();
-                } else {
-                    prep_parallel_collection_locked(1, /*force_major=*/true);
-                    run_parallel_mark_worker(0, 1);
-                    run_finalizers_before_sweep_locked();
-                    run_parallel_sweep_worker();
-                    finish_parallel_collection_locked();
-                    gc_requested_.store(false, std::memory_order_release);
-                }
+                prep_parallel_collection_locked(1, /*force_major=*/true);
+                run_parallel_mark_worker(0, 1);
+                run_finalizers_before_sweep_locked();
+                run_parallel_sweep_worker();
+                finish_parallel_collection_locked();
+                gc_requested_.store(false, std::memory_order_release);
                 const std::uint64_t pause = dct8::detail::now_ns() - t0;
                 ++stats_.collections;
                 ++stats_.major_collections;
@@ -3534,7 +3308,7 @@ struct dct8_heap {
         auto*        ml  = manual_ledger_.load(std::memory_order_acquire);
         std::int64_t man = ml ? ml->live_bytes.load(std::memory_order_relaxed) : 0;
         // Include currently active unretired MANUAL bump bins on attached threads
-        {
+        if (ml != nullptr) {
             TlsInspectorGuard ig(tls_inspectors_);
             for (HeapAttachment* s = slots_head_.load(std::memory_order_acquire); s != nullptr; s = s->next_slot) {
                 if (!s->active.load(std::memory_order_acquire)) continue;
@@ -3542,7 +3316,7 @@ struct dct8_heap {
                 if (!t) continue;
                 for (std::size_t i = 0; i < DCT8_HOT_BIN_COUNT; ++i) {
                     BlockMeta* m = __atomic_load_n(&t->hot_meta[i].meta, __ATOMIC_ACQUIRE);
-                    if (m && m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
+                    if (m && m->owner_heap_id == heap_id_ && m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
                         const std::uintptr_t cur  = __atomic_load_n(&t->hot.bins[i].cursor, __ATOMIC_RELAXED);
                         const std::uintptr_t base = m->block_addr;
                         if (cur >= base && cur <= base + dct8::detail::kBlockSize) {
@@ -3552,7 +3326,7 @@ struct dct8_heap {
                 }
                 for (std::size_t i = 0; i < dct8::detail::kMediumClassCount; ++i) {
                     BlockMeta* m = __atomic_load_n(&t->medium_meta[i].meta, __ATOMIC_ACQUIRE);
-                    if (m && m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
+                    if (m && m->owner_heap_id == heap_id_ && m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
                         const std::uintptr_t cur  = __atomic_load_n(&t->medium_bins[i].cursor, __ATOMIC_RELAXED);
                         const std::uintptr_t base = m->block_addr;
                         if (cur >= base && cur <= base + dct8::detail::kBlockSize) {
@@ -3618,8 +3392,8 @@ void init_thread_slot(ThreadSlot* tls) noexcept {
 } // namespace
 
 #if DCT8_FAST_APPLE_ARM64_TSD
-namespace {
 std::atomic<pthread_key_t> g_tsd_key_fast{0};
+namespace {
 constexpr std::size_t      TLS_POOL_SIZE   = 32;
 std::atomic<ThreadSlot*>   g_tls_pool[TLS_POOL_SIZE]{};
 std::atomic<std::uint32_t> g_tls_pool_count{0};
@@ -3683,13 +3457,6 @@ pthread_key_t ensure_tsd_key() noexcept {
 }
 } // namespace
 
-ThreadSlot* current_thread_slot_try() noexcept {
-    const pthread_key_t k = g_tsd_key_fast.load(std::memory_order_acquire);
-    if (DCT8_UNLIKELY(k == 0)) return nullptr;
-    const std::uintptr_t tsd_base = __arm_rsr64("tpidrro_el0") & ~std::uintptr_t{7};
-    return static_cast<ThreadSlot*>(reinterpret_cast<void**>(tsd_base)[k]);
-}
-
 DCT8_NOINLINE ThreadSlot* current_thread_slot_get() noexcept {
     const pthread_key_t  k        = ensure_tsd_key();
     const std::uintptr_t tsd_base = __arm_rsr64("tpidrro_el0") & ~std::uintptr_t{7};
@@ -3707,8 +3474,8 @@ DCT8_NOINLINE ThreadSlot* current_thread_slot_get() noexcept {
     return st;
 }
 #else
-namespace {
 DCT8_HIDDEN constinit thread_local ThreadSlot g_portable_tls{};
+namespace {
 
 struct PortableTlsCleanup {
     bool armed = false;
@@ -3719,10 +3486,6 @@ struct PortableTlsCleanup {
 
 thread_local PortableTlsCleanup g_portable_tls_cleanup{};
 } // namespace
-
-ThreadSlot* current_thread_slot_try() noexcept {
-    return g_portable_tls.hot.chunk_bitmap != nullptr ? &g_portable_tls : nullptr;
-}
 
 DCT8_NOINLINE ThreadSlot* current_thread_slot_get() noexcept {
     if (DCT8_UNLIKELY(g_portable_tls.hot.chunk_bitmap == nullptr)) {
@@ -3759,6 +3522,7 @@ void heap_atfork_parent(dct8_heap* heap) noexcept {
 
 void heap_atfork_child(dct8_heap* heap) noexcept {
     if (!heap) return;
+    heap->tls_inspectors_.store(0U, std::memory_order_relaxed);
     ThreadSlot* cur_tls = current_thread_slot_try();
 
     // Prune dead parent threads' attachments & retire/orphan their active MANUAL blocks!
@@ -3780,7 +3544,6 @@ void heap_atfork_child(dct8_heap* heap) noexcept {
         }
     }
     heap->attach_state_.store(static_cast<std::uint64_t>(alive_threads), std::memory_order_relaxed);
-    heap->tls_inspectors_.store(0U, std::memory_order_relaxed);
     heap->gc_requested_.store(false, std::memory_order_relaxed);
 
     heap->worklist_mtx_.unlock();
@@ -3888,6 +3651,7 @@ void* cpp_alloc_general(dct8_thread_hot* tls_hot,
                         dct8_trace_fn    trace_fn) noexcept {
     auto* tls = reinterpret_cast<ThreadSlot*>(tls_hot);
     if (DCT8_UNLIKELY(!tls || !tls->active_heap)) return nullptr;
+    if (DCT8_UNLIKELY(align > kBlockSize || (align != 0U && (align & (align - 1U)) != 0U))) return nullptr;
     dct8_heap*          heap      = tls->active_heap;
     const std::uint16_t eff_align = static_cast<std::uint16_t>(std::max<std::size_t>(align < 8U ? 8U : align, 8U));
     const std::size_t   raw       = align_up(std::max<std::size_t>(bytes, kMinStrideBytes), eff_align);

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* <dct8/jit_abi.h> — Layer 1 Language-Neutral C11/C++20 VM Substrate Contract
  * Hides: unbounded 4 MiB self-describing chunks, 8 MiB chunk_bitmap (+ LA57 fallback),
- *   Stride-Immix/medium/large/kLargeSpan tiers, Highway SIMD mark/sweep, inline per-chunk
- *   card-table/MMU barriers, lock-free MANUAL block recycling, and Dekker safepoints.
+ *   Stride-Immix/medium/large/kLargeSpan tiers, Highway SIMD mark/sweep, signal-free
+ *   per-chunk card-table barriers, lock-free MANUAL block recycling, and Dekker safepoints.
  * Caller contract: register types deterministically before alloc; emit card marks for CARD_TABLE
  *   traced writes; wrap blocking foreign calls in `dct8_foreign_call` (shared multi-thread heaps);
  *   free MANUAL objects via `dct8_manual_free`.
@@ -21,9 +21,7 @@ extern "C" {
 #define DCT8_CHUNK_SHIFT        22u            /* 4 MiB self-describing aligned chunks */
 #define DCT8_CHUNK_SIZE         (1ULL << DCT8_CHUNK_SHIFT)
 #define DCT8_CHUNK_BITMAP_BITS  (1ULL << 26)   /* 48-bit / 256 TiB VA coverage = 8 MiB bitmap */
-#define DCT8_CHUNK_HEADER_BYTES (5ULL << 15)   /* 160 KiB: 8 KiB cards + ChunkHeader + BlockMeta[128] */
-#define DCT8_BLOCK_SHIFT        15u            /* 32 KiB blocks */
-#define DCT8_CARD_SHIFT         9u             /* 512 B/card => 64 B (1 cache line) per 32 KiB block */
+#define DCT8_CARD_SHIFT         9u             /* 512 B/card => 8 KiB cards at chunk +0 */
 #define DCT8_HOT_BIN_COUNT      16u            /* bins[15]@+304 <= ARM64 LDP +504 imm */
 #define DCT8_NO_HOT_BIN         0xFFFFu
 #define DCT8_INVALID_TYPE       0u
@@ -41,9 +39,8 @@ typedef enum dct8_reclaim_mode {
 } dct8_reclaim_mode;
 
 typedef enum dct8_barrier_mode {
-    DCT8_BARRIER_CARD_TABLE  = 0, /* Default for JITs: zero signal handlers / mprotect */
-    DCT8_BARRIER_WRITE_WATCH = 1, /* Opt-in MMU PROT_READ (C++ generational / interpose) */
-    DCT8_BARRIER_NONE        = 2  /* Signal-free non-generational mark-sweep (C++ heap default) */
+    DCT8_BARRIER_CARD_TABLE = 0, /* Signal-free generational card-table barrier (JIT default & C++ generational) */
+    DCT8_BARRIER_NONE       = 1  /* Signal-free non-generational mark-sweep (C++ heap default) */
 } dct8_barrier_mode;
 
 typedef enum dct8_scan_kind {

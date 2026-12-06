@@ -770,18 +770,23 @@ int main() {
     }
 
     // ------------------------------------------------------------------------
-    // [10/10] Explicit opt-in `collection_mode::generational_write_watch` & SIG_DFL restore+raise
+    // [10/10] Signal-free `collection_mode::generational` + `scope::write(...)` (0 SIGSEGV/SIGBUS handlers)
     // ------------------------------------------------------------------------
-    std::printf("[10/10] Testing opt-in MMU PROT_READ write-watch & SIG_DFL non-DCT8 fault chaining...\n");
+    std::printf("[10/10] Testing signal-free generational card-table & scope::write (zero signal handlers)...\n");
     {
-        dct8::heap ww({.collect_bytes = 512ULL << 10, .mode = dct8::collection_mode::generational_write_watch});
-        auto       mature_root = ww.run([&](dct8::scope& s) { return make_tree(s, 11, 5); });
-        ww.collect(); // Seals mature_root blocks PROT_READ!
+        struct sigaction segv_before{};
+        struct sigaction bus_before{};
+        assert(::sigaction(SIGSEGV, nullptr, &segv_before) == 0);
+        assert(::sigaction(SIGBUS, nullptr, &bus_before) == 0);
 
-        ww.run([&](dct8::scope& s) {
+        dct8::heap gen({.collect_bytes = 512ULL << 10, .mode = dct8::collection_mode::generational});
+        auto       mature_root = gen.run([&](dct8::scope& s) { return make_tree(s, 11, 5); });
+        gen.collect(); // Promotes mature_root blocks to mature with clean cards!
+
+        gen.run([&](dct8::scope& s) {
             auto young_leaf = s.make<GraphNode>(7777777, s.make<GraphNode>(8888888, nullptr, nullptr), nullptr);
-            // Raw write into PROT_READ mature block (zero software barrier!)
-            mature_root->left->right->left = young_leaf;
+            // 3-instruction software card-table write barrier (zero mprotect, zero SIGSEGV!)
+            s.write(mature_root->left->right, &GraphNode::left, young_leaf);
 
             for (int i = 0; i < 200'000; ++i) {
                 auto p = s.make<GraphNode>(i, nullptr, nullptr);
@@ -790,25 +795,39 @@ int main() {
             assert(mature_root->left->right->left);
             assert(mature_root->left->right->left->weight == 7777777);
             assert(mature_root->left->right->left->left->weight == 8888888);
+
+            // Also verify slot-ref overload with root<T> directly
+            auto young2 = s.make<GraphNode>(9999999, nullptr, nullptr);
+            s.write(mature_root, mature_root->right, young2);
+            for (int i = 0; i < 100'000; ++i) {
+                auto p = s.make<GraphNode>(i, nullptr, nullptr);
+                asm volatile("" : : "r"(p.get()) : "memory");
+            }
+            assert(mature_root->right && mature_root->right->weight == 9999999);
         });
-        auto st = ww.stats();
-        std::printf("       Write-watch verified across %llu collections (%llu minor)!\n",
+        auto st = gen.stats();
+        std::printf("       Signal-free generational GC verified across %llu collections (%llu minor)!\n",
                     static_cast<unsigned long long>(st.collections),
                     static_cast<unsigned long long>(st.minor_collections));
         assert(st.minor_collections >= 1);
 
-        // Defect #3 verification: real SIGSEGV outside DCT8 terminates by signal (SIG_DFL + raise), NOT _Exit(139)!
-        std::fflush(stdout);
-        pid_t spid = ::fork();
-        assert(spid >= 0);
-        if (spid == 0) {
-            volatile int* bad_ptr = nullptr;
-            *bad_ptr              = 1;
-            ::_exit(0);
+        // Verify DCT8 never installed or altered SIGSEGV / SIGBUS handlers!
+        struct sigaction segv_after{};
+        struct sigaction bus_after{};
+        assert(::sigaction(SIGSEGV, nullptr, &segv_after) == 0);
+        assert(::sigaction(SIGBUS, nullptr, &bus_after) == 0);
+        assert(segv_after.sa_flags == segv_before.sa_flags);
+        assert(bus_after.sa_flags == bus_before.sa_flags);
+        if ((segv_before.sa_flags & SA_SIGINFO) != 0) {
+            assert(segv_after.sa_sigaction == segv_before.sa_sigaction);
+        } else {
+            assert(segv_after.sa_handler == segv_before.sa_handler);
         }
-        int sstatus = 0;
-        ::waitpid(spid, &sstatus, 0);
-        assert(WIFSIGNALED(sstatus) && (WTERMSIG(sstatus) == SIGSEGV || WTERMSIG(sstatus) == SIGBUS));
+        if ((bus_before.sa_flags & SA_SIGINFO) != 0) {
+            assert(bus_after.sa_sigaction == bus_before.sa_sigaction);
+        } else {
+            assert(bus_after.sa_handler == bus_before.sa_handler);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1200,7 +1219,7 @@ int main() {
 
         // (2) Inline 32-root buffer overflowing into 4096-slot root_slabs_ + reuse
         {
-            dct8::heap h({.collect_bytes = 256ULL << 10, .mode = dct8::collection_mode::generational_write_watch});
+            dct8::heap h({.collect_bytes = 256ULL << 10, .mode = dct8::collection_mode::generational});
             std::vector<dct8::root<GraphNode>> roots;
             roots.reserve(80);
             h.run([&](dct8::scope& s) {
@@ -1238,22 +1257,29 @@ int main() {
             }
         }
 
-        // (3) Deferred write-watch root sealing when caller skips explicit gc.collect()
+        // (3) Auto-promotion of dense surviving nursery blocks (skipping explicit collect()) + Minor GC
         {
             dct8::heap h({.collect_bytes = 256ULL << 10,
                           .eden_bytes    = 128ULL << 10,
-                          .mode          = dct8::collection_mode::generational_write_watch});
-            auto       holder = h.run([&](dct8::scope& s) {
-                auto child = s.make<GraphNode>(42, nullptr, nullptr);
-                return s.make<GraphNode>(7, child, nullptr);
+                          .mode          = dct8::collection_mode::generational});
+            // Build a dense chain (> 60% of a 32 KiB block = > 820 24B GraphNodes) WITHOUT calling h.collect()!
+            auto holder = h.run([&](dct8::scope& s) {
+                auto head = s.make<GraphNode>(0, nullptr, nullptr);
+                auto tail = head;
+                for (int i = 1; i < 1000; ++i) {
+                    auto next = s.make<GraphNode>(i, nullptr, nullptr);
+                    s.write(tail, &GraphNode::right, next);
+                    tail = next;
+                }
+                return head;
             });
-            // Intentionally skip h.collect()! Second run must trigger auto-GC, promote & seal holder,
-            // and keep subsequently written young children alive across Minor GC!
+            // Intentionally skip h.collect()! Churn triggers Major GCs that age & auto-promote holder's
+            // dense block with all 64 cards dirtied, then subsequent GCs run as Minor GCs!
             std::int64_t observed = h.run([&](dct8::scope& s) {
                 for (int round = 0; round < 60; ++round) {
-                    auto young   = s.make<GraphNode>(1000 + round, nullptr, nullptr);
-                    holder->left = young;
-                    for (int k = 0; k < 1200; ++k) {
+                    auto young = s.make<GraphNode>(1000 + round, nullptr, nullptr);
+                    s.write(holder, &GraphNode::left, young);
+                    for (int k = 0; k < 2000; ++k) {
                         (void)s.make<GraphNode>(k, nullptr, nullptr);
                     }
                     assert(holder->left->weight == 1000 + round);
@@ -1347,11 +1373,11 @@ int main() {
             });
         }
 
-        // (6) fast_reset -> root flips local_eden -> owned_free reuse under WRITE_WATCH + Minor GC
+        // (6) fast_reset -> root flips local_eden -> owned_free reuse under generational card mode + Minor GC
         {
             dct8::heap h({.collect_bytes = 256ULL << 10,
                           .eden_bytes    = 128ULL << 10,
-                          .mode          = dct8::collection_mode::generational_write_watch});
+                          .mode          = dct8::collection_mode::generational});
             // Ephemeral run populates slot->owned_free_* via fast_reset_all_locked (NOT in nursery_blocks_!).
             h.run([&](dct8::scope& s) {
                 for (int k = 0; k < 2000; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
@@ -1363,11 +1389,11 @@ int main() {
                 auto child = s.make<GraphNode>(77, nullptr, nullptr);
                 return s.make<GraphNode>(99, child, nullptr);
             });
-            h.collect(); // Must drain detached_nursery, promote & PROT_READ-seal holder's recycled owned_free block!
+            h.collect(); // Must drain detached_nursery, promote & clear cards on holder's recycled owned_free block!
             std::int64_t final_w = h.run([&](dct8::scope& s) {
                 for (int round = 0; round < 60; ++round) {
-                    auto young   = s.make<GraphNode>(2000 + round, nullptr, nullptr);
-                    holder->left = young;
+                    auto young = s.make<GraphNode>(2000 + round, nullptr, nullptr);
+                    s.write(holder, &GraphNode::left, young);
                     for (int k = 0; k < 1200; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
                     assert(holder->left->weight == 2000 + round);
                 }
@@ -1432,6 +1458,131 @@ int main() {
                 anchor.join();
             }
             assert(detached_fin_dtors.load(std::memory_order_acquire) == NUM_ITEMS);
+        }
+
+        // (8) Formal Bug #1: derived aggregates (empty & non-empty bases) + non-default-constructible + C-array
+        {
+            struct TagBase {};
+            struct DerivedAgg : TagBase {
+                GraphNode*    p;
+                std::uint64_t tag;
+            };
+            struct NonEmptyBase {
+                std::uint64_t header;
+            };
+            struct DerivedNonEmpty : NonEmptyBase {
+                GraphNode* p;
+            };
+            struct NonDef {
+                std::uint64_t v;
+                NonDef() = delete;
+                explicit NonDef(std::uint64_t x) : v(x) {}
+            };
+            struct ArrWithNonDef {
+                NonDef     a;
+                GraphNode* arr[2];
+            };
+
+            static_assert(std::is_aggregate_v<DerivedAgg>);
+            static_assert(std::is_aggregate_v<DerivedNonEmpty>);
+            static_assert(std::is_aggregate_v<ArrWithNonDef>);
+            // Derived aggregates fall back safely to conservative scan (arity == 0, has_ptr == true)
+            static_assert(dct8::detail::detect_exact_arity<DerivedAgg>() == 0U);
+            static_assert(dct8::detail::detect_exact_arity<DerivedNonEmpty>() == 0U);
+            static_assert(dct8::detail::type_has_any_ptr<DerivedAgg>());
+            static_assert(dct8::detail::type_has_any_ptr<DerivedNonEmpty>());
+            // Non-default-constructible field + C-array detects exact arity 2 & traces arr[0..1]
+            static_assert(dct8::detail::detect_exact_arity<ArrWithNonDef>() == 2U);
+            static_assert(dct8::detail::type_has_any_ptr<ArrWithNonDef>());
+
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            h.run([&](dct8::scope& s) {
+                auto n1 = s.make<GraphNode>(1111, nullptr, nullptr);
+                auto n2 = s.make<GraphNode>(2222, nullptr, nullptr);
+                auto n3 = s.make<GraphNode>(3333, nullptr, nullptr);
+                auto n4 = s.make<GraphNode>(4444, nullptr, nullptr);
+
+                auto d1 = s.make<DerivedAgg>(TagBase{}, n1.get(), 0xAAULL);
+                auto d2 = s.make<DerivedNonEmpty>(NonEmptyBase{0xBBULL}, n2.get());
+                auto a1 = s.make<ArrWithNonDef>(ArrWithNonDef{NonDef{0xCCULL}, {n3.get(), n4.get()}});
+                n1 = n2 = n3 = n4 = nullptr;
+
+                for (int k = 0; k < 4000; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
+                s.collect();
+                assert(d1->p->weight == 1111 && d1->tag == 0xAAULL);
+                assert(d2->p->weight == 2222 && d2->header == 0xBBULL);
+                assert(a1->a.v == 0xCCULL && a1->arr[0]->weight == 3333 && a1->arr[1]->weight == 4444);
+            });
+        }
+
+        // (9) Formal Bug #2: align > 32 KiB rejected so kLargeSpan payload_off is always < 4 MiB
+        {
+            dct8::heap h({.collect_bytes = 256ULL << 10, .mode = dct8::collection_mode::generational});
+            h.run([&](dct8::scope&) {
+                dct8_thread_hot* tls = dct8_tls_hot();
+                assert(dct8_alloc_bytes(tls, 0, 5ULL << 20, 65536U) == nullptr);
+                assert(dct8_alloc_bytes(tls, 0, 5ULL << 20, 4ULL << 20) == nullptr);
+                void* ok = dct8_alloc_bytes(tls, 0, 5ULL << 20, 32768U);
+                assert(ok != nullptr);
+                assert((reinterpret_cast<std::uintptr_t>(ok) & 32767U) == 0U);
+                assert((reinterpret_cast<std::uintptr_t>(ok) & (DCT8_CHUNK_SIZE - 1U)) == 163840U);
+                // Card write on ok must never touch ok's payload byte 0!
+                auto* bytes = static_cast<std::uint8_t*>(ok);
+                bytes[0]    = 0x5AU;
+                dct8_write_barrier_unchecked(ok);
+                assert(bytes[0] == 0x5AU);
+            });
+        }
+
+        // (10) Concurrent add/remove_root_walker + root_alloc/free + collect(): zero UAF & zero missed roots
+        {
+            struct WalkerCtx {
+                std::atomic<bool>     alive{true};
+                std::atomic<uint64_t> visits{0};
+                GraphNode*            pinned_node = nullptr;
+            };
+            auto walker_cb = +[](void* raw, dct8_mark_fn mark, void* mark_ctx) {
+                auto* ctx = static_cast<WalkerCtx*>(raw);
+                assert(ctx->alive.load(std::memory_order_acquire) && "Root walker invoked after remove returned!");
+                ctx->visits.fetch_add(1U, std::memory_order_relaxed);
+                if (ctx->pinned_node != nullptr) mark(mark_ctx, ctx->pinned_node);
+            };
+
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            auto       anchor = h.run([&](dct8::scope& s) {
+                auto leaf = s.make<GraphNode>(0x7777LL, nullptr, nullptr);
+                return s.make<GraphNode>(0x5555LL, leaf, nullptr);
+            });
+            std::atomic<bool> stop{false};
+            std::thread       collector([&] {
+                h.run([&](dct8::scope& s) {
+                    while (!stop.load(std::memory_order_acquire)) {
+                        for (int k = 0; k < 200; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
+                        s.collect();
+                    }
+                });
+            });
+
+            // Repeatedly publish roots & walkers, transfer ownership, unregister, poison, and delete
+            // WalkerCtx from an unattached thread while concurrent collections run!
+            for (int iter = 0; iter < 400; ++iter) {
+                auto*               ctx = new WalkerCtx{};
+                ctx->pinned_node        = anchor.get();
+                const std::uint32_t wid = dct8_add_root_walker(h.raw_handle(), walker_cb, ctx);
+                assert(wid != 0U);
+                std::uintptr_t* rslot = dct8_root_alloc(
+                    h.raw_handle(), reinterpret_cast<std::uintptr_t>(anchor->left.get()));
+                assert(rslot != nullptr);
+                if ((iter & 3) == 0) std::this_thread::yield();
+                assert(reinterpret_cast<const GraphNode*>(*rslot)->weight == 0x7777LL);
+                dct8_root_free(h.raw_handle(), rslot);
+                dct8_remove_root_walker(h.raw_handle(), wid);
+                ctx->alive.store(false, std::memory_order_release);
+                delete ctx;
+            }
+            stop.store(true, std::memory_order_release);
+            collector.join();
+            assert(anchor->weight == 0x5555LL && anchor->left->weight == 0x7777LL);
         }
     }
 

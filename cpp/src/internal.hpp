@@ -19,6 +19,13 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <arm_acle.h>
+#define DCT8_FAST_APPLE_ARM64_TSD 1
+#else
+#define DCT8_FAST_APPLE_ARM64_TSD 0
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define DCT8_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define DCT8_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -26,6 +33,7 @@
 #define DCT8_NOINLINE    __attribute__((noinline))
 #define DCT8_INLINE      inline __attribute__((always_inline))
 #define DCT8_NO_ASAN     __attribute__((no_sanitize("address")))
+#define DCT8_NO_TSAN     __attribute__((no_sanitize("thread")))
 #else
 #define DCT8_LIKELY(x)   (x)
 #define DCT8_UNLIKELY(x) (x)
@@ -33,6 +41,7 @@
 #define DCT8_NOINLINE
 #define DCT8_INLINE      inline
 #define DCT8_NO_ASAN
+#define DCT8_NO_TSAN
 #endif
 
 namespace dct8::detail {
@@ -180,7 +189,7 @@ private:
 inline constexpr std::size_t kChunkShift         = DCT8_CHUNK_SHIFT;                // 22
 inline constexpr std::size_t kChunkSize          = static_cast<std::size_t>(DCT8_CHUNK_SIZE); // 4 MiB
 inline constexpr std::size_t kChunkMask          = kChunkSize - 1U;
-inline constexpr std::size_t kBlockShift         = DCT8_BLOCK_SHIFT;                // 15
+inline constexpr std::size_t kBlockShift         = 15;                              // 32 KiB blocks (private geometry)
 inline constexpr std::size_t kBlockSize          = std::size_t{1} << kBlockShift;   // 32 KiB
 inline constexpr std::size_t kBlockMask          = kBlockSize - 1U;
 inline constexpr std::size_t kCardShift          = DCT8_CARD_SHIFT;                 // 9 (512 B)
@@ -194,15 +203,15 @@ inline constexpr std::size_t kMaxSpanBytes       = kDataBlocksPerChunk * kBlockS
 inline constexpr std::size_t kChunkBitmapBytes   = static_cast<std::size_t>(DCT8_CHUNK_BITMAP_BITS) >> 3; // 8 MiB
 inline constexpr std::uint32_t kChunkMagic       = 0x44435438U; // "DCT8"
 
-inline constexpr std::size_t kMinStrideBytes     = 16;
-inline constexpr std::size_t kMaxSmallWords      = 32;  // 256 B
-inline constexpr std::size_t kMaxSmallSize       = kMaxSmallWords * 8;
-inline constexpr std::size_t kMaxMediumBytes     = 8192;
-inline constexpr std::size_t kMaxMediumWords     = kMaxMediumBytes / 8; // 1024
-inline constexpr std::size_t kSlotWords          = 32;  // 32 * 64 = 2048 slots max (16 B min stride)
-inline constexpr std::size_t kWarmEmptyChunks    = 4;   // 16 MiB warm cache before madvise discard
-inline constexpr std::size_t kMaxTrackedCpus     = 256;
-inline constexpr std::size_t kMediumClassCount   = 20;
+inline constexpr std::size_t kMinStrideBytes        = 16;
+inline constexpr std::size_t kMaxSmallWords         = 32;  // 256 B
+inline constexpr std::size_t kMaxSmallSize          = kMaxSmallWords * 8;
+inline constexpr std::size_t kMaxMediumBytes        = 8192;
+inline constexpr std::size_t kMaxMediumWords        = kMaxMediumBytes / 8; // 1024
+inline constexpr std::size_t kSlotWords             = 32;  // 32 * 64 = 2048 slots max (16 B min stride)
+inline constexpr std::size_t WARM_EMPTY_CHUNKS_LOW  = 4;   // 16 MiB steady-state warm chunk floor
+inline constexpr std::size_t WARM_EMPTY_CHUNKS_HIGH = 8;   // 32 MiB hysteresis high-water mark before madvise
+inline constexpr std::size_t kMediumClassCount      = 20;
 
 inline constexpr std::array<std::uint16_t, kMediumClassCount> kMediumSizeClasses = {
     320,  384,  448,  512,  640,  768,  896,  1024, 1280, 1536,
@@ -233,53 +242,29 @@ inline int medium_class_index(std::size_t bytes, std::size_t align) noexcept {
 extern const std::array<std::uint32_t, kMaxMediumWords + 1> kRecip24;
 
 // ----------------------------------------------------------------------------
-// OS Virtual Memory Abstraction (`os_vm.cpp`)
+// OS Virtual Memory & Lightweight L2 Sizing (`os_vm.cpp`)
 // ----------------------------------------------------------------------------
 void*          os_vm_reserve(std::size_t bytes, bool noreserve) noexcept;
 void*          os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve) noexcept;
 void           os_vm_release(void* ptr, std::size_t bytes) noexcept;
 void           os_vm_discard_pages(void* ptr, std::size_t bytes) noexcept;
-bool           os_vm_protect(void* ptr, std::size_t bytes, bool writable) noexcept;
 std::size_t    os_vm_page_size() noexcept;
 std::uintptr_t os_thread_stack_top() noexcept;
 
-// ----------------------------------------------------------------------------
-// Runtime Hardware Cache Topology (`os_vm.cpp`)
-// ----------------------------------------------------------------------------
-struct CacheTopology {
-    std::size_t   l1d_bytes                   = 64ULL << 10;
-    std::size_t   min_l2_cluster_bytes        = 4ULL << 20;
-    std::size_t   l2_per_cluster_bytes        = 4ULL << 20;
-    std::size_t   total_l2_bytes              = 8ULL << 20;
-    std::size_t   l3_per_cluster_bytes        = 0;
-    std::size_t   total_l3_bytes              = 0;
-    std::size_t   cache_line_bytes            = 64;
-    std::size_t   physical_cores              = 4;
-    std::size_t   logical_cores               = 4;
-    std::size_t   p_core_count                = 4;
-    std::size_t   perf_levels                 = 1;
-    bool          is_heterogeneous            = false;
-    std::size_t   min_core_eden_bytes         = 512ULL << 10;
-    std::size_t   max_core_eden_bytes         = 2ULL << 20;
-    std::size_t   default_eden_bytes          = 2ULL << 20;
-    std::size_t   max_eden_bytes              = 16ULL << 20;
-    std::size_t   dtor_eden_bytes             = 16ULL << 20;
-    std::size_t   single_thread_nursery_bytes = 12ULL << 20;
-    std::size_t   default_collect_bytes       = 40ULL << 20;
-    std::uint32_t cpu_eden_bytes[kMaxTrackedCpus]{};
-    std::uint32_t cpu_max_eden_bytes[kMaxTrackedCpus]{};
-    std::uint32_t cpu_cluster_l2_bytes[kMaxTrackedCpus]{};
-    std::uint16_t cpu_cluster_l2_sharers[kMaxTrackedCpus]{};
-    std::uint32_t cpu_l3_slice_bytes[kMaxTrackedCpus]{};
+struct CacheSizing {
+    std::size_t l2_bytes                    = 4ULL << 20;
+    std::size_t default_eden_bytes          = 2ULL << 20;
+    std::size_t max_eden_bytes              = 16ULL << 20;
+    std::size_t dtor_eden_bytes             = 8ULL << 20;
+    std::size_t single_thread_nursery_bytes = 12ULL << 20;
+    std::size_t default_collect_bytes       = 32ULL << 20;
 };
 
-const CacheTopology& detected_cache_topology() noexcept;
-int                  query_current_cpu_id() noexcept;
-void                 query_current_cpu_eden_targets(const CacheTopology& topo,
-                                                    std::size_t          active_threads,
-                                                    std::size_t&         base_out,
-                                                    std::size_t&         max_out,
-                                                    int&                 cpu_id_out) noexcept;
+const CacheSizing& detected_cache_sizing() noexcept;
+void               query_eden_targets(const CacheSizing& sizing,
+                                      std::size_t        active_threads,
+                                      std::size_t&       base_out,
+                                      std::size_t&       max_out) noexcept;
 
 // ----------------------------------------------------------------------------
 // Inline 4 MiB Self-Describing Chunk & Block Metadata
@@ -300,8 +285,7 @@ enum BlockKind : std::uint8_t {
 enum WpBlockState : std::uint8_t {
     kWpNursery      = 0,
     kWpMatureClean  = 1,
-    kWpMatureDirty  = 2,
-    kWpMatureNoScan = 3,
+    kWpMatureNoScan = 2,
 };
 
 enum WorkState : std::uint32_t {
@@ -470,20 +454,11 @@ DCT8_INLINE std::uint8_t* block_cards_ptr(const BlockMeta* m) noexcept {
     return &chunk_layout_from_addr(m->block_addr)->cards[bi * kCardsPerBlock];
 }
 
-DCT8_INLINE std::size_t large_span_head_card_idx(const ChunkHeader* ch) noexcept {
-    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ch) & ~kChunkMask;
-    const std::uintptr_t off  = ch->large_payload_addr - base;
-    return (off < kChunkSize) ? (off >> kCardShift) : (kChunkHeaderBytes >> kCardShift);
-}
-
 // ----------------------------------------------------------------------------
-// Global Chunk Pool & Write-Watch Interface (`va_pool.cpp`)
+// Global Chunk Pool Interface (`va_pool.cpp`)
 // ----------------------------------------------------------------------------
-inline constexpr std::size_t kWpHintBuckets = 4096;
-
 extern std::atomic<const std::uint64_t*> g_chunk_bitmap_ptr;
 extern std::atomic<const std::uint64_t*> g_continuation_bitmap_ptr;
-extern std::atomic<std::uint8_t>         g_wp_tripped_hints[kWpHintBuckets];
 extern std::atomic<std::uint32_t>        g_has_multi_chunk_spans;
 extern std::atomic<std::uint32_t>        g_active_heap_count;
 
@@ -491,7 +466,6 @@ const std::uint64_t* global_chunk_bitmap() noexcept;
 const std::uint64_t* global_continuation_bitmap() noexcept;
 ChunkHeader*         pool_resolve_continuation_head(std::uintptr_t addr) noexcept;
 std::uint32_t        alloc_heap_id() noexcept;
-void                 ensure_write_watch_installed() noexcept;
 void                 ensure_atfork_registered() noexcept;
 
 BlockMeta*           pool_alloc_blocks(std::uint32_t heap_id, std::size_t count_blocks) noexcept;
@@ -639,8 +613,24 @@ struct alignas(64) ThreadSlot {
 
 static_assert(offsetof(ThreadSlot, hot) == 0, "dct8_thread_hot must sit at +0 of ThreadSlot");
 
-// Fast TLS accessors (`heap.cpp`)
-ThreadSlot* current_thread_slot_try() noexcept;
+// Fast inline TLS accessors (`heap.cpp` defines backing symbols)
+#if DCT8_FAST_APPLE_ARM64_TSD
+extern std::atomic<pthread_key_t> g_tsd_key_fast;
+
+DCT8_INLINE ThreadSlot* current_thread_slot_try() noexcept {
+    const pthread_key_t k = g_tsd_key_fast.load(std::memory_order_acquire);
+    if (DCT8_UNLIKELY(k == 0)) return nullptr;
+    std::uintptr_t tsd_base = 0;
+    asm("mrs %0, tpidrro_el0\n\tand %0, %0, #-8" : "=r"(tsd_base));
+    return static_cast<ThreadSlot*>(reinterpret_cast<void**>(tsd_base)[k]);
+}
+#else
+extern DCT8_HIDDEN constinit thread_local ThreadSlot g_portable_tls;
+
+DCT8_INLINE ThreadSlot* current_thread_slot_try() noexcept {
+    return g_portable_tls.hot.chunk_bitmap != nullptr ? &g_portable_tls : nullptr;
+}
+#endif
 ThreadSlot* current_thread_slot_get() noexcept;
 #if defined(__GNUC__) || defined(__clang__)
 [[gnu::const]] ThreadSlot* current_thread_slot_cached() noexcept;
@@ -676,6 +666,9 @@ void          simd_mark_single_ptr(const MarkContext& ctx, std::uintptr_t cand) 
 void          simd_scan_raw_range(const MarkContext& ctx,
                                   const std::uintptr_t* lo,
                                   const std::uintptr_t* hi) noexcept;
+void          simd_scan_root_range(const MarkContext& ctx,
+                                   const std::uintptr_t* lo,
+                                   const std::uintptr_t* hi) noexcept;
 void          simd_scan_stride_wavefront(const MarkContext& ctx, BlockMeta* m) noexcept;
 void          simd_scan_object_payload(const MarkContext& ctx,
                                        std::uintptr_t     slot_base,
@@ -684,9 +677,7 @@ void          simd_scan_object_payload(const MarkContext& ctx,
                                        std::uint64_t      ptr_mask,
                                        std::uint64_t      scan_aux,
                                        dct8_trace_fn      trace_fn) noexcept;
-bool          simd_scan_dirty_mature_block(const MarkContext& ctx,
-                                           BlockMeta*         m,
-                                           bool               use_card_table) noexcept;
+bool          simd_scan_dirty_mature_block(const MarkContext& ctx, BlockMeta* m) noexcept;
 std::uint8_t  simd_has_dirty_cards(const std::uint8_t* block_cards) noexcept;
 void          simd_clear_block_cards(std::uint8_t* block_cards) noexcept;
 std::uint16_t simd_sweep_block(BlockMeta* m, bool run_finalizers) noexcept;

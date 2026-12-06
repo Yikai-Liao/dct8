@@ -1,13 +1,13 @@
 # Memory and GC semantics
 
-This document defines the virtual-cage, lexical-scope, reachability, write-watch, destructor, and thread-isolation guarantees shared across DCT8 implementations (C++20 today in `cpp/`, and the planned native Rust port in `rust/dct8/`).
+This document defines the virtual-cage, lexical-scope, reachability, generational card-barrier, destructor, and thread-isolation guarantees shared across DCT8 implementations (C++20 today in `cpp/`, and the planned native Rust port in `rust/dct8/`).
 
 ## Two-layer memory model
 
 DCT8 separates two independent memory substrates with distinct guarantees and dependency boundaries:
 
 1. **Virtual-address-isolated lexical arena (`lexical_arena` / `lexical_region`)**: a demand-paged bump allocator with O(1) LIFO rewind and O(1) pointer-membership classification, with zero tracing-GC, SIMD, or signal-handler dependencies.
-2. **Local generational tracing GC (`space`)**: an isolated, non-moving Stride-Immix garbage collector scoped to explicit lexical regions, with hardware write-watched generational barriers and zero pause interference on unmanaged threads.
+2. **Local generational tracing GC (`heap` / `dct8_heap_t`)**: an isolated, non-moving, 100% signal-free Stride-Immix garbage collector scoped to explicit lexical regions, with inline per-chunk software card-table generational barriers and zero pause interference on unmanaged threads.
 
 ## Lexical arena contract
 
@@ -30,16 +30,17 @@ DCT8 separates two independent memory substrates with distinct guarantees and de
 ### Reachability and non-moving slots
 
 - **Non-moving addresses:** live objects are never relocated, so raw pointers (`T*`) and cyclic graphs remain address-stable for the object's lifetime.
-- **Root sources:** collection treats as live roots (a) all persistent `var<T>` handles owned by the `space`, (b) conservative stack words and callee-saved registers (`_setjmp` snapshot) of threads participating in the `space`, and (c) dirty mature blocks recorded by the write-watch barrier during minor collections.
+- **Root sources:** collection treats as live roots (a) all persistent `root<T>` / `dct8_root_alloc` handles and VM root walkers owned by the heap, (b) conservative stack words and callee-saved registers (`_setjmp` snapshot) of threads attached to the heap, and (c) dirty mature blocks recorded by the inline per-chunk card table during minor collections.
 - **Cyclic and multi-parent graphs:** arbitrary reference cycles and multi-parent DAGs become unreachable and are reclaimed automatically once no root path reaches them.
 - **Exact pointer projection (`make<T>`):** compile-time pointer inspection classifies each type as `NOSCAN` only when the type contains no pointer subobjects and is trivially destructible. Pointer-bearing aggregates, private-field classes, and non-trivially-destructible types are never misclassified as `NOSCAN`. Untyped `operator new` allocations scan all pointer-aligned words conservatively.
 
-### Hardware write-watch generational soundness
+### Signal-free card-table generational soundness
 
-- Surviving small-object blocks that age into the mature generation are sealed read-only (`mprotect(..., PROT_READ)`).
-- Any raw store into a sealed mature block traps to the write-watch signal handler (`SIGSEGV` / `SIGBUS`), which checks the faulting address against the global virtual-pool bitmap, unprotects the block (`PROT_READ | PROT_WRITE`), and marks it dirty in the remembered set.
-- Faults outside DCT8's managed virtual pool are forwarded immediately to any previously installed signal handler or re-raised with `SIG_DFL`; DCT8 never swallows unrelated application faults.
-- Subsequent minor collections scan every dirty mature block so young objects referenced only from mature objects always survive.
+- DCT8 is 100% signal-free and `mprotect`-free across all modes (`collection_mode::full` / `DCT8_BARRIER_NONE` and `collection_mode::generational` / `DCT8_BARRIER_CARD_TABLE`). DCT8 never installs `SIGSEGV`/`SIGBUS` handlers and never marks heap pages read-only, keeping kernel syscalls (`read`/`recv`), LLDB, ASan, TSan, CUDA, and embedded host runtimes free of unexpected faults.
+- Each 4 MiB self-describing chunk places an 8 KiB card table (`512 B/card` = `64 B` / 1 cache line per 32 KiB block) at chunk offset `+0`. Under `collection_mode::generational` (C++20 via `scope::write(owner, ...)`), or `DCT8_BARRIER_CARD_TABLE` (C11/JIT via `dct8_write_barrier` / `dct8_write_barrier_unchecked`), mutating a pointer field in a mature object marks its head card in 3 instructions.
+- Blocks freshly auto-promoted from nursery to mature have all 64 cards marked dirty until scanned cleanly, guaranteeing pre-promotion old-to-young references are never missed. Explicit `collect()` promotes all surviving nursery objects and clears mature cards cleanly since the nursery is empty.
+- Subsequent minor collections scan every mature block with at least one dirty card (via Highway SIMD) so young objects referenced only from mature objects always survive.
+- Alignment requests exceeding the 32 KiB block size (`align > 32768`) are rejected (`nullptr`), guaranteeing every `kLargeSpan` object payload starts inside head chunk 0 (`offset = 160 KiB < 4 MiB`) so card writes never alias user payload bytes.
 
 ### Destructors and finalization
 
