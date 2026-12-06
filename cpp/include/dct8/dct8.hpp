@@ -746,20 +746,25 @@ struct GlobalVaPool {
     static void wp_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept;
 
     GlobalVaPool() noexcept {
+#ifdef MAP_NORESERVE
+        constexpr int kVaFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#else
+        constexpr int kVaFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
         void* p = ::mmap(nullptr, kGlobalPoolBytes + kBlockSize,
-                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                         PROT_READ | PROT_WRITE, kVaFlags, -1, 0);
         if (p == MAP_FAILED) std::abort();
         const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
         base = (raw + kBlockSize - 1) & ~(kBlockSize - 1);
         cursor.store(base, std::memory_order_relaxed);
 
         void* wf = ::mmap(nullptr, kTotalPoolBlocks * sizeof(std::atomic<uint8_t>),
-                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                          PROT_READ | PROT_WRITE, kVaFlags, -1, 0);
         if (wf == MAP_FAILED) std::abort();
         wp_flags = static_cast<std::atomic<uint8_t>*>(wf);
 
         void* wa = ::mmap(nullptr, kTotalPoolBlocks * sizeof(std::atomic<uint16_t>),
-                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                          PROT_READ | PROT_WRITE, kVaFlags, -1, 0);
         if (wa == MAP_FAILED) std::abort();
         wp_arena_id = static_cast<std::atomic<uint16_t>*>(wa);
 
