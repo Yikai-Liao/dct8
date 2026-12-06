@@ -35,6 +35,12 @@ files = ["include/dct8/lexical_arena.hpp"]
 forbid_imports = ["^hwy/", "dct8\\.hpp", "pulse_gc\\.hpp"]
 reason = "dct8::lexical_arena must stay a pure 4 GiB virtual-cage bump substrate with zero Highway, signal, or tracing-GC dependencies so JIT runtimes (v16) link it cleanly."
 
+[[boundaries]]
+name = "portable-build-paths"
+files = ["CMakeLists.txt", "include/**/*.hpp", "bench/*.cpp", "tests/*.cpp"]
+forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
+reason = "Use CMake config packages, PkgConfig, or FetchContent rather than machine-specific filesystem paths."
+
 [[max_loc]]
 name = "lexical-arena-concise"
 files = ["include/dct8/lexical_arena.hpp"]

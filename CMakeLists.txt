@@ -10,24 +10,30 @@ set(DCT8_MIMALLOC_SOURCE_DIR "" CACHE PATH "Optional local path to upstream micr
 
 find_package(Threads REQUIRED)
 
-find_package(hwy QUIET)
+find_package(hwy CONFIG QUIET)
 if(TARGET hwy::hwy)
     set(DCT8_HWY_TARGET hwy::hwy)
 else()
-    find_path(HWY_INCLUDE_DIR
-        NAMES hwy/highway.h
-        PATHS /opt/homebrew/include /usr/local/include /usr/include
-        REQUIRED
-    )
-    find_library(HWY_LIBRARY
-        NAMES hwy
-        PATHS /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu
-        REQUIRED
-    )
-    add_library(dct8_hwy_imported INTERFACE)
-    target_include_directories(dct8_hwy_imported SYSTEM INTERFACE "${HWY_INCLUDE_DIR}")
-    target_link_libraries(dct8_hwy_imported INTERFACE "${HWY_LIBRARY}")
-    set(DCT8_HWY_TARGET dct8_hwy_imported)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(DCT8_HWY QUIET IMPORTED_TARGET libhwy)
+    endif()
+    if(TARGET PkgConfig::DCT8_HWY)
+        set(DCT8_HWY_TARGET PkgConfig::DCT8_HWY)
+    else()
+        include(FetchContent)
+        set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            highway
+            GIT_REPOSITORY https://github.com/google/highway.git
+            GIT_TAG        1.2.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(highway)
+        set(DCT8_HWY_TARGET hwy)
+    endif()
 endif()
 
 add_library(dct8 INTERFACE)
