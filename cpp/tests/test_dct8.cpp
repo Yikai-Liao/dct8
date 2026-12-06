@@ -1183,10 +1183,10 @@ int main() {
             std::uint32_t id;
             GraphNode*    p1;
         };
-        static_assert(dct8::detail::kHasConstevalPtrMask<WordAlignedPair>);
-        static_assert(dct8::detail::kHasConstevalPtrMask<NestedWordAligned>);
-        static_assert(dct8::detail::kHasConstevalPtrMask<PtrRing64>);
-        static_assert(!dct8::detail::kHasConstevalPtrMask<PaddedMixed>);
+        static_assert(dct8::detail::HAS_CONSTEVAL_PTR_MASK<WordAlignedPair>);
+        static_assert(dct8::detail::HAS_CONSTEVAL_PTR_MASK<NestedWordAligned>);
+        static_assert(dct8::detail::HAS_CONSTEVAL_PTR_MASK<PtrRing64>);
+        static_assert(!dct8::detail::HAS_CONSTEVAL_PTR_MASK<PaddedMixed>);
         assert(dct8::detail::get_type_ptr_mask<WordAlignedPair>()
                == dct8::detail::compute_type_ptr_mask<WordAlignedPair>());
         assert(dct8::detail::get_type_ptr_mask<NestedWordAligned>()
@@ -1273,9 +1273,9 @@ int main() {
                 GraphNode*   ref;
                 ~RaiiItem() { w2_dtors.fetch_add(1, std::memory_order_relaxed); }
             };
-            constexpr int kThreads    = 6;
-            constexpr int kScopes     = 40;
-            constexpr int kPerScope   = 80;
+            constexpr int NUM_THREADS    = 6;
+            constexpr int NUM_SCOPES     = 40;
+            constexpr int OBJS_PER_SCOPE = 80;
             {
                 dct8::heap               h({.collect_bytes = 256ULL << 10, .eden_bytes = 128ULL << 10});
                 std::atomic<bool>        stop_reader{false};
@@ -1287,13 +1287,13 @@ int main() {
                     }
                 });
                 std::vector<std::thread> workers;
-                workers.reserve(kThreads);
-                for (int t = 0; t < kThreads; ++t) {
+                workers.reserve(NUM_THREADS);
+                for (int t = 0; t < NUM_THREADS; ++t) {
                     workers.emplace_back([&, t] {
-                        for (int sc_i = 0; sc_i < kScopes; ++sc_i) {
+                        for (int sc_i = 0; sc_i < NUM_SCOPES; ++sc_i) {
                             const int got = h.run([&](dct8::scope& s) {
                                 int acc = 0;
-                                for (int k = 0; k < kPerScope; ++k) {
+                                for (int k = 0; k < OBJS_PER_SCOPE; ++k) {
                                     auto g = s.make<GraphNode>(t * 1000 + sc_i * 10 + k, nullptr, nullptr);
                                     auto r = s.make<RaiiItem>(g->weight, g.get());
                                     acc += static_cast<int>(r->val);
@@ -1309,7 +1309,7 @@ int main() {
                 stop_reader.store(true, std::memory_order_release);
                 stats_reader.join();
             }
-            assert(w2_dtors.load(std::memory_order_acquire) == kThreads * kScopes * kPerScope);
+            assert(w2_dtors.load(std::memory_order_acquire) == NUM_THREADS * NUM_SCOPES * OBJS_PER_SCOPE);
         }
 
         // (5) Standard-layout union & struct-with-union compile-time trait + GC tracing
@@ -1328,7 +1328,7 @@ int main() {
             };
             static_assert(std::is_aggregate_v<PtrOrInt> && std::is_standard_layout_v<PtrOrInt>
                           && std::is_union_v<PtrOrInt>);
-            static_assert(!dct8::detail::kHasConstevalPtrMask<PtrOrInt>);
+            static_assert(!dct8::detail::HAS_CONSTEVAL_PTR_MASK<PtrOrInt>);
             static_assert(dct8::detail::type_has_any_ptr<PtrOrInt>());
             static_assert(!dct8::detail::type_has_any_ptr<SmallScalarUnion>());
             assert(dct8::detail::get_type_ptr_mask<PtrOrInt>() == 1ULL);
@@ -1386,7 +1386,7 @@ int main() {
                 std::int64_t magic;
                 ~DetachedFin() { detached_fin_dtors.fetch_add(1, std::memory_order_relaxed); }
             };
-            constexpr int kItems = 64;
+            constexpr int NUM_ITEMS = 64;
             {
                 dct8::heap        h({.collect_bytes = 4ULL << 20, .eden_bytes = 128ULL << 10});
                 std::atomic<bool> anchor_ready{false};
@@ -1407,7 +1407,7 @@ int main() {
                 // Thread B allocates DetachedFin objects in Eden and detaches.
                 std::thread producer([&] {
                     h.run([&](dct8::scope& s) {
-                        for (int i = 0; i < kItems; ++i) {
+                        for (int i = 0; i < NUM_ITEMS; ++i) {
                             auto p = s.make<DetachedFin>(0xBEEF0000LL + i);
                             if (i == 0) shared_first.store(p.get(), std::memory_order_release);
                         }
@@ -1431,7 +1431,7 @@ int main() {
                 release_anchor.store(true, std::memory_order_release);
                 anchor.join();
             }
-            assert(detached_fin_dtors.load(std::memory_order_acquire) == kItems);
+            assert(detached_fin_dtors.load(std::memory_order_acquire) == NUM_ITEMS);
         }
     }
 

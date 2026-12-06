@@ -500,10 +500,10 @@ void ThreadSlot::drop_all_traced_bins_fast() noexcept {
 // Per-thread attach stack (inline 8-frame fast path, unbounded overflow for deep nesting)
 static thread_local SmallInternalVec<SavedOuterFrame, 8> g_attach_stack;
 
-inline constexpr dct8_type_id kVecNoscanTypeId   = kInternalTypeBit | 0U;
-inline constexpr dct8_type_id kVecPtrRangeTypeId = kInternalTypeBit | 1U;
+inline constexpr dct8_type_id VEC_NOSCAN_TYPE_ID   = kInternalTypeBit | 0U;
+inline constexpr dct8_type_id VEC_PTR_RANGE_TYPE_ID = kInternalTypeBit | 1U;
 
-inline constexpr TypeDesc kUntypedTypeDesc = []() constexpr {
+inline constexpr TypeDesc UNTYPED_TYPE_DESC = []() constexpr {
     TypeDesc td{};
     td.type_id      = 0;
     td.reclaim_mode = DCT8_RECLAIM_TRACED;
@@ -512,9 +512,9 @@ inline constexpr TypeDesc kUntypedTypeDesc = []() constexpr {
     return td;
 }();
 
-inline constexpr TypeDesc kVecNoscanTypeDesc = []() constexpr {
+inline constexpr TypeDesc VEC_NOSCAN_TYPE_DESC = []() constexpr {
     TypeDesc td{};
-    td.type_id      = kVecNoscanTypeId;
+    td.type_id      = VEC_NOSCAN_TYPE_ID;
     td.reclaim_mode = DCT8_RECLAIM_TRACED;
     td.scan_kind    = DCT8_SCAN_POINTER_FREE;
     td.is_noscan    = 1;
@@ -522,9 +522,9 @@ inline constexpr TypeDesc kVecNoscanTypeDesc = []() constexpr {
     return td;
 }();
 
-inline constexpr TypeDesc kVecPtrRangeTypeDesc = []() constexpr {
+inline constexpr TypeDesc VEC_PTR_RANGE_TYPE_DESC = []() constexpr {
     TypeDesc td{};
-    td.type_id      = kVecPtrRangeTypeId;
+    td.type_id      = VEC_PTR_RANGE_TYPE_ID;
     td.reclaim_mode = DCT8_RECLAIM_TRACED;
     td.scan_kind    = DCT8_SCAN_CONTIGUOUS_RANGE;
     td.scan_aux     = (static_cast<std::uint64_t>(16U))
@@ -598,11 +598,11 @@ struct dct8_heap {
 
     mutable std::mutex       mtx_;
     std::condition_variable  cv_gc_done_;
-    // Single 64-bit admission gate: bit 63 = kGcLockBit, bits 32..62 = in-flight attaches, bits 0..31 = active threads.
-    static constexpr std::uint64_t kGcLockBit    = 1ULL << 63;
-    static constexpr std::uint64_t kInFlightUnit = 1ULL << 32;
-    static constexpr std::uint64_t kInFlightMask = 0x7FFFFFFFULL << 32;
-    static constexpr std::uint64_t kActiveMask   = 0xFFFFFFFFULL;
+    // Single 64-bit admission gate: bit 63 = GC_LOCK_BIT, bits 32..62 = in-flight attaches, bits 0..31 = active threads.
+    static constexpr std::uint64_t GC_LOCK_BIT    = 1ULL << 63;
+    static constexpr std::uint64_t IN_FLIGHT_UNIT = 1ULL << 32;
+    static constexpr std::uint64_t IN_FLIGHT_MASK = 0x7FFFFFFFULL << 32;
+    static constexpr std::uint64_t ACTIVE_MASK   = 0xFFFFFFFFULL;
     std::atomic<std::uint64_t>     attach_state_{0};
     std::atomic<std::size_t>       parked_waiters_{0};
     mutable std::atomic<std::uint32_t> tls_inspectors_{0};
@@ -624,16 +624,16 @@ struct dct8_heap {
     dct8::detail::InternalVec<BlockMeta*>   shared_tier3_work_;
     dct8::detail::InternalVec<ChunkHeader*> shared_large_work_;
 
-    static constexpr std::size_t            kInlineSlots   = 4;
-    static constexpr std::size_t            kInlineRootCap = 32;
+    static constexpr std::size_t            INLINE_SLOTS   = 4;
+    static constexpr std::size_t            INLINE_ROOT_CAP = 32;
 
     std::atomic<HeapAttachment*>            slots_head_{nullptr};
     std::atomic<std::size_t>                num_slots_{0};
-    HeapAttachment                          inline_slots_[kInlineSlots]{};
+    HeapAttachment                          inline_slots_[INLINE_SLOTS]{};
     dct8::detail::InternalVec<HeapAttachment*> slot_snapshot_;
 
     // Off-heap roots (inline 32-slot fast buffer + 4096-slot overflow slabs) & VM root walkers
-    std::uintptr_t                          inline_roots_[kInlineRootCap]{};
+    std::uintptr_t                          inline_roots_[INLINE_ROOT_CAP]{};
     std::atomic<std::size_t>                inline_roots_used_{0};
     dct8::detail::InternalVec<std::uintptr_t*> root_slabs_;
     std::atomic<std::size_t>                   root_slab_pos_{0};
@@ -641,7 +641,7 @@ struct dct8_heap {
     dct8::detail::InternalVec<dct8::detail::RootWalkerEntry> root_walkers_;
     std::uint32_t                              next_walker_id_ = 1;
 
-    // Deterministic type registry (0 = kUntypedTypeDesc; 1..N = types_[tid-1])
+    // Deterministic type registry (0 = UNTYPED_TYPE_DESC; 1..N = types_[tid-1])
     mutable std::mutex                         type_mtx_;
     dct8::detail::InternalVec<TypeDesc>        types_;
     std::uint16_t                              next_hot_bin_ = 0;
@@ -720,13 +720,13 @@ struct dct8_heap {
         effective_collect_bytes_.store(resolved_collect_bytes_, std::memory_order_relaxed);
 
         // Link pre-allocated inline attachment slots (zero posix_memalign up to 4 concurrent threads!)
-        for (std::size_t i = 0; i < kInlineSlots; ++i) {
+        for (std::size_t i = 0; i < INLINE_SLOTS; ++i) {
             inline_slots_[i].owner     = this;
             inline_slots_[i].is_inline = true;
-            inline_slots_[i].next_slot = (i + 1U < kInlineSlots) ? &inline_slots_[i + 1U] : nullptr;
+            inline_slots_[i].next_slot = (i + 1U < INLINE_SLOTS) ? &inline_slots_[i + 1U] : nullptr;
         }
         slots_head_.store(&inline_slots_[0], std::memory_order_relaxed);
-        num_slots_.store(kInlineSlots, std::memory_order_relaxed);
+        num_slots_.store(INLINE_SLOTS, std::memory_order_relaxed);
 
         dct8::detail::pool_register_heap(this);
     }
@@ -914,9 +914,9 @@ struct dct8_heap {
     }
 
     const TypeDesc* find_type(dct8_type_id tid) const noexcept {
-        if (tid == 0U) return &dct8::detail::kUntypedTypeDesc;
-        if (tid == dct8::detail::kVecNoscanTypeId) return &dct8::detail::kVecNoscanTypeDesc;
-        if (tid == dct8::detail::kVecPtrRangeTypeId) return &dct8::detail::kVecPtrRangeTypeDesc;
+        if (tid == 0U) return &dct8::detail::UNTYPED_TYPE_DESC;
+        if (tid == dct8::detail::VEC_NOSCAN_TYPE_ID) return &dct8::detail::VEC_NOSCAN_TYPE_DESC;
+        if (tid == dct8::detail::VEC_PTR_RANGE_TYPE_ID) return &dct8::detail::VEC_PTR_RANGE_TYPE_DESC;
         if ((tid & dct8::detail::kInternalTypeBit) != 0U) {
             const std::size_t idx = static_cast<std::size_t>(tid & ~dct8::detail::kInternalTypeBit);
             return (idx >= 2U && (idx - 2U) < internal_types_.size()) ? &internal_types_[idx - 2U] : nullptr;
@@ -1061,8 +1061,8 @@ struct dct8_heap {
     }
 
     dct8::detail::InternalVec<BlockMeta*>& type_recyclable_vec_locked(dct8_type_id tid) noexcept {
-        if (tid == dct8::detail::kVecNoscanTypeId) return ensure_recyclable_locked().vec_noscan;
-        if (tid == dct8::detail::kVecPtrRangeTypeId) return ensure_recyclable_locked().vec_ptr_range;
+        if (tid == dct8::detail::VEC_NOSCAN_TYPE_ID) return ensure_recyclable_locked().vec_noscan;
+        if (tid == dct8::detail::VEC_PTR_RANGE_TYPE_ID) return ensure_recyclable_locked().vec_ptr_range;
         if ((tid & dct8::detail::kInternalTypeBit) != 0U) {
             return recyclable_by_internal_type_[(tid & ~dct8::detail::kInternalTypeBit) - 2U];
         }
@@ -1169,7 +1169,7 @@ struct dct8_heap {
             __atomic_store_n(slot, init_val, __ATOMIC_RELEASE);
         } else {
             const std::size_t inl_idx = inline_roots_used_.load(std::memory_order_relaxed);
-            if (inl_idx < kInlineRootCap) {
+            if (inl_idx < INLINE_ROOT_CAP) {
                 slot = &inline_roots_[inl_idx];
                 __atomic_store_n(slot, init_val, __ATOMIC_RELEASE);
                 inline_roots_used_.store(inl_idx + 1U, std::memory_order_release);
@@ -1267,17 +1267,17 @@ struct dct8_heap {
     }
 
     std::size_t active_thread_count(std::memory_order mo = std::memory_order_acquire) const noexcept {
-        return static_cast<std::size_t>(attach_state_.load(mo) & kActiveMask);
+        return static_cast<std::size_t>(attach_state_.load(mo) & ACTIVE_MASK);
     }
 
     bool is_gc_locked(std::memory_order mo = std::memory_order_seq_cst) const noexcept {
-        return (attach_state_.load(mo) & kGcLockBit) != 0ULL;
+        return (attach_state_.load(mo) & GC_LOCK_BIT) != 0ULL;
     }
 
     bool try_lock_gc_gate() noexcept {
         std::uint64_t st = attach_state_.load(std::memory_order_acquire);
-        while ((st & kGcLockBit) == 0ULL) {
-            if (attach_state_.compare_exchange_weak(st, st | kGcLockBit, std::memory_order_seq_cst,
+        while ((st & GC_LOCK_BIT) == 0ULL) {
+            if (attach_state_.compare_exchange_weak(st, st | GC_LOCK_BIT, std::memory_order_seq_cst,
                                                     std::memory_order_acquire)) {
                 return true;
             }
@@ -1286,13 +1286,13 @@ struct dct8_heap {
     }
 
     void drain_in_flight_attaches() const noexcept {
-        while ((attach_state_.load(std::memory_order_acquire) & kInFlightMask) != 0ULL) {
+        while ((attach_state_.load(std::memory_order_acquire) & IN_FLIGHT_MASK) != 0ULL) {
             cpu_yield_hint();
         }
     }
 
     void unlock_gc_gate() noexcept {
-        attach_state_.fetch_and(~kGcLockBit, std::memory_order_seq_cst);
+        attach_state_.fetch_and(~GC_LOCK_BIT, std::memory_order_seq_cst);
         if (DCT8_UNLIKELY(parked_waiters_.load(std::memory_order_seq_cst) > 0)) {
             std::lock_guard<std::mutex> lk(mtx_);
             cv_gc_done_.notify_all();
@@ -1319,20 +1319,20 @@ struct dct8_heap {
     }
 
     HeapAttachment* acquire_attachment(ThreadSlot& tls, const std::uintptr_t* sp_hi) noexcept {
-        // 1. Atomic admission gate: increment (in_flight + active) ONLY when kGcLockBit == 0!
+        // 1. Atomic admission gate: increment (in_flight + active) ONLY when GC_LOCK_BIT == 0!
         //    Coordinators wait for in_flight == 0 before scanning slots_head_, so slots_head_ and
         //    every slot field stay completely race-free with zero post-claim backoff.
         std::uint64_t st = attach_state_.load(std::memory_order_acquire);
         for (;;) {
-            if (DCT8_UNLIKELY((st & kGcLockBit) != 0ULL)) {
+            if (DCT8_UNLIKELY((st & GC_LOCK_BIT) != 0ULL)) {
                 std::unique_lock<std::mutex> lk(mtx_);
                 parked_waiters_.fetch_add(1U, std::memory_order_seq_cst);
-                cv_gc_done_.wait(lk, [&] { return (attach_state_.load(std::memory_order_seq_cst) & kGcLockBit) == 0ULL; });
+                cv_gc_done_.wait(lk, [&] { return (attach_state_.load(std::memory_order_seq_cst) & GC_LOCK_BIT) == 0ULL; });
                 parked_waiters_.fetch_sub(1U, std::memory_order_acq_rel);
                 st = attach_state_.load(std::memory_order_acquire);
                 continue;
             }
-            if (attach_state_.compare_exchange_weak(st, st + kInFlightUnit + 1ULL, std::memory_order_acq_rel,
+            if (attach_state_.compare_exchange_weak(st, st + IN_FLIGHT_UNIT + 1ULL, std::memory_order_acq_rel,
                                                     std::memory_order_acquire)) {
                 break;
             }
@@ -1383,8 +1383,8 @@ struct dct8_heap {
         __atomic_store_n(&chosen->tls, &tls, __ATOMIC_SEQ_CST);
 
         // 3. Release in_flight count so any waiting GC coordinator sees our fully initialized slot.
-        const std::uint64_t prev = attach_state_.fetch_sub(kInFlightUnit, std::memory_order_seq_cst);
-        if (DCT8_UNLIKELY(gc_requested_.load(std::memory_order_seq_cst) || (prev & kGcLockBit) != 0ULL)) {
+        const std::uint64_t prev = attach_state_.fetch_sub(IN_FLIGHT_UNIT, std::memory_order_seq_cst);
+        if (DCT8_UNLIKELY(gc_requested_.load(std::memory_order_seq_cst) || (prev & GC_LOCK_BIT) != 0ULL)) {
             __atomic_store_n(&tls.hot.safepoint_flag, 1U, __ATOMIC_RELEASE);
             helper_arrivals_.fetch_add(1U, std::memory_order_seq_cst);
             ulock_notify_one(helper_arrivals_);
@@ -1646,11 +1646,11 @@ struct dct8_heap {
             && active_finalizable_blocks_.load(std::memory_order_relaxed) == 0
             && manual_blocks_ever_.load(std::memory_order_relaxed) == 0;
 
-        // Ultra-fast 1-thread ephemeral reset: single CAS (attach_state_ == 1 -> kGcLockBit | 1)
-        // proves kGcLockBit == 0, in_flight == 0, AND we are the sole active thread (zero slot scan!).
+        // Ultra-fast 1-thread ephemeral reset: single CAS (attach_state_ == 1 -> GC_LOCK_BIT | 1)
+        // proves GC_LOCK_BIT == 0, in_flight == 0, AND we are the sole active thread (zero slot scan!).
         if (ephemeral_eligible && !gc_requested_.load(std::memory_order_relaxed)) {
             std::uint64_t expected = 1ULL;
-            if (attach_state_.compare_exchange_strong(expected, kGcLockBit | 1ULL, std::memory_order_seq_cst,
+            if (attach_state_.compare_exchange_strong(expected, GC_LOCK_BIT | 1ULL, std::memory_order_seq_cst,
                                                       std::memory_order_relaxed)) {
                 const bool sole_eligible = !gc_requested_.load(std::memory_order_seq_cst)
                                            && !has_persistent_roots_.load(std::memory_order_acquire)
@@ -1702,15 +1702,15 @@ struct dct8_heap {
         slot->active.store(false, std::memory_order_seq_cst);
         const std::uint64_t prev = attach_state_.fetch_sub(1ULL, std::memory_order_seq_cst);
 
-        if (DCT8_UNLIKELY(gc_requested_.load(std::memory_order_seq_cst) || (prev & kGcLockBit) != 0ULL)) {
+        if (DCT8_UNLIKELY(gc_requested_.load(std::memory_order_seq_cst) || (prev & GC_LOCK_BIT) != 0ULL)) {
             helper_arrivals_.fetch_add(1U, std::memory_order_seq_cst);
             ulock_notify_one(helper_arrivals_);
             return;
         }
 
-        if ((prev & kActiveMask) == 1ULL && ephemeral_eligible) {
+        if ((prev & ACTIVE_MASK) == 1ULL && ephemeral_eligible) {
             std::uint64_t expected = 0ULL;
-            if (attach_state_.compare_exchange_strong(expected, kGcLockBit, std::memory_order_seq_cst,
+            if (attach_state_.compare_exchange_strong(expected, GC_LOCK_BIT, std::memory_order_seq_cst,
                                                       std::memory_order_relaxed)) {
                 const bool still_eligible = !gc_requested_.load(std::memory_order_seq_cst)
                                             && !has_persistent_roots_.load(std::memory_order_acquire)
@@ -3483,7 +3483,7 @@ struct dct8_heap {
         if (!tls || !tls->active_att || tls->active_heap != this) {
             std::unique_lock<std::mutex> lk(mtx_);
             std::uint64_t                expected = 0ULL;
-            if (attach_state_.compare_exchange_strong(expected, kGcLockBit, std::memory_order_seq_cst,
+            if (attach_state_.compare_exchange_strong(expected, GC_LOCK_BIT, std::memory_order_seq_cst,
                                                       std::memory_order_relaxed)) {
                 const std::uint64_t t0 = dct8::detail::now_ns();
                 if (cfg_.barrier_mode != DCT8_BARRIER_NONE) {
@@ -3502,7 +3502,7 @@ struct dct8_heap {
                 stats_.last_pause_ns = pause;
                 if (pause > stats_.max_pause_ns) stats_.max_pause_ns = pause;
 
-                attach_state_.fetch_and(~kGcLockBit, std::memory_order_seq_cst);
+                attach_state_.fetch_and(~GC_LOCK_BIT, std::memory_order_seq_cst);
                 if (parked_waiters_.load(std::memory_order_seq_cst) > 0) {
                     cv_gc_done_.notify_all();
                 }
@@ -3620,13 +3620,13 @@ void init_thread_slot(ThreadSlot* tls) noexcept {
 #if DCT8_FAST_APPLE_ARM64_TSD
 namespace {
 std::atomic<pthread_key_t> g_tsd_key_fast{0};
-constexpr std::size_t      kTlsPoolSize   = 32;
-std::atomic<ThreadSlot*>   g_tls_pool[kTlsPoolSize]{};
+constexpr std::size_t      TLS_POOL_SIZE   = 32;
+std::atomic<ThreadSlot*>   g_tls_pool[TLS_POOL_SIZE]{};
 std::atomic<std::uint32_t> g_tls_pool_count{0};
 
 ThreadSlot* pop_recycled_thread_slot() noexcept {
     if (g_tls_pool_count.load(std::memory_order_acquire) == 0U) return nullptr;
-    for (std::size_t i = 0; i < kTlsPoolSize; ++i) {
+    for (std::size_t i = 0; i < TLS_POOL_SIZE; ++i) {
         if (g_tls_pool[i].load(std::memory_order_relaxed) != nullptr) {
             if (ThreadSlot* s = g_tls_pool[i].exchange(nullptr, std::memory_order_acq_rel)) {
                 g_tls_pool_count.fetch_sub(1U, std::memory_order_relaxed);
@@ -3638,7 +3638,7 @@ ThreadSlot* pop_recycled_thread_slot() noexcept {
 }
 
 bool push_recycled_thread_slot(ThreadSlot* s) noexcept {
-    for (std::size_t i = 0; i < kTlsPoolSize; ++i) {
+    for (std::size_t i = 0; i < TLS_POOL_SIZE; ++i) {
         ThreadSlot* exp = nullptr;
         if (g_tls_pool[i].load(std::memory_order_relaxed) == nullptr
             && g_tls_pool[i].compare_exchange_strong(exp, s, std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -3893,7 +3893,7 @@ void* cpp_alloc_general(dct8_thread_hot* tls_hot,
     const std::size_t   raw       = align_up(std::max<std::size_t>(bytes, kMinStrideBytes), eff_align);
     if (finalize_fn == nullptr && trace_fn == nullptr) {
         if (scan_kind == DCT8_SCAN_POINTER_FREE || (scan_kind == DCT8_SCAN_BITMAP64 && ptr_mask == 0ULL)) {
-            return heap->alloc_from_type(*tls, kVecNoscanTypeId, bytes, eff_align);
+            return heap->alloc_from_type(*tls, VEC_NOSCAN_TYPE_ID, bytes, eff_align);
         }
         const std::size_t   words     = raw >> 3;
         const std::uint64_t full_mask = (words >= 64U) ? ~0ULL : ((1ULL << words) - 1ULL);
@@ -3914,9 +3914,9 @@ void* cpp_alloc_vec_buf(dct8_thread_hot* tls_hot,
     auto* tls = reinterpret_cast<ThreadSlot*>(tls_hot);
     if (DCT8_UNLIKELY(!tls || !tls->active_heap)) return nullptr;
     dct8_heap*   heap = tls->active_heap;
-    dct8_type_id tid  = kVecNoscanTypeId;
+    dct8_type_id tid  = VEC_NOSCAN_TYPE_ID;
     if (vec_kind == 1U) {
-        tid = kVecPtrRangeTypeId;
+        tid = VEC_PTR_RANGE_TYPE_ID;
     } else if (vec_kind == 2U) {
         tid = heap->get_or_register_cpp_type(0U, 16U, DCT8_SCAN_CALLBACK, 0ULL, nullptr, trace_fn);
     }
@@ -3936,7 +3936,7 @@ void* cpp_allocator_alloc(dct8_heap_t* expected_heap,
     if (DCT8_UNLIKELY(!tls || !expected_heap || tls->active_heap != expected_heap)) {
         std::abort();
     }
-    const dct8_type_id tid = is_noscan ? kVecNoscanTypeId : static_cast<dct8_type_id>(0);
+    const dct8_type_id tid = is_noscan ? VEC_NOSCAN_TYPE_ID : static_cast<dct8_type_id>(0);
     return expected_heap->alloc_from_type(*tls, tid, bytes, align);
 }
 
@@ -4142,7 +4142,7 @@ DCT8_NOINLINE void abi_foreign_call(dct8_thread_hot* tls_hot, void (*fn)(void*),
     // 4. Execute foreign / blocking / RT code with 0.0 ns GC interference!
     fn(ctx);
 
-    // 5. Dekker exit: clear in_foreign, check kGcLockBit; if GC is running, re-park as foreign
+    // 5. Dekker exit: clear in_foreign, check GC_LOCK_BIT; if GC is running, re-park as foreign
     //    so the coordinator's all_active_threads_parked() never stalls waiting on us!
     for (;;) {
         att->in_foreign.store(false, std::memory_order_seq_cst);
