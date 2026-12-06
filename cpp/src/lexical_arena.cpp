@@ -87,25 +87,31 @@ LexicalCage& lexical_cage() noexcept {
     return *cage;
 }
 
-struct LexicalTlsFull {
-    LexicalTlsHot       hot{0, 0, 0, 0, 0};
-    std::uint32_t       slice_idx   = ~std::uint32_t{0};
-    bool                owns_mmap   = false;
-    std::size_t         high_water  = 0;
-    InternalVec<void*>  overflow{};
+// Hot TLS bump pointers live in a constinit, trivially-destructible TLS object
+// so lexical_tls_hot() compiles to a single TLS offset with zero init guard.
+constinit thread_local LexicalTlsHot g_lexical_tls_hot{nullptr, nullptr, 0, 0, 0};
 
-    void ensure_init() noexcept {
-        if (hot.initialized) return;
-        hot.initialized = 1;
+struct LexicalTlsCold {
+    LexicalTlsHot*     hot        = nullptr;
+    std::uint32_t      slice_idx  = ~std::uint32_t{0};
+    bool               owns_mmap  = false;
+    std::size_t        high_water = 0;
+    InternalVec<void*> overflow{};
+
+    void ensure_init(LexicalTlsHot* h) noexcept {
+        if (h->initialized) return;
+        hot            = h;
+        h->initialized = 1;
 
         std::uint8_t* slice_ptr = nullptr;
         std::uint32_t idx       = ~std::uint32_t{0};
         if (lexical_cage().acquire_slice(slice_ptr, idx)) {
-            slice_idx      = idx;
-            owns_mmap      = false;
-            hot.slice_base = reinterpret_cast<std::uintptr_t>(slice_ptr);
-            hot.cur        = hot.slice_base;
-            hot.end        = hot.slice_base + kLexSliceBytes;
+            slice_idx            = idx;
+            owns_mmap            = false;
+            const auto base_addr = reinterpret_cast<std::uintptr_t>(slice_ptr);
+            h->slice_base        = base_addr;
+            h->cur               = reinterpret_cast<LexicalSlot*>(base_addr);
+            h->end               = reinterpret_cast<LexicalSlot*>(base_addr + kLexSliceBytes);
             return;
         }
 
@@ -113,59 +119,65 @@ struct LexicalTlsFull {
         // try a standalone 4 MiB mmap slice; if even that fails, stay in overflow-only mode.
         void* standalone = os_vm_reserve(kLexSliceBytes, /*noreserve=*/true);
         if (standalone != nullptr) {
-            owns_mmap      = true;
-            hot.slice_base = reinterpret_cast<std::uintptr_t>(standalone);
-            hot.cur        = hot.slice_base;
-            hot.end        = hot.slice_base + kLexSliceBytes;
+            owns_mmap            = true;
+            const auto base_addr = reinterpret_cast<std::uintptr_t>(standalone);
+            h->slice_base        = base_addr;
+            h->cur               = reinterpret_cast<LexicalSlot*>(base_addr);
+            h->end               = reinterpret_cast<LexicalSlot*>(base_addr + kLexSliceBytes);
         }
     }
 
-    ~LexicalTlsFull() {
+    ~LexicalTlsCold() {
         for (void* p : overflow) std::free(p);
         overflow.clear();
-        if (hot.slice_base != 0) {
+        if (hot != nullptr && hot->slice_base != 0) {
             if (owns_mmap) {
-                os_vm_release(reinterpret_cast<void*>(hot.slice_base), kLexSliceBytes);
+                os_vm_release(reinterpret_cast<void*>(hot->slice_base), kLexSliceBytes);
             } else if (slice_idx != ~std::uint32_t{0}) {
                 lexical_cage().release_slice(slice_idx);
             }
+            *hot = {nullptr, nullptr, 0, 0, 0};
         }
-        hot = {0, 0, 0, 0, 0};
     }
 };
 
-static_assert(offsetof(LexicalTlsFull, hot) == 0, "LexicalTlsHot must be at offset 0");
-
-thread_local LexicalTlsFull g_lexical_tls{};
+LexicalTlsCold& lexical_tls_cold() noexcept {
+    thread_local LexicalTlsCold cold{};
+    return cold;
+}
 
 } // namespace
 
 LexicalTlsHot* lexical_tls_hot() noexcept {
-    return &g_lexical_tls.hot;
+    return &g_lexical_tls_hot;
 }
 
 void lexical_init_tls_slow(LexicalTlsHot* tls) noexcept {
-    reinterpret_cast<LexicalTlsFull*>(tls)->ensure_init();
+    lexical_tls_cold().ensure_init(tls);
 }
 
 void* lexical_alloc_slow(LexicalTlsHot* tls, std::size_t bytes, std::size_t align) noexcept {
-    auto* full = reinterpret_cast<LexicalTlsFull*>(tls);
-    full->ensure_init();
+    auto& cold = lexical_tls_cold();
+    cold.ensure_init(tls);
 
     if (align == 0 || (align & (align - 1U)) != 0) return nullptr;
     const std::size_t eff_align = std::max<std::size_t>(align, 8U);
     const std::size_t sz        = (bytes == 0) ? eff_align : bytes;
-    if (sz > (static_cast<std::size_t>(-1) - eff_align)) return nullptr;
+    const std::size_t pad_guard = std::max<std::size_t>(eff_align, 64U);
+    if (sz > (static_cast<std::size_t>(-1) - pad_guard)) return nullptr;
 
-    // Retry fast slice bump after lazy init (handles first-ever allocation on thread).
-    if (full->hot.cur != 0) {
+    // Retry fast slice bump after lazy init or align > 64; always preserve 64 B alignment on tls->cur!
+    const std::uintptr_t cur_a = reinterpret_cast<std::uintptr_t>(tls->cur);
+    const std::uintptr_t end_a = reinterpret_cast<std::uintptr_t>(tls->end);
+    if (cur_a != 0) {
         const std::uintptr_t mask    = eff_align - 1U;
-        const std::uintptr_t aligned = (full->hot.cur + mask) & ~mask;
+        const std::uintptr_t aligned = (cur_a + mask) & ~mask;
         const std::uintptr_t next    = aligned + sz;
-        if (aligned >= full->hot.cur && next >= aligned && next <= full->hot.end) {
-            full->hot.cur    = next;
-            const std::size_t used = static_cast<std::size_t>(next - full->hot.slice_base);
-            if (used > full->high_water) full->high_water = used;
+        const std::uintptr_t next64  = (next + 63U) & ~std::uintptr_t{63U};
+        if (aligned >= cur_a && next >= aligned && next64 >= next && next64 <= end_a) {
+            tls->cur               = reinterpret_cast<LexicalSlot*>(next64);
+            const std::size_t used = static_cast<std::size_t>(next64 - tls->slice_base);
+            if (used > cold.high_water) cold.high_water = used;
             return reinterpret_cast<void*>(aligned);
         }
     }
@@ -174,18 +186,18 @@ void* lexical_alloc_slow(LexicalTlsHot* tls, std::size_t bytes, std::size_t alig
     const std::size_t posix_align = std::max<std::size_t>(eff_align, sizeof(void*));
     void*             ext         = nullptr;
     if (::posix_memalign(&ext, posix_align, sz) != 0 || ext == nullptr) return nullptr;
-    full->overflow.push_back(ext);
-    full->hot.overflow_depth = static_cast<std::uint32_t>(full->overflow.size());
+    cold.overflow.push_back(ext);
+    tls->overflow_depth = static_cast<std::uint32_t>(cold.overflow.size());
     return ext;
 }
 
 void lexical_leave_overflow(LexicalTlsHot* tls, std::uint32_t target_overflow) noexcept {
-    auto* full = reinterpret_cast<LexicalTlsFull*>(tls);
-    while (full->overflow.size() > target_overflow) {
-        std::free(full->overflow.back());
-        full->overflow.pop_back();
+    auto& cold = lexical_tls_cold();
+    while (cold.overflow.size() > target_overflow) {
+        std::free(cold.overflow.back());
+        cold.overflow.pop_back();
     }
-    full->hot.overflow_depth = static_cast<std::uint32_t>(full->overflow.size());
+    tls->overflow_depth = static_cast<std::uint32_t>(cold.overflow.size());
 }
 
 } // namespace dct8::detail
@@ -197,35 +209,39 @@ uint64_t dct8_lexical_enter(void) {
     if (DCT8_UNLIKELY(!tls->initialized)) {
         dct8::detail::lexical_init_tls_slow(tls);
     }
-    const std::uint64_t off = (tls->cur >= tls->slice_base) ? static_cast<std::uint64_t>(tls->cur - tls->slice_base) : 0ULL;
-    const std::uint64_t ovf = static_cast<std::uint64_t>(tls->overflow_depth);
+    const std::uintptr_t cur_a = reinterpret_cast<std::uintptr_t>(tls->cur);
+    const std::uint64_t  off   = (cur_a >= tls->slice_base) ? static_cast<std::uint64_t>(cur_a - tls->slice_base) : 0ULL;
+    const std::uint64_t  ovf   = static_cast<std::uint64_t>(tls->overflow_depth);
     return (ovf << 40) | (off << 1) | 1ULL;
 }
 
 void* dct8_lexical_alloc(size_t bytes, size_t align) {
     auto* tls = dct8::detail::lexical_tls_hot();
     if (align == 0 || (align & (align - 1U)) != 0) return nullptr;
-    const std::size_t    eff_align = align < 8U ? 8U : align;
-    const std::size_t    sz        = bytes == 0 ? eff_align : bytes;
-    const std::uintptr_t cur       = tls->cur;
-    const std::uintptr_t mask      = eff_align - 1U;
-    const std::uintptr_t aligned   = (cur + mask) & ~mask;
-    const std::uintptr_t next      = aligned + sz;
-    if (DCT8_LIKELY(cur != 0 && aligned >= cur && next >= aligned && next <= tls->end)) {
-        tls->cur = next;
-        return reinterpret_cast<void*>(aligned);
+    if (align <= 64U && bytes <= (static_cast<std::size_t>(-1) - 63U)) {
+        const std::size_t                stride = (bytes == 0U) ? 64U : ((bytes + 63U) & ~std::size_t{63U});
+        dct8::detail::LexicalSlot* const cur    = tls->cur;
+        dct8::detail::LexicalSlot* const end    = tls->end;
+        const std::uintptr_t             cur_a  = reinterpret_cast<std::uintptr_t>(cur);
+        const std::uintptr_t             end_a  = reinterpret_cast<std::uintptr_t>(end);
+        if (DCT8_LIKELY(stride <= (end_a - cur_a))) {
+            tls->cur = reinterpret_cast<dct8::detail::LexicalSlot*>(cur_a + stride);
+            return static_cast<void*>(cur);
+        }
     }
-    return dct8::detail::lexical_alloc_slow(tls, sz, eff_align);
+    return dct8::detail::lexical_alloc_slow(tls, bytes, align);
 }
 
 void dct8_lexical_leave(uint64_t mark) {
     if ((mark & 1ULL) == 0) return;
-    auto* tls = dct8::detail::lexical_tls_hot();
-    const std::size_t   target_off = static_cast<std::size_t>((mark >> 1) & ((1ULL << 39) - 1ULL));
+    auto*               tls        = dct8::detail::lexical_tls_hot();
+    const std::size_t   target_off = static_cast<std::size_t>((mark >> 1) & ((1ULL << 39) - 1ULL)) & ~std::size_t{63U};
     const std::uint32_t target_ovf = static_cast<std::uint32_t>(mark >> 40);
     if (tls->slice_base != 0) {
         const std::uintptr_t target_cur = tls->slice_base + target_off;
-        if (target_cur <= tls->cur) tls->cur = target_cur;
+        if (target_cur <= reinterpret_cast<std::uintptr_t>(tls->cur)) {
+            tls->cur = reinterpret_cast<dct8::detail::LexicalSlot*>(target_cur);
+        }
     }
     if (DCT8_UNLIKELY(tls->overflow_depth > target_ovf)) {
         dct8::detail::lexical_leave_overflow(tls, target_ovf);
