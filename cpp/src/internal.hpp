@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Internal shared declarations for DCT8 1.0 compiled translation units.
+// Internal shared declarations for DCT8 v2 compiled translation units.
 // Never included from public headers; never includes <hwy/...>.
 #pragma once
 
@@ -121,48 +121,6 @@ public:
         if (DCT8_UNLIKELY(len_ == cap_)) grow(cap_ * 2U);
         data_[len_++] = v;
     }
-    void append(const T* src, std::size_t n) noexcept {
-        if (n == 0) return;
-        if (DCT8_UNLIKELY(len_ + n > cap_)) grow(std::max(cap_ * 2U, len_ + n));
-        std::memcpy(data_ + len_, src, n * sizeof(T));
-        len_ += n;
-    }
-    void swap(SmallInternalVec& o) noexcept {
-        const bool a_inl = (data_ == inline_ptr());
-        const bool b_inl = (o.data_ == o.inline_ptr());
-        if (!a_inl && !b_inl) {
-            std::swap(data_, o.data_);
-            std::swap(len_, o.len_);
-            std::swap(cap_, o.cap_);
-            return;
-        }
-        T                 tmp[InlineCap];
-        const std::size_t al = len_;
-        const std::size_t bl = o.len_;
-        if (a_inl && b_inl) {
-            if (al > 0) std::memcpy(tmp, inline_ptr(), al * sizeof(T));
-            if (bl > 0) std::memcpy(inline_ptr(), o.inline_ptr(), bl * sizeof(T));
-            if (al > 0) std::memcpy(o.inline_ptr(), tmp, al * sizeof(T));
-            len_   = bl;
-            o.len_ = al;
-        } else if (a_inl) {
-            if (al > 0) std::memcpy(o.inline_ptr(), inline_ptr(), al * sizeof(T));
-            data_   = o.data_;
-            cap_    = o.cap_;
-            len_    = bl;
-            o.data_ = o.inline_ptr();
-            o.cap_  = InlineCap;
-            o.len_  = al;
-        } else {
-            if (bl > 0) std::memcpy(inline_ptr(), o.inline_ptr(), bl * sizeof(T));
-            o.data_ = data_;
-            o.cap_  = cap_;
-            o.len_  = al;
-            data_   = inline_ptr();
-            cap_    = InlineCap;
-            len_    = bl;
-        }
-    }
 
 private:
     T* inline_ptr() noexcept { return reinterpret_cast<T*>(inline_buf_); }
@@ -186,22 +144,33 @@ private:
 // ----------------------------------------------------------------------------
 // Core Geometry Constants
 // ----------------------------------------------------------------------------
-inline constexpr std::size_t kChunkShift         = DCT8_CHUNK_SHIFT;                // 22
-inline constexpr std::size_t kChunkSize          = static_cast<std::size_t>(DCT8_CHUNK_SIZE); // 4 MiB
-inline constexpr std::size_t kChunkMask          = kChunkSize - 1U;
-inline constexpr std::size_t kBlockShift         = 15;                              // 32 KiB blocks (private geometry)
-inline constexpr std::size_t kBlockSize          = std::size_t{1} << kBlockShift;   // 32 KiB
-inline constexpr std::size_t kBlockMask          = kBlockSize - 1U;
-inline constexpr std::size_t kCardShift          = DCT8_CARD_SHIFT;                 // 9 (512 B)
-inline constexpr std::size_t kCardsPerChunk      = kChunkSize >> kCardShift;        // 8192
-inline constexpr std::size_t kCardsPerBlock      = kBlockSize >> kCardShift;        // 64
-inline constexpr std::size_t kBlocksPerChunk     = kChunkSize >> kBlockShift;       // 128
-inline constexpr std::size_t kHeaderBlocks       = 5;                               // 160 KiB
-inline constexpr std::size_t kChunkHeaderBytes   = kHeaderBlocks * kBlockSize;      // 163,840 B
-inline constexpr std::size_t kDataBlocksPerChunk = kBlocksPerChunk - kHeaderBlocks; // 123
-inline constexpr std::size_t kMaxSpanBytes       = kDataBlocksPerChunk * kBlockSize;// 3,936 KiB
-inline constexpr std::size_t kChunkBitmapBytes   = static_cast<std::size_t>(DCT8_CHUNK_BITMAP_BITS) >> 3; // 8 MiB
-inline constexpr std::uint32_t kChunkMagic       = 0x44435438U; // "DCT8"
+inline constexpr std::size_t   kChunkShift         = DCT8_CHUNK_SHIFT;                // 22
+inline constexpr std::size_t   kChunkSize          = static_cast<std::size_t>(DCT8_CHUNK_SIZE); // 4 MiB
+inline constexpr std::size_t   kChunkMask          = kChunkSize - 1U;
+inline constexpr std::size_t   kBlockShift         = 15;                              // 32 KiB blocks (private geometry)
+inline constexpr std::size_t   kBlockSize          = std::size_t{1} << kBlockShift;   // 32 KiB
+inline constexpr std::size_t   kBlockMask          = kBlockSize - 1U;
+inline constexpr std::size_t   kCardShift          = DCT8_CARD_SHIFT;                 // 9 (512 B)
+inline constexpr std::size_t   kCardsPerChunk      = kChunkSize >> kCardShift;        // 8192
+inline constexpr std::size_t   kCardsPerBlock      = kBlockSize >> kCardShift;        // 64
+inline constexpr std::size_t   kBlocksPerChunk     = kChunkSize >> kBlockShift;       // 128
+inline constexpr std::size_t   kHeaderBlocks       = 5;                               // 160 KiB
+inline constexpr std::size_t   kChunkHeaderBytes   = kHeaderBlocks * kBlockSize;      // 163,840 B
+inline constexpr std::size_t   kDataBlocksPerChunk = kBlocksPerChunk - kHeaderBlocks; // 123
+inline constexpr std::size_t   kMaxSpanBytes       = kDataBlocksPerChunk * kBlockSize;// 3,936 KiB
+inline constexpr std::size_t   kChunkBitmapBytes   = static_cast<std::size_t>(DCT8_CHUNK_BITMAP_BITS) >> 3; // 8 MiB
+inline constexpr std::uint32_t kChunkMagic         = 0x44435438U;                     // "DCT8"
+
+inline constexpr std::size_t   LARGE_HEAD_CARD_IDX    = kChunkHeaderBytes >> kCardShift; // 320 (metas[5])
+inline constexpr std::uint32_t PARCEL_OWNER_ID        = 0xFFFFFFFFU;
+inline constexpr std::size_t   CHUNK_RADIX_INDEX_BITS = 35U;                          // 57-bit VA / 4 MiB
+inline constexpr std::size_t   CHUNK_RADIX_L1_BITS    = 19U;                          // 524,288 * 8 B = 4 MiB
+inline constexpr std::size_t   CHUNK_RADIX_L2_BITS    = 16U;                          // 65,536 * 8 B = 512 KiB (256 GiB)
+inline constexpr std::size_t   CHUNK_RADIX_L1_ENTRIES = std::size_t{1} << CHUNK_RADIX_L1_BITS;
+inline constexpr std::size_t   CHUNK_RADIX_L2_ENTRIES = std::size_t{1} << CHUNK_RADIX_L2_BITS;
+inline constexpr std::size_t   CHUNK_RADIX_L2_MASK    = CHUNK_RADIX_L2_ENTRIES - 1U;
+inline constexpr std::size_t   READER_EPOCH_SHARDS    = 16U;
+inline constexpr std::size_t   TLS_BLOCK_MAG_CAP      = 24U;
 
 inline constexpr std::size_t kMinStrideBytes        = 16;
 inline constexpr std::size_t kMaxSmallWords         = 32;  // 256 B
@@ -252,22 +221,15 @@ std::size_t    os_vm_page_size() noexcept;
 std::uintptr_t os_thread_stack_top() noexcept;
 
 struct CacheSizing {
-    std::size_t l2_bytes                    = 4ULL << 20;
-    std::size_t default_eden_bytes          = 2ULL << 20;
-    std::size_t max_eden_bytes              = 16ULL << 20;
-    std::size_t dtor_eden_bytes             = 8ULL << 20;
-    std::size_t single_thread_nursery_bytes = 12ULL << 20;
-    std::size_t default_collect_bytes       = 32ULL << 20;
+    std::size_t l2_bytes              = 4ULL << 20;
+    std::size_t default_eden_bytes    = 2ULL << 20;
+    std::size_t default_collect_bytes = 32ULL << 20;
 };
 
 const CacheSizing& detected_cache_sizing() noexcept;
-void               query_eden_targets(const CacheSizing& sizing,
-                                      std::size_t        active_threads,
-                                      std::size_t&       base_out,
-                                      std::size_t&       max_out) noexcept;
 
 // ----------------------------------------------------------------------------
-// Inline 4 MiB Self-Describing Chunk & Block Metadata
+// Inline 4 MiB Self-Describing Chunk & Unified BlockMeta (recip24 == 0 for Spans)
 // ----------------------------------------------------------------------------
 enum ChunkKind : std::uint8_t {
     kChunkInvalid   = 0,
@@ -280,6 +242,7 @@ enum BlockKind : std::uint8_t {
     kBlockStride       = 1,
     kBlockSpanHead     = 2,
     kBlockSpanFollower = 3,
+    kBlockLargeSpan    = 4,
 };
 
 enum WpBlockState : std::uint8_t {
@@ -288,23 +251,16 @@ enum WpBlockState : std::uint8_t {
     kWpMatureNoScan = 2,
 };
 
-enum WorkState : std::uint32_t {
-    kWorkIdle    = 0,
-    kWorkRunning = 1,
-    kWorkDirty   = 2,
-};
-
 // Bit layout of BlockMeta::manual_state (single 64-bit lock-free atomic)
-inline constexpr std::uint64_t kManualFreedMask = 0xFFFFULL;
+inline constexpr std::uint64_t kManualFreedMask  = 0xFFFFULL;
 inline constexpr std::uint64_t kManualAllocShift = 16U;
-inline constexpr std::uint64_t kManualRetired   = 1ULL << 32;
-inline constexpr std::uint64_t kManualOrphaned  = 1ULL << 33;
-inline constexpr std::uint64_t kManualReclaimed = 1ULL << 34;
+inline constexpr std::uint64_t kManualRetired    = 1ULL << 32;
+inline constexpr std::uint64_t kManualOrphaned   = 1ULL << 33;
+inline constexpr std::uint64_t kManualReclaimed  = 1ULL << 34;
 
-struct HeapAttachment;
 struct ThreadSlot;
 
-// 128-byte aligned to eliminate cross-heap atomic false sharing on live_bytes (Apple Silicon & server ARM64/x86).
+// 128-byte aligned to eliminate cross-heap atomic false sharing on live_bytes.
 struct alignas(128) ManualLedger {
     std::atomic<std::int64_t>  live_bytes{0};
     std::atomic<std::uint32_t> active_refs{1}; // +1 for owning heap; +1 per live MANUAL block/span
@@ -334,91 +290,75 @@ inline std::uint64_t pack_scan_tagged(std::uint16_t tag_off,
 }
 
 struct alignas(64) BlockMeta {
-    // Cache line 0 (+0 .. +63): hottest mark / manual / write-watch fields
-    std::uintptr_t             block_addr          = 0;
-    std::uint32_t              owner_heap_id       = 0;
-    std::uint32_t              recip24             = 0;
-    std::uint64_t              slot_ptr_mask       = 0;
-    std::atomic<std::uint32_t> work_state{kWorkIdle};
-    std::uint32_t              span_payload_bytes  = 0;
-    std::uint32_t              span_payload_offset = 0;
-    std::uint16_t              word_stride         = 2;
-    std::uint16_t              byte_stride         = 16;
-    std::uint16_t              capacity            = 0;
-    std::uint16_t              bitmap_words        = 0;
-    std::uint16_t              type_id             = 0;
-    std::uint16_t              live_slots          = 0;
-    std::uint16_t              search_word         = 0;
-    std::uint8_t               block_kind          = kBlockFree;
-    std::uint8_t               reclaim_mode        = DCT8_RECLAIM_TRACED;
-    std::uint8_t               scan_kind           = DCT8_SCAN_CONSERVATIVE;
-    std::atomic<std::uint8_t>  wp_state{kWpNursery};
-    std::atomic<std::uint8_t>  touched_epoch{0};
-    std::atomic<std::uint8_t>  needs_finalize{0};
-    std::atomic<std::uint8_t>  pinned{0};
-    std::uint8_t               survive_age         = 0;
-    std::uint8_t               span_blocks         = 0; // block count on head, delta to head on follower
-    std::uint8_t               is_recycled         = 0;
+    // Cache line 0 (+0 .. +63): hottest non-atomic mark, unified span range, and lazy-sweep fields
+    std::uintptr_t            block_addr       = 0;
+    std::size_t               span_bytes       = 0; // 64-bit payload size when recip24 == 0 (Tier-3 & kBlockLargeSpan)
+    std::uint64_t              slot_ptr_mask    = 0;
+    std::atomic<std::uint32_t> owner_heap_id{0};
+    std::uint32_t              recip24          = 0; // 0 => single-object span (Tier-3 or kBlockLargeSpan)
+    std::uint16_t              word_stride      = 2;
+    std::uint16_t              byte_stride      = 16;
+    std::uint16_t              capacity         = 0;
+    std::uint16_t              bitmap_words     = 0;
+    std::uint16_t              type_id          = 0;
+    std::uint16_t              live_slots       = 0;
+    std::uint16_t              search_word      = 0;
+    std::atomic<std::uint8_t>  block_kind{kBlockFree};
+    std::uint8_t              reclaim_mode     = DCT8_RECLAIM_TRACED;
+    std::uint8_t              scan_kind        = DCT8_SCAN_CONSERVATIVE;
+    std::uint8_t              wp_state         = kWpNursery;
+    std::uint8_t              touched_epoch    = 0;
+    std::uint8_t              in_mark_queue    = 0;
+    std::uint8_t              needs_lazy_sweep = 0;
+    std::uint8_t              survive_age      = 0;
+    std::uint8_t              span_blocks      = 0; // block count on head, delta to head on follower
+    std::uint8_t              is_recycled      = 0;
+    std::uint8_t              is_noscan        = 0;
+    std::atomic<std::uint8_t> needs_finalize{0};    // cross-thread latch for TRACED_LAZY_FIN
+    std::uint8_t              in_heap_list        = 0;
+    std::uint8_t              mark_clean          = 0; // 1 iff mark_bits & pending_slots are all zero
+    std::uint8_t              alloc_bits_deferred = 0; // 1 iff parcel builder defers alloc_bits[0..used) to trim
+    std::uint8_t              used_alloc_words    = 0; // upper bound of non-zero alloc_bits words when mark_clean==1
+    std::uint8_t              pad0_[2]{};
 
-    // Cache line 1 (+64 .. +127): ownership, manual reclamation, and callbacks
+    // Cache line 1 (+64 .. +127): intrusive links, lock-free manual state, and callbacks
     alignas(64) std::atomic<std::uint64_t> manual_state{0};
     ManualLedger*                          manual_ledger = nullptr;
-    HeapAttachment*                        owner_slot    = nullptr;
-    std::atomic<HeapAttachment*>           eden_slot{nullptr};
+    BlockMeta*                             next_block    = nullptr; // intrusive heap/parcel/span list
+    BlockMeta*                             next_gen      = nullptr; // intrusive nursery/mature/empty list
+    BlockMeta*                             next_recycle  = nullptr; // intrusive recyclable list
     std::uint64_t                          fast_full_tag = 0;
     dct8_finalize_fn                       finalize_fn   = nullptr;
     dct8_trace_fn                          trace_fn      = nullptr;
-    std::uint64_t                          scan_aux      = 0;
 
-    // Cache lines 2..3 (+128 .. +255): reserved / auxiliary flags (padded to 256 B)
-    alignas(64) std::uint8_t               is_noscan     = 0;
-    std::uint8_t                           in_heap_list  = 0;
-    std::uint8_t                           reserved_[126]{};
+    // Cache lines 2..3 (+128 .. +255): auxiliary scan descriptor + padding to +256
+    alignas(64) std::uint64_t              scan_aux      = 0;
+    std::uint8_t                           reserved_[120]{};
 
-    // Bitmaps (+256 .. +1023): 3 x 256 B = 768 B (total sizeof == 1024 B exact!)
+    // Pure non-atomic bitmaps (+256 .. +1023): 3 x 256 B = 768 B (total sizeof == 1024 B exact!)
     alignas(64) std::uint64_t              alloc_bits[kSlotWords]{};
-    alignas(64) std::atomic<std::uint64_t> mark_bits[kSlotWords]{};
-    alignas(64) std::atomic<std::uint64_t> pending_slots[kSlotWords]{};
+    alignas(64) std::uint64_t              mark_bits[kSlotWords]{};
+    alignas(64) std::uint64_t              pending_slots[kSlotWords]{};
 };
 
 static_assert(sizeof(BlockMeta) == 1024, "BlockMeta must be exactly 1024 B");
 static_assert(alignof(BlockMeta) == 64, "BlockMeta must be 64-byte aligned");
 
 struct alignas(64) ChunkHeader {
-    std::uint32_t             magic         = 0;
-    std::uint8_t              kind          = kChunkInvalid;
-    std::uint8_t              pages_discarded = 0;
-    std::uint8_t              in_warm_cache = 0;
-    std::uint8_t              in_discard_list = 0;
-    std::uint32_t             owner_heap_id = 0; // Used for kChunkLargeSpan
-    std::uint32_t             span_chunks   = 1; // 1 for kChunkNormal; >= 1 for kChunkLargeSpan
-    std::size_t               mmap_bytes    = kChunkSize;
+    std::uint32_t magic           = 0;
+    std::uint8_t  kind            = kChunkInvalid;
+    std::uint8_t  pages_discarded = 0;
+    std::uint8_t  in_warm_cache   = 0;
+    std::uint8_t  in_discard_list = 0;
+    std::uint32_t owner_heap_id   = 0; // Used for kChunkLargeSpan
+    std::uint32_t span_chunks     = 1; // 1 for kChunkNormal; >= 2 for kChunkLargeSpan
+    std::size_t   mmap_bytes      = kChunkSize;
 
-    // kChunkNormal block allocator (protected by ChunkPool mutex for multi-block; atomic counts for fast inspect)
-    std::uint64_t             free_lo       = 0; // bits 5..63 = data blocks 5..63
-    std::uint64_t             free_hi       = 0; // bits 0..63 = data blocks 64..127
-    std::uint32_t             alloc_count   = 0; // 0..123
-    std::uint32_t             pad0_         = 0;
-    ChunkHeader*              next_chunk    = nullptr;
-    ChunkHeader*              next_cache    = nullptr;
-
-    // kChunkLargeSpan metadata (> 3,936 KiB objects)
-    std::uintptr_t            large_payload_addr  = 0;
-    std::size_t               large_payload_bytes = 0;
-    std::uint16_t             large_type_id       = 0;
-    std::uint8_t              large_reclaim_mode  = DCT8_RECLAIM_TRACED;
-    std::uint8_t              large_scan_kind     = DCT8_SCAN_CONSERVATIVE;
-    std::uint8_t              large_is_noscan     = 0;
-    std::atomic<std::uint8_t> large_marked_epoch{0};
-    std::atomic<std::uint8_t> large_wp_state{kWpNursery};
-    std::atomic<std::uint8_t> large_needs_finalize{0};
-    std::atomic<std::uint64_t> large_manual_state{0};
-    ManualLedger*             large_manual_ledger = nullptr;
-    std::atomic<HeapAttachment*> large_eden_slot{nullptr};
-    dct8_finalize_fn          large_finalize_fn   = nullptr;
-    dct8_trace_fn             large_trace_fn      = nullptr;
-    std::uint64_t             large_scan_aux      = 0;
-    std::uint64_t             large_ptr_mask      = 0;
+    // kChunkNormal block allocator (protected by GlobalChunkPool::pool_mtx)
+    std::uint64_t free_lo         = 0; // bits 5..63 = data blocks 5..63
+    std::uint64_t free_hi         = 0; // bits 0..63 = data blocks 64..127
+    std::uint32_t alloc_count     = 0; // 0..123
+    std::uint32_t pad0_           = 0;
 };
 
 static_assert(sizeof(ChunkHeader) <= 24576, "ChunkHeader must fit inside 24 KiB");
@@ -454,29 +394,106 @@ DCT8_INLINE std::uint8_t* block_cards_ptr(const BlockMeta* m) noexcept {
     return &chunk_layout_from_addr(m->block_addr)->cards[bi * kCardsPerBlock];
 }
 
+// Complete deferred lazy sweep for a surviving non-finalizable stride block in L1.
+DCT8_INLINE void finish_lazy_sweep(BlockMeta* m) noexcept {
+    if (DCT8_UNLIKELY(m->needs_lazy_sweep != 0U)) {
+        const std::uint16_t M    = m->bitmap_words;
+        std::uint16_t       live = 0;
+        for (std::uint16_t i = 0; i < M; ++i) {
+            const std::uint64_t v = std::exchange(m->mark_bits[i], 0ULL);
+            m->alloc_bits[i]      = v;
+            live += static_cast<std::uint16_t>(std::popcount(v));
+        }
+        m->live_slots       = live;
+        m->needs_lazy_sweep = 0U;
+        m->search_word      = 0U;
+        m->fast_full_tag    = 0ULL;
+        m->is_recycled      = (live > 0U) ? 1U : 0U;
+    }
+}
+
 // ----------------------------------------------------------------------------
-// Global Chunk Pool Interface (`va_pool.cpp`)
+// Lock-Free 2-Level ChunkRadix & SC Reader-Epoch Guard (`va_pool.cpp`)
 // ----------------------------------------------------------------------------
-extern std::atomic<const std::uint64_t*> g_chunk_bitmap_ptr;
-extern std::atomic<const std::uint64_t*> g_continuation_bitmap_ptr;
-extern std::atomic<std::uint32_t>        g_has_multi_chunk_spans;
-extern std::atomic<std::uint32_t>        g_active_heap_count;
+struct ChunkRadixL2 {
+    std::atomic<ChunkHeader*> entries[CHUNK_RADIX_L2_ENTRIES];
+};
+
+struct alignas(64) ReaderEpochShard {
+    std::atomic<std::uint32_t> active{0};
+};
+
+extern std::atomic<const std::uint64_t*>           g_chunk_bitmap_ptr;
+extern std::atomic<std::atomic<ChunkRadixL2*>*>    g_radix_l1_ptr;
+extern std::uint32_t                               g_has_multi_chunk_spans_raw;
+// Lower 32 bits: live kLargeSpan count; upper 32 bits: monotonic alloc/free sequence counter.
+extern std::atomic<std::uint64_t>                  g_large_span_state;
+extern std::atomic<std::uint32_t>                  g_active_heap_count;
+extern ReaderEpochShard                            g_large_span_readers[READER_EPOCH_SHARDS];
+
+DCT8_INLINE ChunkHeader* radix_lookup_inline(std::uintptr_t addr) noexcept {
+    const std::uintptr_t idx = addr >> kChunkShift;
+    if (DCT8_UNLIKELY(idx >= (std::uintptr_t{1} << CHUNK_RADIX_INDEX_BITS))) return nullptr;
+    const auto* l1 = g_radix_l1_ptr.load(std::memory_order_acquire);
+    if (DCT8_UNLIKELY(!l1)) return nullptr;
+    const ChunkRadixL2* l2 = l1[idx >> CHUNK_RADIX_L2_BITS].load(std::memory_order_acquire);
+    if (DCT8_UNLIKELY(!l2)) return nullptr;
+    return l2->entries[idx & CHUNK_RADIX_L2_MASK].load(std::memory_order_acquire);
+}
+
+// Formal Bug #4: SC reader-epoch guard draining active cross-thread readers before munmap.
+class LargeSpanReaderGuard {
+    static constexpr std::size_t NO_SHARD = READER_EPOCH_SHARDS;
+
+public:
+    LargeSpanReaderGuard() noexcept = default;
+    explicit LargeSpanReaderGuard(bool enter_now) noexcept {
+        if (enter_now) enter();
+    }
+    ~LargeSpanReaderGuard() noexcept { release(); }
+
+    LargeSpanReaderGuard(const LargeSpanReaderGuard&)            = delete;
+    LargeSpanReaderGuard& operator=(const LargeSpanReaderGuard&) = delete;
+
+    DCT8_INLINE void enter() noexcept {
+        if (shard_ == NO_SHARD) {
+            const std::size_t s =
+                (reinterpret_cast<std::uintptr_t>(this) >> 6U) & (READER_EPOCH_SHARDS - 1U);
+            g_large_span_readers[s].active.fetch_add(1U, std::memory_order_seq_cst);
+            shard_ = s;
+        }
+    }
+
+    DCT8_INLINE void release() noexcept {
+        if (DCT8_UNLIKELY(shard_ != NO_SHARD)) {
+            g_large_span_readers[shard_].active.fetch_sub(1U, std::memory_order_seq_cst);
+            shard_ = NO_SHARD;
+        }
+    }
+
+    [[nodiscard]] DCT8_INLINE bool is_active() const noexcept { return shard_ != NO_SHARD; }
+
+private:
+    std::size_t shard_ = NO_SHARD;
+};
 
 const std::uint64_t* global_chunk_bitmap() noexcept;
-const std::uint64_t* global_continuation_bitmap() noexcept;
-ChunkHeader*         pool_resolve_continuation_head(std::uintptr_t addr) noexcept;
+const std::uint32_t* global_has_multi_chunk_spans_ptr() noexcept;
 std::uint32_t        alloc_heap_id() noexcept;
 void                 ensure_atfork_registered() noexcept;
+
+struct TypeDesc;
 
 BlockMeta*           pool_alloc_blocks(std::uint32_t heap_id, std::size_t count_blocks) noexcept;
 std::size_t          pool_alloc_block_batch(std::uint32_t heap_id, BlockMeta** out, std::size_t max_count) noexcept;
 void                 pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_cards = true) noexcept;
 void                 pool_free_block_list(BlockMeta* const* blocks, std::size_t count, bool clear_cards = true) noexcept;
-ChunkHeader*         pool_alloc_large_span(std::uint32_t heap_id,
-                                           std::size_t   payload_bytes,
-                                           std::size_t   align) noexcept;
-void                 pool_free_large_span(ChunkHeader* ch) noexcept;
-ChunkHeader*         pool_find_large_span_interior(std::uintptr_t addr) noexcept;
+BlockMeta*           pool_alloc_large_span(std::uint32_t   heap_id,
+                                           std::size_t     payload_bytes,
+                                           std::size_t     align,
+                                           const TypeDesc* td,
+                                           ManualLedger*   manual_ledger) noexcept;
+void                 pool_free_large_span(BlockMeta* meta) noexcept;
 
 void                 pool_register_heap(dct8_heap* heap) noexcept;
 void                 pool_unregister_heap(dct8_heap* heap) noexcept;
@@ -487,7 +504,6 @@ void                 release_manual_ledger(ManualLedger* ledger) noexcept;
 std::uint64_t        read_orphaned_manual_bytes() noexcept;
 
 void                 retire_manual_block(BlockMeta* m, std::uint32_t alloc_count, bool orphaned) noexcept;
-void                 reclaim_manual_large_span(ChunkHeader* ch) noexcept;
 
 // Inline bitmap helpers
 inline void set_slot_range_bits(std::uint64_t* bits, std::uint32_t s_beg, std::uint32_t s_end) noexcept {
@@ -504,6 +520,14 @@ inline void set_slot_range_bits(std::uint64_t* bits, std::uint32_t s_beg, std::u
     for (std::uint32_t w = w0 + 1U; w < w1; ++w) bits[w] = ~0ULL;
     const std::uint32_t rem = s_end & 63U;
     bits[w1] |= (rem == 0U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+}
+
+inline void fill_alloc_bits_full(std::uint64_t* bits, std::uint32_t cap) noexcept {
+    if (cap == 0U) return;
+    const std::uint32_t full_words = cap >> 6;
+    for (std::uint32_t w = 0U; w < full_words; ++w) bits[w] = ~0ULL;
+    const std::uint32_t rem = cap & 63U;
+    if (rem != 0U) bits[full_words] = (1ULL << rem) - 1ULL;
 }
 
 inline void clear_slot_range_bits(std::uint64_t* bits, std::uint32_t s_beg, std::uint32_t s_end) noexcept {
@@ -523,7 +547,7 @@ inline void clear_slot_range_bits(std::uint64_t* bits, std::uint32_t s_beg, std:
 }
 
 // ----------------------------------------------------------------------------
-// Per-Heap Type Descriptor & Thread / Scope Structures
+// Per-Heap Type Descriptor & Single-Owner Thread Structures
 // ----------------------------------------------------------------------------
 struct TypeDesc {
     dct8_type_id     type_id      = 0;
@@ -544,7 +568,7 @@ struct TypeDesc {
 struct BinMeta {
     BlockMeta*    meta        = nullptr;
     std::uint32_t span_end    = 0;
-    std::uint32_t alloc_start = 0; // For MANUAL blocks: start slot of current bump span
+    std::uint32_t alloc_start = 0;
 };
 
 // Exposed layout for Layer 2 `scope::make<T>` inline fast path (32 B single-cache-line bins;
@@ -564,51 +588,48 @@ struct alignas(32) CppFinBin {
 };
 
 struct CppFastBins {
-    CppScanBin       scan[kMaxSmallWords + 1]{};
-    dct8_bump_bin    noscan[kMaxSmallWords + 1]{};
-    CppFinBin        fin{};
-    dct8_bump_bin    untyped[kMaxSmallWords + 1]{};
-    BinMeta          scan_meta[kMaxSmallWords + 1]{};
-    BinMeta          noscan_meta[kMaxSmallWords + 1]{};
-    BinMeta          untyped_meta[kMaxSmallWords + 1]{};
-    BinMeta          fin_meta{};
-    std::uint64_t    dirty_scan    = 0;
-    std::uint64_t    dirty_noscan  = 0;
-    std::uint64_t    dirty_untyped = 0;
+    CppScanBin    scan[kMaxSmallWords + 1]{};
+    dct8_bump_bin noscan[kMaxSmallWords + 1]{};
+    CppFinBin     fin{};
+    dct8_bump_bin untyped[kMaxSmallWords + 1]{};
+    BinMeta       scan_meta[kMaxSmallWords + 1]{};
+    BinMeta       noscan_meta[kMaxSmallWords + 1]{};
+    BinMeta       untyped_meta[kMaxSmallWords + 1]{};
+    BinMeta       fin_meta{};
+    std::uint64_t dirty_scan    = 0;
+    std::uint64_t dirty_noscan  = 0;
+    std::uint64_t dirty_untyped = 0;
 };
 
-struct SavedTlsBins {
-    dct8_bump_bin hot_bins[DCT8_HOT_BIN_COUNT]{};
-    BinMeta       hot_meta[DCT8_HOT_BIN_COUNT]{};
-    std::uint32_t dirty_hot = 0;
-    dct8_bump_bin medium_bins[kMediumClassCount]{};
-    BinMeta       medium_meta[kMediumClassCount]{};
-    std::uint32_t dirty_medium = 0;
-    CppFastBins   cpp_bins{};
+struct SavedOuterFrame {
+    dct8_heap*   prev_heap = nullptr;
+    std::uint8_t kind      = 0; // 1 = root, 2 = same-heap nested, 3 = diff-heap nested
 };
 
 // Private per-OS-thread slot with `dct8_thread_hot` embedded at exact offset +0.
 struct alignas(64) ThreadSlot {
     dct8_thread_hot hot{}; // +0 .. +319 (EXACT!)
 
-    dct8_heap*      active_heap    = nullptr;
-    HeapAttachment* active_att     = nullptr;
-    std::uintptr_t  stack_top      = 0;
-    std::uint32_t   last_heap_id   = 0;
-    HeapAttachment* last_att       = nullptr;
-    bool            in_gc_internal = false;
+    std::uintptr_t  stack_top         = 0;
+    dct8_heap*      parcel_heap_cache = nullptr;
+    BlockMeta*      block_mag[TLS_BLOCK_MAG_CAP]{};
+    SavedOuterFrame attach_frames[8]{};
+    std::uint8_t    block_mag_cnt     = 0;
+    std::uint8_t    attach_frame_cnt  = 0;
+    bool            in_gc_internal    = false;
 
     BinMeta         hot_meta[DCT8_HOT_BIN_COUNT]{};
-    std::uint32_t   dirty_hot      = 0;
+    std::uint32_t   dirty_hot         = 0;
 
     dct8_bump_bin   medium_bins[kMediumClassCount]{};
     BinMeta         medium_meta[kMediumClassCount]{};
-    std::uint32_t   dirty_medium   = 0;
+    std::uint32_t   dirty_medium      = 0;
 
     CppFastBins     cpp_bins{};
 
     void trim_all_bins(bool orphan_manual) noexcept;
     void drop_all_traced_bins_fast() noexcept;
+    void drain_block_mag() noexcept;
 };
 
 static_assert(offsetof(ThreadSlot, hot) == 0, "dct8_thread_hot must sit at +0 of ThreadSlot");
@@ -618,7 +639,7 @@ static_assert(offsetof(ThreadSlot, hot) == 0, "dct8_thread_hot must sit at +0 of
 extern std::atomic<pthread_key_t> g_tsd_key_fast;
 
 DCT8_INLINE ThreadSlot* current_thread_slot_try() noexcept {
-    const pthread_key_t k = g_tsd_key_fast.load(std::memory_order_acquire);
+    const pthread_key_t k = g_tsd_key_fast.load(std::memory_order_relaxed);
     if (DCT8_UNLIKELY(k == 0)) return nullptr;
     std::uintptr_t tsd_base = 0;
     asm("mrs %0, tpidrro_el0\n\tand %0, %0, #-8" : "=r"(tsd_base));
@@ -632,41 +653,30 @@ DCT8_INLINE ThreadSlot* current_thread_slot_try() noexcept {
 }
 #endif
 ThreadSlot* current_thread_slot_get() noexcept;
-#if defined(__GNUC__) || defined(__clang__)
-[[gnu::const]] ThreadSlot* current_thread_slot_cached() noexcept;
-#else
-ThreadSlot* current_thread_slot_cached() noexcept;
-#endif
 
 // Interposition slow/fast helpers (`heap.cpp` -> `interpose.cpp`)
 void* interpose_alloc_slow(std::size_t bytes, std::size_t align) noexcept;
 
 // ----------------------------------------------------------------------------
-// Highway Multi-Target SIMD Mark/Sweep Kernels (`mark_sweep_simd.cpp`)
+// Highway Multi-Target Non-Atomic SIMD Mark/Sweep Kernels (`mark_sweep_simd.cpp`)
 // ----------------------------------------------------------------------------
 struct MarkContext {
-    std::uint32_t              heap_id        = 0;
-    std::uintptr_t             min_addr       = 0;
-    std::uintptr_t             addr_span      = 0;
-    const std::uint64_t*       chunk_bitmap        = nullptr;
-    const std::uint64_t*       continuation_bitmap = nullptr;
-    std::uint8_t               live_epoch          = 0;
-    bool                       minor_gc       = false;
-    bool                       pin_blocks     = false;
-    bool                       single_worker  = true;
-    bool                       has_large_spans = false;
-    HeapAttachment*            filter_eden    = nullptr;
-    InternalVec<BlockMeta*>*   local_q        = nullptr;
-    InternalVec<BlockMeta*>*   tier3_q        = nullptr;
-    InternalVec<ChunkHeader*>* large_q        = nullptr;
-    bool*                      saw_young      = nullptr;
+    std::uint32_t                     heap_id           = 0;
+    std::uintptr_t                    min_addr          = 0;
+    std::uintptr_t                    addr_span         = 0;
+    const std::uint64_t*              chunk_bitmap      = nullptr;
+    std::uint64_t                     start_large_state = 0;
+    std::uint8_t                      live_epoch        = 0;
+    bool                              minor_gc          = false;
+    SmallInternalVec<BlockMeta*, 64>* local_q           = nullptr;
+    bool*                             saw_young         = nullptr;
 };
 
 void          simd_mark_single_ptr(const MarkContext& ctx, std::uintptr_t cand) noexcept;
-void          simd_scan_raw_range(const MarkContext& ctx,
+void          simd_scan_raw_range(const MarkContext&    ctx,
                                   const std::uintptr_t* lo,
                                   const std::uintptr_t* hi) noexcept;
-void          simd_scan_root_range(const MarkContext& ctx,
+void          simd_scan_root_range(const MarkContext&    ctx,
                                    const std::uintptr_t* lo,
                                    const std::uintptr_t* hi) noexcept;
 void          simd_scan_stride_wavefront(const MarkContext& ctx, BlockMeta* m) noexcept;
@@ -684,8 +694,6 @@ std::uint16_t simd_sweep_block(BlockMeta* m, bool run_finalizers) noexcept;
 const char*   simd_target_name() noexcept;
 
 // Fork hooks on heap (`heap.cpp` <- `va_pool.cpp`)
-void heap_atfork_prepare(dct8_heap* heap) noexcept;
-void heap_atfork_parent(dct8_heap* heap) noexcept;
 void heap_atfork_child(dct8_heap* heap) noexcept;
 
 } // namespace dct8::detail

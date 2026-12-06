@@ -69,14 +69,6 @@ CacheSizing probe_cache_sizing() noexcept {
     s.l2_bytes           = l2;
     s.default_eden_bytes = align_block_size(
         std::clamp<std::size_t>(l2 >> 1, std::size_t{512ULL << 10}, std::size_t{2ULL << 20}));
-    s.max_eden_bytes = align_block_size(
-        std::clamp<std::size_t>((l2 * 3U) / 4U,
-                                std::max<std::size_t>(s.default_eden_bytes * 4U, std::size_t{16ULL << 20}),
-                                std::size_t{32ULL << 20}));
-    s.dtor_eden_bytes = align_block_size(
-        std::clamp<std::size_t>(l2 >> 1, s.default_eden_bytes * 2U, std::size_t{8ULL << 20}));
-    s.single_thread_nursery_bytes = align_block_size(
-        std::clamp<std::size_t>((l2 * 3U) / 4U, std::size_t{4ULL << 20}, std::size_t{16ULL << 20}));
     s.default_collect_bytes = align_block_size(
         std::clamp<std::size_t>(l2 * 2U, std::size_t{16ULL << 20}, std::size_t{64ULL << 20}));
     return s;
@@ -242,21 +234,6 @@ std::uintptr_t os_thread_stack_top() noexcept {
 const CacheSizing& detected_cache_sizing() noexcept {
     static const CacheSizing SIZING = probe_cache_sizing();
     return SIZING;
-}
-
-void query_eden_targets(const CacheSizing& sizing,
-                        std::size_t        active_threads,
-                        std::size_t&       base_out,
-                        std::size_t&       max_out) noexcept {
-    const std::uint32_t n_heaps = std::max<std::uint32_t>(1U, g_active_heap_count.load(std::memory_order_relaxed));
-    const std::size_t   eff_sh  = std::max<std::size_t>(1U, std::max<std::size_t>(active_threads, n_heaps));
-    const std::size_t   share   = align_block_size(
-        std::clamp<std::size_t>((sizing.l2_bytes * 3U) / (4U * eff_sh),
-                                std::size_t{256ULL << 10}, std::size_t{2ULL << 20}));
-    base_out = std::min(sizing.default_eden_bytes, share);
-    max_out  = (n_heaps > 1U)
-                   ? std::max(base_out, std::min(sizing.max_eden_bytes, share * 2U))
-                   : sizing.max_eden_bytes;
 }
 
 } // namespace dct8::detail

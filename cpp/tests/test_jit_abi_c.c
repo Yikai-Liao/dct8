@@ -8,11 +8,14 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(DCT8_ABI_VERSION == 2u, "DCT8_ABI_VERSION must be 2");
 _Static_assert(sizeof(dct8_bump_bin) == 16, "dct8_bump_bin must be 16 B");
 _Static_assert(sizeof(dct8_thread_hot) == 320, "dct8_thread_hot must be 320 B");
-_Static_assert(offsetof(dct8_thread_hot, safepoint_flag) == 0, "safepoint_flag@0");
-_Static_assert(offsetof(dct8_thread_hot, chunk_bitmap) == 8, "chunk_bitmap@8");
-_Static_assert(offsetof(dct8_thread_hot, host_tls_ctx) == 16, "host_tls_ctx@16");
+_Static_assert(sizeof(dct8_parcel) == 16, "dct8_parcel must be 16 B");
+_Static_assert(offsetof(dct8_thread_hot, chunk_bitmap) == 0, "chunk_bitmap@0");
+_Static_assert(offsetof(dct8_thread_hot, host_tls_ctx) == 8, "host_tls_ctx@8");
+_Static_assert(offsetof(dct8_thread_hot, active_heap) == 16, "active_heap@16");
+_Static_assert(offsetof(dct8_thread_hot, has_multi_chunk_spans) == 24, "has_multi_chunk_spans@24");
 _Static_assert(offsetof(dct8_thread_hot, bins) == 64, "bins@64");
 
 typedef struct c_node {
@@ -20,9 +23,10 @@ typedef struct c_node {
     struct c_node* next;
 } c_node;
 
-static void foreign_cb(void* ctx) {
-    int* counter = (int*)ctx;
-    (*counter) += 41;
+static int g_c_parcel_dtors = 0;
+static void c_parcel_fin(void* p) {
+    (void)p;
+    ++g_c_parcel_dtors;
 }
 
 int main(void) {
@@ -90,15 +94,71 @@ int main(void) {
     void* ok_32k = dct8_alloc_bytes(tls, h_manual.type_id, 5u * 1024u * 1024u, 32768u);
     assert(ok_32k != NULL && (((uintptr_t)ok_32k & 32767u) == 0u));
     assert((((uintptr_t)ok_32k) & ((uintptr_t)DCT8_CHUNK_SIZE - 1u)) == 163840u);
+    /* Write barrier slow path on continuation chunk must NOT touch user payload! */
+    uint8_t* cont_slot = ((uint8_t*)ok_32k) + (4u * 1024u * 1024u) + 128u;
+    *cont_slot         = 0xA5u;
+    dct8_write_barrier_slot_slow(cont_slot);
+    assert(*cont_slot == 0xA5u);
     dct8_manual_free(ok_32k);
 
-    int fval = 1;
-    dct8_foreign_call(tls, foreign_cb, &fval);
-    assert(fval == 42);
+    /* Stack address must be a safe no-op for dct8_write_barrier_slot_slow */
+    uint64_t stack_word = 0x12345678ULL;
+    dct8_write_barrier_slot_slow(&stack_word);
+    assert(stack_word == 0x12345678ULL);
 
     dct8_heap_collect(heap);
     assert(((c_node*)(*r))->val == 100);
     assert(((c_node*)(*r))->next->val == 200);
+
+    /* C11 parcel begin / seal / adopt / drop test */
+    {
+        dct8_heap_t* builder = dct8_parcel_begin();
+        assert(builder != NULL);
+        dct8_type_meta tm_p;
+        memset(&tm_p, 0, sizeof(tm_p));
+        tm_p.byte_size     = sizeof(c_node);
+        tm_p.align         = 8;
+        tm_p.reclaim_mode  = DCT8_RECLAIM_TRACED;
+        tm_p.scan_kind     = DCT8_SCAN_BITMAP64;
+        tm_p.scan.bitmap64 = 0x2ULL;
+        tm_p.finalize_fn   = c_parcel_fin;
+        dct8_type_handle hp = dct8_register_type(builder, &tm_p);
+        assert(hp.type_id != DCT8_INVALID_TYPE);
+
+        uint64_t ptok = dct8_thread_attach(builder, 0);
+        c_node*  p0   = (c_node*)dct8_alloc_slow(tls, hp.type_id);
+        c_node*  p1   = (c_node*)dct8_alloc_slow(tls, hp.type_id);
+        assert(p0 != NULL && p1 != NULL);
+        p0->val  = 700;
+        p0->next = p1;
+        p1->val  = 800;
+        p1->next = NULL;
+        dct8_thread_detach(ptok);
+
+        dct8_parcel parcel = dct8_parcel_seal(builder, p0);
+        assert(parcel.root == p0 && parcel.blocks != NULL);
+        g_c_parcel_dtors = 0;
+        dct8_parcel_drop(&parcel);
+        assert(parcel.root == NULL && parcel.blocks == NULL);
+        assert(g_c_parcel_dtors == 2);
+
+        /* Now build a second parcel and adopt it into `heap`! */
+        builder = dct8_parcel_begin();
+        hp      = dct8_register_type(builder, &tm_p);
+        ptok    = dct8_thread_attach(builder, 0);
+        c_node* q0 = (c_node*)dct8_alloc_slow(tls, hp.type_id);
+        assert(q0 != NULL);
+        q0->val  = 999;
+        q0->next = NULL;
+        dct8_thread_detach(ptok);
+        parcel = dct8_parcel_seal(builder, q0);
+
+        c_node* adopted = (c_node*)dct8_parcel_adopt(heap, &parcel);
+        assert(adopted == q0 && adopted->val == 999);
+        assert(parcel.root == NULL && parcel.blocks == NULL);
+        dct8_heap_collect(heap);
+        assert(adopted->val == 999);
+    }
 
     dct8_manual_free(mobj);
     dct8_root_free(heap, r);
@@ -106,10 +166,11 @@ int main(void) {
 
     dct8_heap_stats st;
     dct8_heap_stats_read(heap, &st);
-    assert(st.collections >= 1);
+    assert(st.collections >= 2);
     assert(st.manual_live_bytes == 0);
 
     dct8_heap_destroy(heap);
-    printf("C11 jit_abi.h conformance test PASSED!\n");
+    assert(g_c_parcel_dtors == 3);
+    printf("C11 jit_abi.h v2 conformance test PASSED!\n");
     return 0;
 }

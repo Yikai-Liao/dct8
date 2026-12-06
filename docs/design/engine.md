@@ -7,20 +7,18 @@ This page owns the C++20 engine architecture, memory layout, and internal invari
 | Term | Meaning |
 |---|---|
 | Virtual cage | The 4 GiB demand-paged reservation owned by `dct8::lexical_arena`, carved into 64 MiB per-thread slices. |
-| Global VA pool | The 32 GiB virtual address reservation (`kGlobalPoolBytes`) shared across `dct8::space` arenas, backed by a flat sidecar `BlockMeta` table indexed by `(addr - small_base) >> 15`. |
-| Stride-Immix block | A 32 KiB (`kBlockShift = 15`, two 16 KiB pages) fixed-stride allocation block holding uniform slots of `8 * w` bytes (`w = 1..32`, covering 8 B to 256 B). |
-| Sidecar `BlockMeta` | Cache-line-aligned (`alignas(64)`) metadata storing `alloc_bits`, `mark_bits`, `slot_ptr_mask`, reciprocal division multiplier `recip24`, and generation state outside object payloads. |
-| Eden | Thread-local young allocation budget auto-sized from platform L2 cache size and active heap count. |
-| Card-table barrier | Signal-free, `mprotect`-free inline 8 KiB per-chunk card table (`512 B/card`, 64 B / 1 cache line per 32 KiB block) updated in 3 instructions via `dct8_write_barrier_unchecked` / `scope::write`. |
-| Wavefront | Google Highway (`hwy::HWY_NAMESPACE`) vectorized marking loop scanning candidate pointer words across ARM64 NEON/SVE2 and x86_64 AVX2/AVX-512. |
+| Global chunk pool | Unbounded 4 MiB self-describing aligned chunks (`DCT8_CHUNK_SHIFT = 22`) indexed by an 8 MiB `MAP_NORESERVE` `chunk_bitmap` and a lock-free CAS-installed 2-level `ChunkRadix` (`19b L1` + lazy `16b L2`). |
+| Stride-Immix block | A 32 KiB (`kBlockShift = 15`, two 16 KiB pages) fixed-stride allocation block holding uniform slots (`16..256 B` Tier 1, `320 B..8 KiB` geometric Tier 2), or coalesced Tier-3 / `> 4 MiB` `kLargeSpan` (`recip24 == 0`). |
+| Inline `BlockMeta` | Cache-line-aligned (`alignas(64)`, exact 1,024 B) metadata at chunk `+32 KiB..+160 KiB` storing non-atomic `alloc_bits`/`mark_bits`/`pending_slots`, `slot_ptr_mask`, `recip24` (`0` => single-object span with 64-bit `span_bytes`), intrusive `next_block`/`next_gen`/`next_recycle` links, and `needs_lazy_sweep`. |
+| Card-table barrier | Signal-free, `mprotect`-free inline 8 KiB per-chunk card table (`512 B/card`, 64 B / 1 cache line per 32 KiB block) updated via non-atomic `dct8_write_barrier_unchecked`, `dct8::edge<T>`, or `scope::write`. |
+| Wavefront | Pure non-atomic Google Highway (`hwy::HWY_NAMESPACE`, `HWY_DYNAMIC_DISPATCH`) vectorized marking loop scanning candidate pointer words across ARM64 NEON/SVE2 and x86_64 AVX2/AVX-512. |
 
 ## Knowledge boundaries
 
 | Owner | Complete responsibility | Consumers need to know |
 |---|---|---|
 | `cpp/include/dct8/lexical_arena.hpp` | 4 GiB demand-paged virtual cage, 64 MiB TLS slices, 1-ALU `in_cage`, 32-byte aligned bump `alloc`, overflow fallback, and single-store LIFO `enter`/`leave` | Zero Highway, signal, or tracing-GC dependencies; enforced by `lexical-arena-zero-deps` in `policy.toml` |
-| `cpp/include/dct8/dct8.hpp` + `cpp/src/*.cpp` | Unbounded 4 MiB self-describing chunk pool, L2 cache sizing, `consteval` aggregate pointer projection, `BlockMeta` Stride-Immix allocator, Highway SIMD wavefront marking/sweeping, inline per-chunk card-table generational barriers, spin-then-park parallel safepoints, `heap`/`scope`/`gc`/`root`/`vec`/`allocator`, and opt-in `dct8::interpose` | Public types in `namespace dct8` and public guarantees in [shared semantics](../../conformance/semantics.md) |
-| `cpp/include/pulse/*.hpp` | 3-line compatibility forwarding headers to `<dct8/*.hpp>` | Zero logic; slated for retirement at 1.0 |
+| `cpp/include/dct8/{jit_abi.h,gc.hpp,dct8.hpp}` + `cpp/src/*.cpp` | Unbounded 4 MiB self-describing chunk pool, 2-level `ChunkRadix`, Formal Bug #4 SC reader-epoch drain, L2 cache sizing, `consteval` aggregate pointer projection, unified `BlockMeta` Stride-Immix/span allocator, pure non-atomic Highway SIMD wavefront + lazy sweep, inline per-chunk card-table barriers, single-owner `heap`/`scope`/`gc`/`edge`/`root`/`parcel`/`vec`/`allocator`, and opt-in `dct8::interpose` | Public types in `namespace dct8` / `<dct8/jit_abi.h>` and public guarantees in [shared semantics](../../conformance/semantics.md) |
 
 ## Subsystem architecture
 
@@ -43,20 +41,20 @@ This page owns the C++20 engine architecture, memory layout, and internal invari
 - Scalar arrays (such as `float v[32]`) and trivially destructible pointer-free structs route statically via `if constexpr (is_noscan)` to `noscan_bins`, skipping mark-phase interior scanning completely.
 - Non-aggregate classes with private fields are classified conservatively as pointer-bearing so reachable pointers are never missed.
 
-### 4. Sidecar `BlockMeta`, reciprocal slot lookup, and Highway wavefront
+### 4. Unified `BlockMeta`, reciprocal slot lookup, non-atomic Highway wavefront, and lazy sweep
 
-- Small objects carry zero per-object header bytes. Given any candidate pointer `addr` inside `[small_base_, small_base_ + small_size_)`, its `BlockMeta*` is at `meta_table_[(addr - small_base_) >> 15]`, and its slot index within the 32 KiB block is computed in two cycles via a `consteval`-verified 24-bit fixed-point reciprocal table `kRecip24`: `(word_off * m->recip24) >> 24`.
-- Marking runs a single portable Google Highway (`hwy::HWY_NAMESPACE`) kernel across NEON, SVE2, AVX2, and AVX-512, paired with an intra-block L1 DFS stack (`BatchMarkAcc`) that collapses atomic RMWs on dense block traversal.
-- Sweeping (`simd_sweep_stride_meta`) computes free slot runs directly on the 64-word sidecar bitmaps (`alloc_bits` / `mark_bits`) and recycles partially live blocks Immix-style without relocating live objects.
+- Objects carry zero per-object header bytes. Given a candidate pointer `addr`, `ChunkRadix` resolves its 4 MiB chunk in 2 lock-free loads; on normal chunks, `BlockMeta*` sits inline at `chunk_base + 32 KiB + bi * 1024`, and slot index is computed in two cycles via a `consteval`-verified 24-bit fixed-point reciprocal table `kRecip24`: `(word_off * m->recip24) >> 24`. Tier-3 spans and `> 4 MiB` `kLargeSpan`s share `BlockMeta` with `recip24 = 0` (`metas[5]` for `kLargeSpan`) and a single unsigned range check `(addr - m->block_addr) < m->span_bytes`.
+- Marking runs a pure non-atomic Google Highway (`hwy::HWY_NAMESPACE`) kernel across NEON, SVE2, AVX2, and AVX-512 with an intra-block L1 DFS stack (`BatchMarkAcc`), touching `m->touched_epoch = heap->epoch_`.
+- Lazy sweep frees 100% dead blocks (`touched_epoch != epoch_`) in O(1), runs dead-slot destructors synchronously on finalizable blocks before `collect()` returns, and sets `m->needs_lazy_sweep = 1` on surviving non-finalizable blocks so `alloc_bits` / `mark_bits` are swapped lazily on bin refill (skipping 1-slot holes).
 
-### 5. Signal-free card-table generational Eden and L2 cache sizing
+### 5. Signal-free card-table generational GC and L2 cache sizing
 
-- `probe_cache_sizing()` queries platform L2 cache size (`sysctl` on macOS, `sysconf` on Linux) and scales Eden targets dynamically against `active_heap_count` (`256 KiB` floor).
-- When a thread's Eden fills under `collection_mode::generational` (`DCT8_BARRIER_CARD_TABLE`), a minor collection checks each mature block's 64-byte card line via Highway SIMD and skips clean mature blocks completely.
-- Mutating a pointer field of a mature object marks its head card in 3 instructions via `dct8_write_barrier_unchecked(owner)` / `scope::write(...)` — zero `mprotect` syscalls, zero `SIGSEGV`/`SIGBUS` handlers, and zero TLB shootdowns.
+- `probe_cache_sizing()` queries platform L2 cache size (`sysctl` on macOS, `sysconf` on Linux) and scales automatic collection thresholds dynamically against `active_heap_count` (`256 KiB` floor).
+- Under `collection_mode::generational` (`DCT8_BARRIER_CARD_TABLE`), minor collections test each mature block's 64-byte card line via Highway SIMD and skip clean mature blocks completely, checking every card spanned by objects `> 512 B`.
+- Mutating a pointer field marks its card with a plain non-atomic byte store via `dct8::edge<T>`, `scope::write(...)`, or `dct8_write_barrier_unchecked(owner)` (routing continuation chunks of `> 4 MiB` `kLargeSpan`s onto `head_chunk->cards[320]` via `ChunkRadix`) — zero `mprotect` syscalls and zero `SIGSEGV`/`SIGBUS` handlers.
 
-### 6. Parallel spin-then-park safepoints and real-time escape
+### 6. Single-owner (`Send + !Sync`) isolation, `parcel<T>`, and Formal Bug #4 epoch drain
 
-- Multi-threaded `space` collections request a safepoint via `gc_requested_` and coordinate active `ThreadSlot`s with a short user-space spin before parking (`ulock` / condition variable).
-- Each participating thread captures registers with `_setjmp` and records its stack low-water mark before assisting parallel mark and sweep workers.
-- Threads without an active `guard`, or inside `unmanaged_guard`, are absent from the active safepoint participant set and therefore experience zero pause interference.
+- Each `dct8_heap` enforces single-owner attachment via an atomic `owner_tls_` CAS (same-thread nested attach increments `attach_depth_` in O(1); concurrent second-thread attach traps via `std::abort()`), eliminating all cross-thread STW coordination, safepoint flags, and heap mutexes.
+- Cross-thread graphs transfer without copying via `dct8::pack(fn) -> dct8::parcel<T>` (relabeling detached intrusive blocks to `PARCEL_OWNER_ID`) and `scope::adopt(parcel<T>&&)` (O(1) block-list splice) or `dct8_parcel_drop` (deterministic RAII finalization + pool return).
+- `pool_free_large_span` clears `chunk_bitmap` and `ChunkRadix`, issues a `seq_cst` fence, and drains 16 cache-line-padded `LargeSpanReaderGuard` shards before `munmap`, making cross-thread `dct8_manual_free` / `dct8_mark_block_finalizable` / `dct8_write_barrier_slot_slow` / conservative scans immune to unmap races.

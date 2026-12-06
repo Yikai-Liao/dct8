@@ -153,25 +153,36 @@ static void root_walker_cb(void* ctx, dct8_mark_fn mark, void* mark_ctx) {
 
 int main() {
     // ------------------------------------------------------------------------
-    // [1/10] Compile-time ABI layout, arity-32 pointer projection, & heap::run safety
+    // [1/15] Compile-time ABI layout, arity-32 pointer projection, & heap::run safety
     // ------------------------------------------------------------------------
-    std::printf("[1/10] Testing ABI layout, arity-32 pointer projection, & is_heap_independent...\n");
+    std::printf("[1/15] Testing v2 ABI layout, arity-32 pointer projection, edge/parcel traits...\n");
+    static_assert(DCT8_ABI_VERSION == 2u);
     static_assert(sizeof(dct8_bump_bin) == 16);
     static_assert(sizeof(dct8_thread_hot) == 320);
-    static_assert(offsetof(dct8_thread_hot, safepoint_flag) == 0);
-    static_assert(offsetof(dct8_thread_hot, chunk_bitmap) == 8);
-    static_assert(offsetof(dct8_thread_hot, host_tls_ctx) == 16);
+    static_assert(sizeof(dct8_parcel) == 16);
+    static_assert(sizeof(dct8::edge<GraphNode>) == 8);
+    static_assert(sizeof(dct8::parcel<GraphNode>) == 16);
+    static_assert(offsetof(dct8_thread_hot, chunk_bitmap) == 0);
+    static_assert(offsetof(dct8_thread_hot, host_tls_ctx) == 8);
+    static_assert(offsetof(dct8_thread_hot, active_heap) == 16);
+    static_assert(offsetof(dct8_thread_hot, has_multi_chunk_spans) == 24);
     static_assert(offsetof(dct8_thread_hot, bins) == 64);
     static_assert(offsetof(dct8_thread_hot, bins) + 3 * sizeof(dct8_bump_bin) + 8 <= 127);
     static_assert(offsetof(dct8_thread_hot, bins) + 15 * sizeof(dct8_bump_bin) == 304);
 
+    struct EdgeGraphNode {
+        std::int64_t          weight;
+        dct8::edge<GraphNode> slot;
+    };
     static_assert(dct8::detail::type_has_any_ptr<GraphNode>() == true);
+    static_assert(dct8::detail::type_has_any_ptr<EdgeGraphNode>() == true);
     static_assert(dct8::detail::type_has_any_ptr<RawGraphNode>() == true);
     static_assert(dct8::detail::type_has_any_ptr<ArrayScalar128>() == false);
     static_assert(dct8::detail::type_has_any_ptr<PureScalar20>() == false);
     static_assert(dct8::detail::type_has_any_ptr<PtrAt19>() == true);
     static_assert(dct8::detail::type_has_any_ptr<PrivateOrder>() == true);
     assert(dct8::detail::kTypePtrMask<GraphNode> == 0b110ULL);
+    assert(dct8::detail::kTypePtrMask<EdgeGraphNode> == 0b10ULL);
     assert(dct8::detail::kTypePtrMask<ArrayScalar128> == 0ULL);
     assert(dct8::detail::kTypePtrMask<PureScalar20> == 0ULL);
     assert(dct8::detail::kTypePtrMask<PtrAt19> == (1ULL << 19));
@@ -180,8 +191,10 @@ int main() {
     static_assert(dct8::is_heap_independent_v<std::int64_t>);
     static_assert(dct8::is_heap_independent_v<PureScalar20>);
     static_assert(dct8::is_heap_independent_v<dct8::root<GraphNode>>);
+    static_assert(dct8::is_heap_independent_v<dct8::parcel<GraphNode>>);
     static_assert(dct8::is_heap_independent_v<std::pair<dct8::root<GraphNode>, std::int64_t>>);
     static_assert(!dct8::is_heap_independent_v<std::pair<dct8::gc<GraphNode>, dct8::gc<GraphNode>>>);
+    static_assert(!dct8::is_heap_independent_v<dct8::edge<GraphNode>>);
     static_assert(!dct8::is_heap_independent_v<GraphNode*>);
     static_assert(!dct8::is_heap_independent_v<dct8::vec<int>>);
 
@@ -700,39 +713,36 @@ int main() {
     }
 
     // ------------------------------------------------------------------------
-    // [9/10] 8-Thread Concurrent GC, Dekker `scope::unmanaged(fn)`, & POSIX `fork()` Safety
+    // [9/15] 8-Thread Per-Thread Single-Owner Heaps & POSIX `fork()` Safety
     // ------------------------------------------------------------------------
-    std::printf("[9/10] Testing 8-thread parallel GC, scope::unmanaged(fn), & POSIX fork() safety...\n");
+    std::printf("[9/15] Testing 8-thread per-thread heaps & POSIX fork() safety...\n");
     {
-        dct8::heap                     h({.collect_bytes = 2ULL << 20});
-        std::vector<dct8::root<GraphNode>> thread_roots(8);
-        std::vector<std::int64_t>      expected_sums(8, 0);
-
+        std::atomic<int>         workers_ok{0};
         std::vector<std::thread> workers;
         for (int t = 0; t < 8; ++t) {
             workers.emplace_back([&, t] {
+                dct8::heap            h({.collect_bytes = 512ULL << 10});
+                dct8::root<GraphNode> tr;
+                std::int64_t          exp = 0;
                 h.run([&](dct8::scope& s) {
-                    auto tr          = make_tree(s, 9, t + 1);
-                    thread_roots[t]  = s.pin(tr);
-                    expected_sums[t] = sum_tree(tr);
+                    auto tree = make_tree(s, 9, t + 1);
+                    tr        = s.pin(tree);
+                    exp       = sum_tree(tree);
                     for (int iter = 0; iter < 300; ++iter) {
                         auto tmp = make_tree(s, 7, iter);
                         if (sum_tree(tmp) < 0) std::abort();
-                        if (iter == 150) {
-                            int v = s.unmanaged([&] {
-                                std::this_thread::yield();
-                                return t + 100;
-                            });
-                            assert(v == t + 100);
-                        }
                     }
                 });
+                assert(sum_tree(tr.as_gc()) == exp);
+                tr.reset();
+                workers_ok.fetch_add(1, std::memory_order_relaxed);
             });
         }
         for (auto& w : workers) w.join();
-        for (int t = 0; t < 8; ++t) {
-            assert(sum_tree(thread_roots[t].as_gc()) == expected_sums[t]);
-        }
+        assert(workers_ok.load() == 8);
+
+        dct8::heap h({.collect_bytes = 512ULL << 10});
+        auto       parent_root = h.run([&](dct8::scope& s) { return make_tree(s, 7, 11); });
 
         // POSIX fork() safety: parent has live traced roots & active MANUAL blocks!
         dct8_heap_t*   fh = dct8_heap_create(nullptr);
@@ -757,7 +767,7 @@ int main() {
             dct8_manual_free(mp0);
             h.collect();
             auto r = h.run([&](dct8::scope& s) { return make_tree(s, 6, 3); });
-            if (sum_tree(r.as_gc()) <= 0) ::_exit(2);
+            if (sum_tree(r.as_gc()) <= 0 || sum_tree(parent_root.as_gc()) <= 0) ::_exit(2);
             ::_exit(0);
         }
         int fstatus = 0;
@@ -1290,7 +1300,7 @@ int main() {
             assert(h.stats().minor_collections >= 1);
         }
 
-        // (4) 6-thread lock-free attach/detach (>4 inline slots) + concurrent GC + stats() + fin_bin recycling
+        // (4) 6-thread independent per-thread heaps + fin_bin recycling + exact RAII finalizers
         {
             static std::atomic<int> w2_dtors{0};
             w2_dtors.store(0, std::memory_order_relaxed);
@@ -1303,19 +1313,11 @@ int main() {
             constexpr int NUM_SCOPES     = 40;
             constexpr int OBJS_PER_SCOPE = 80;
             {
-                dct8::heap               h({.collect_bytes = 256ULL << 10, .eden_bytes = 128ULL << 10});
-                std::atomic<bool>        stop_reader{false};
-                std::thread              stats_reader([&] {
-                    while (!stop_reader.load(std::memory_order_acquire)) {
-                        auto st = h.stats();
-                        (void)st.traced_live_bytes;
-                        std::this_thread::yield();
-                    }
-                });
                 std::vector<std::thread> workers;
                 workers.reserve(NUM_THREADS);
                 for (int t = 0; t < NUM_THREADS; ++t) {
-                    workers.emplace_back([&, t] {
+                    workers.emplace_back([t] {
+                        dct8::heap h({.collect_bytes = 256ULL << 10, .eden_bytes = 128ULL << 10});
                         for (int sc_i = 0; sc_i < NUM_SCOPES; ++sc_i) {
                             const int got = h.run([&](dct8::scope& s) {
                                 int acc = 0;
@@ -1324,7 +1326,7 @@ int main() {
                                     auto r = s.make<RaiiItem>(g->weight, g.get());
                                     acc += static_cast<int>(r->val);
                                 }
-                                if ((sc_i & 7) == 0 && t == 0) s.collect();
+                                if ((sc_i & 7) == 0) s.collect();
                                 return acc;
                             });
                             assert(got >= 0);
@@ -1332,8 +1334,6 @@ int main() {
                     });
                 }
                 for (auto& th : workers) th.join();
-                stop_reader.store(true, std::memory_order_release);
-                stats_reader.join();
             }
             assert(w2_dtors.load(std::memory_order_acquire) == NUM_THREADS * NUM_SCOPES * OBJS_PER_SCOPE);
         }
@@ -1404,60 +1404,81 @@ int main() {
             dummy.reset();
         }
 
-        // (7) Detached live Eden blocks moved to detached_nursery cannot be Eden-swept by next slot occupant
+        // (7) Lazy Sweep: non-finalizable multi-GC survival & hole-skip vs deterministic RAII & late-latched LAZY_FIN
         {
-            static std::atomic<int> detached_fin_dtors{0};
-            detached_fin_dtors.store(0, std::memory_order_relaxed);
-            struct DetachedFin {
-                std::int64_t magic;
-                ~DetachedFin() { detached_fin_dtors.fetch_add(1, std::memory_order_relaxed); }
-            };
-            constexpr int NUM_ITEMS = 64;
+            static std::atomic<int> lazy_fin_late_dtors{0};
+            lazy_fin_late_dtors.store(0, std::memory_order_relaxed);
+            auto late_fin_cb = +[](void*) { lazy_fin_late_dtors.fetch_add(1, std::memory_order_relaxed); };
+
+            // (7a) Non-finalizable blocks survive 3 consecutive GCs lazily, then refill skips 1-slot holes!
             {
-                dct8::heap        h({.collect_bytes = 4ULL << 20, .eden_bytes = 128ULL << 10});
-                std::atomic<bool> anchor_ready{false};
-                std::atomic<bool> release_anchor{false};
-                std::atomic<DetachedFin*> shared_first{nullptr};
-
-                // Anchor thread stays attached so Thread B's detach takes the general (non-fast-reset) path.
-                std::thread anchor([&] {
-                    h.run([&](dct8::scope&) {
-                        anchor_ready.store(true, std::memory_order_release);
-                        while (!release_anchor.load(std::memory_order_acquire)) {
-                            std::this_thread::yield();
-                        }
-                    });
+                dct8::heap                         h({.collect_bytes = 256ULL << 10});
+                std::vector<dct8::root<GraphNode>> keep;
+                h.run([&](dct8::scope& s) {
+                    // Allocate 200 nodes in one block, pin alternating even indices -> creates 1-slot holes!
+                    for (int i = 0; i < 200; ++i) {
+                        auto n = s.make<GraphNode>(i + 1000, nullptr, nullptr);
+                        if ((i & 1) == 0) keep.push_back(s.pin(n));
+                    }
                 });
-                while (!anchor_ready.load(std::memory_order_acquire)) std::this_thread::yield();
-
-                // Thread B allocates DetachedFin objects in Eden and detaches.
-                std::thread producer([&] {
-                    h.run([&](dct8::scope& s) {
-                        for (int i = 0; i < NUM_ITEMS; ++i) {
-                            auto p = s.make<DetachedFin>(0xBEEF0000LL + i);
-                            if (i == 0) shared_first.store(p.get(), std::memory_order_release);
-                        }
-                    });
+                // 3 consecutive collections (block stays lazy-swept across GCs without refill!)
+                h.collect();
+                h.collect();
+                h.collect();
+                for (std::size_t i = 0; i < keep.size(); ++i) {
+                    assert(keep[i]->weight == static_cast<std::int64_t>(i * 2U + 1000U));
+                }
+                // Now allocate more nodes (forces finish_lazy_sweep + find_free_slot_run skipping 1-slot holes!)
+                h.run([&](dct8::scope& s) {
+                    for (int i = 0; i < 300; ++i) {
+                        auto extra = s.make<GraphNode>(5000 + i, nullptr, nullptr);
+                        assert(extra->weight == 5000 + i);
+                    }
                 });
-                producer.join();
-
-                // Thread C reclaims the inactive slot and triggers multiple local Eden GCs:
-                // Thread B's detached blocks (eden_slot == nullptr) must NOT be finalized or swept!
-                std::thread churner([&] {
-                    h.run([&](dct8::scope& s) {
-                        for (int k = 0; k < 25'000; ++k) {
-                            (void)s.make<GraphNode>(k, nullptr, nullptr);
-                        }
-                    });
-                });
-                churner.join();
-
-                assert(detached_fin_dtors.load(std::memory_order_acquire) == 0);
-                assert(shared_first.load(std::memory_order_acquire)->magic == 0xBEEF0000LL);
-                release_anchor.store(true, std::memory_order_release);
-                anchor.join();
+                h.collect();
+                for (std::size_t i = 0; i < keep.size(); ++i) {
+                    assert(keep[i]->weight == static_cast<std::int64_t>(i * 2U + 1000U));
+                }
             }
-            assert(detached_fin_dtors.load(std::memory_order_acquire) == NUM_ITEMS);
+
+            // (7b) TRACED_LAZY_FIN block unlatched in GC #1 (lazy-swept with 5 live / 15 dead),
+            //      then latched BEFORE GC #2 -> GC #2 must finalize ONLY the 5 that actually survived GC #1!
+            {
+                dct8_heap_t*   h = dct8_heap_create(nullptr);
+                dct8_type_meta lm{};
+                lm.byte_size    = 32;
+                lm.align        = 8;
+                lm.reclaim_mode = DCT8_RECLAIM_TRACED_LAZY_FIN;
+                lm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                lm.finalize_fn  = late_fin_cb;
+                auto lh         = dct8_register_type(h, &lm);
+
+                dct8_thread_hot*             tls = dct8_tls_hot();
+                std::uint64_t                tok = dct8_thread_attach(h, 0);
+                std::vector<std::uintptr_t*> kept_roots;
+                void*                        survivor = nullptr;
+                for (int i = 0; i < 20; ++i) {
+                    void* p = dct8_alloc_slow(tls, lh.type_id);
+                    assert(p != nullptr);
+                    if (i < 5) {
+                        kept_roots.push_back(dct8_root_alloc(h, reinterpret_cast<std::uintptr_t>(p)));
+                        survivor = p;
+                    }
+                }
+                dct8_thread_detach(tok);
+
+                // GC #1: unlatched -> 0 finalizers, block marked needs_lazy_sweep = 1 with 5 live!
+                dct8_heap_collect(h);
+                assert(lazy_fin_late_dtors.load() == 0);
+
+                // Latch the block AFTER GC #1, drop all 5 roots -> GC #2 must run finish_lazy_sweep first
+                // and finalize EXACTLY the 5 surviving slots (never the 15 slots already dead in GC #1)!
+                dct8_mark_block_finalizable(survivor);
+                for (auto* rs : kept_roots) dct8_root_free(h, rs);
+                dct8_heap_collect(h);
+                assert(lazy_fin_late_dtors.load() == 5);
+                dct8_heap_destroy(h);
+            }
         }
 
         // (8) Formal Bug #1: derived aggregates (empty & non-empty bases) + non-default-constructible + C-array
@@ -1534,17 +1555,17 @@ int main() {
             });
         }
 
-        // (10) Concurrent add/remove_root_walker + root_alloc/free + collect(): zero UAF & zero missed roots
+        // (10) Single-owner add/remove_root_walker + root_alloc/free + collect(): zero UAF & zero missed roots
         {
             struct WalkerCtx {
-                std::atomic<bool>     alive{true};
-                std::atomic<uint64_t> visits{0};
-                GraphNode*            pinned_node = nullptr;
+                bool          alive       = true;
+                std::uint64_t visits      = 0;
+                GraphNode*    pinned_node = nullptr;
             };
             auto walker_cb = +[](void* raw, dct8_mark_fn mark, void* mark_ctx) {
                 auto* ctx = static_cast<WalkerCtx*>(raw);
-                assert(ctx->alive.load(std::memory_order_acquire) && "Root walker invoked after remove returned!");
-                ctx->visits.fetch_add(1U, std::memory_order_relaxed);
+                assert(ctx->alive && "Root walker invoked after remove returned!");
+                ++ctx->visits;
                 if (ctx->pinned_node != nullptr) mark(mark_ctx, ctx->pinned_node);
             };
 
@@ -1553,19 +1574,7 @@ int main() {
                 auto leaf = s.make<GraphNode>(0x7777LL, nullptr, nullptr);
                 return s.make<GraphNode>(0x5555LL, leaf, nullptr);
             });
-            std::atomic<bool> stop{false};
-            std::thread       collector([&] {
-                h.run([&](dct8::scope& s) {
-                    while (!stop.load(std::memory_order_acquire)) {
-                        for (int k = 0; k < 200; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
-                        s.collect();
-                    }
-                });
-            });
-
-            // Repeatedly publish roots & walkers, transfer ownership, unregister, poison, and delete
-            // WalkerCtx from an unattached thread while concurrent collections run!
-            for (int iter = 0; iter < 400; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 auto*               ctx = new WalkerCtx{};
                 ctx->pinned_node        = anchor.get();
                 const std::uint32_t wid = dct8_add_root_walker(h.raw_handle(), walker_cb, ctx);
@@ -1573,19 +1582,476 @@ int main() {
                 std::uintptr_t* rslot = dct8_root_alloc(
                     h.raw_handle(), reinterpret_cast<std::uintptr_t>(anchor->left.get()));
                 assert(rslot != nullptr);
-                if ((iter & 3) == 0) std::this_thread::yield();
+                h.collect();
+                assert(ctx->visits >= 1U);
                 assert(reinterpret_cast<const GraphNode*>(*rslot)->weight == 0x7777LL);
                 dct8_root_free(h.raw_handle(), rslot);
                 dct8_remove_root_walker(h.raw_handle(), wid);
-                ctx->alive.store(false, std::memory_order_release);
+                ctx->alive = false;
                 delete ctx;
+                h.collect();
             }
-            stop.store(true, std::memory_order_release);
-            collector.join();
             assert(anchor->weight == 0x5555LL && anchor->left->weight == 0x7777LL);
         }
     }
 
-    std::printf("[14/14] ALL DCT8 1.0 Layers 0/1/2 tests PASSED!\n");
+    // ------------------------------------------------------------------------
+    // [15/15] DCT8 v2 Single-Owner (`Send + !Sync`), `parcel<T>`, `edge<T>`,
+    //         `ChunkRadix` + `recip24==0` bounds, & Formal Bug #4 Stress Suite
+    // ------------------------------------------------------------------------
+    std::printf("[15/15] Testing v2 Send/!Sync trap, parcel/adopt, edge<T>, ChunkRadix bounds, & Bug #4 stress...\n");
+    {
+        // (a) Single-owner `Send` move across threads + `root<T>` survival + fork-isolated `!Sync` trap!
+        {
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            auto       r = h.run([&](dct8::scope& s) { return make_tree(s, 8, 42); });
+            const std::int64_t expected_sum = sum_tree(r.as_gc());
+
+            dct8::heap moved_h(std::move(h));
+            std::thread worker([hp = std::move(moved_h), rt = std::move(r), expected_sum]() mutable {
+                hp.run([&](dct8::scope& s) {
+                    for (int i = 0; i < 4000; ++i) (void)s.make<GraphNode>(i, nullptr, nullptr);
+                    s.collect();
+                });
+                assert(sum_tree(rt.as_gc()) == expected_sum);
+                // Move-assign heap on worker thread and verify root still survives!
+                dct8::heap hp2;
+                hp2 = std::move(hp);
+                hp2.collect();
+                assert(sum_tree(rt.as_gc()) == expected_sum);
+                rt = dct8::root<GraphNode>{}; // Destroy root slot before hp2 is destroyed!
+            });
+            worker.join();
+
+            // Fork-isolated death test: concurrent attach from a 2nd thread MUST trap via std::abort()!
+            std::fflush(stdout);
+            pid_t pid = ::fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                dct8::heap        owned_h;
+                std::atomic<bool> holder_ready{false};
+                std::atomic<bool> release_holder{false};
+                std::thread       holder([&] {
+                    owned_h.run([&](dct8::scope&) {
+                        holder_ready.store(true, std::memory_order_release);
+                        while (!release_holder.load(std::memory_order_acquire)) std::this_thread::yield();
+                    });
+                });
+                while (!holder_ready.load(std::memory_order_acquire)) std::this_thread::yield();
+                owned_h.run([&](dct8::scope&) {}); // Must std::abort()!
+                release_holder.store(true, std::memory_order_release);
+                holder.join();
+                ::_exit(0);
+            }
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        }
+
+        // (b) `parcel<T>` drop RAII exactness (Tier-1 + Tier-3 + >4 MiB), cross-thread `adopt()` cyclic graph, & unwind
+        {
+            static std::atomic<int> tier3_dtors{0};
+            struct Tier3FinObj {
+                std::uint64_t words[8192]{}; // 64 KiB -> Tier-3 span!
+                Tier3FinObj() { words[0] = 0xCAFEULL; }
+                ~Tier3FinObj() { tier3_dtors.fetch_add(1, std::memory_order_relaxed); }
+            };
+            struct ParcelRoot {
+                dct8::gc<GraphNode>       cycle_a;
+                dct8::gc<TrackedResource> res;
+                dct8::gc<Tier3FinObj>     t3;
+                dct8::vec<double>         big;
+            };
+
+            TrackedResource::live_count.store(0);
+            tier3_dtors.store(0);
+
+            // (b1) Cross-thread parcel drop: verifies Tier-1, Tier-3 finalizers & >4 MiB unmap!
+            dct8::parcel<ParcelRoot> drop_parcel;
+            std::uintptr_t           big_addr = 0;
+            std::thread              prod1([&] {
+                drop_parcel = dct8::pack([&](dct8::scope& s) {
+                    auto pr = s.make<ParcelRoot>();
+                    for (int i = 0; i < 10; ++i) {
+                        pr->res = s.make<TrackedResource>(i, nullptr);
+                    }
+                    pr->t3  = s.make<Tier3FinObj>();
+                    pr->big = dct8::vec<double>::filled(s, 600'000, 3.25); // 4.8 MiB kLargeSpan
+                    big_addr = reinterpret_cast<std::uintptr_t>(pr->big.data());
+                    return pr;
+                });
+            });
+            prod1.join();
+            assert(TrackedResource::live_count.load() == 10);
+            assert(tier3_dtors.load() == 0);
+            assert(dct8_in_managed_pool(reinterpret_cast<const void*>(big_addr)) == 1U);
+            drop_parcel.reset();
+            assert(TrackedResource::live_count.load() == 0);
+            assert(tier3_dtors.load() == 1);
+            assert(dct8_in_managed_pool(reinterpret_cast<const void*>(big_addr)) == 0U);
+
+            // (b2) Cross-thread parcel adopt of cyclic graph + Tier-3 + >4 MiB kLargeSpan!
+            tier3_dtors.store(0);
+            dct8::parcel<ParcelRoot> adopt_parcel;
+            std::thread              prod2([&] {
+                adopt_parcel = dct8::pack([&](dct8::scope& s) {
+                    auto a   = s.make<GraphNode>(111, nullptr, nullptr);
+                    auto b   = s.make<GraphNode>(222, a, nullptr);
+                    a->right = b;
+                    auto pr  = s.make<ParcelRoot>();
+                    pr->cycle_a = a;
+                    pr->res     = s.make<TrackedResource>(777, a);
+                    pr->t3      = s.make<Tier3FinObj>();
+                    pr->big     = dct8::vec<double>::filled(s, 600'000, 9.5);
+                    big_addr    = reinterpret_cast<std::uintptr_t>(pr->big.data());
+                    return pr;
+                });
+            });
+            prod2.join();
+            {
+                dct8::heap dst({.collect_bytes = 256ULL << 10});
+                auto       kept = dst.run([&](dct8::scope& s) {
+                    auto g = s.adopt(std::move(adopt_parcel));
+                    assert(!adopt_parcel);
+                    for (int i = 0; i < 4000; ++i) (void)s.make<GraphNode>(i, nullptr, nullptr);
+                    s.collect();
+                    assert(g->cycle_a->weight == 111 && g->cycle_a->right->weight == 222);
+                    assert(g->cycle_a->right->left == g->cycle_a);
+                    assert(g->res->tag == 777 && g->t3->words[0] == 0xCAFEULL);
+                    assert(g->big.size() == 600'000 && g->big[599'999] == 9.5);
+                    return g;
+                });
+                dst.collect();
+                assert(TrackedResource::live_count.load() == 1 && tier3_dtors.load() == 0);
+                kept.reset();
+                dst.collect();
+                assert(TrackedResource::live_count.load() == 0 && tier3_dtors.load() == 1);
+                assert(dct8_in_managed_pool(reinterpret_cast<const void*>(big_addr)) == 0U);
+            }
+
+            // (b3) Exception inside dct8::pack() rolls back and finalizes partial allocations cleanly!
+            bool threw = false;
+            try {
+                (void)dct8::pack([&](dct8::scope& s) -> dct8::gc<GraphNode> {
+                    (void)s.make<TrackedResource>(1, nullptr);
+                    (void)s.make<TrackedResource>(2, nullptr);
+                    throw std::runtime_error("abort parcel");
+                });
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw && TrackedResource::live_count.load() == 0);
+        }
+
+        // (c) `dct8::edge<T>`: operator=(gc<T>), explicit copy-assign `a->slot = b->slot`,
+        //     stack/malloc no-op, mid-object Tier-2 (4 KiB), and >5 MiB kLargeSpan continuation chunk!
+        {
+            struct EdgeBox {
+                std::uint64_t         id;
+                dct8::edge<GraphNode> slot;
+            };
+            struct Tier2MidEdge {
+                std::uint64_t         prefix[256]{}; // 2048 B -> card +4!
+                dct8::edge<GraphNode> mid_slot;
+                std::uint64_t         suffix[255]{};
+            };
+            static_assert(sizeof(Tier2MidEdge) == 4096);
+
+            // Stack & malloc edge<T> no-op safety (when has_multi_chunk_spans == 0)
+            {
+                dct8::edge<GraphNode> stack_e;
+                auto*                 heap_e = new dct8::edge<GraphNode>{};
+                GraphNode             dummy{1, nullptr, nullptr};
+                stack_e = dct8::gc<GraphNode>(&dummy);
+                *heap_e = stack_e;
+                stack_e = nullptr;
+                assert(heap_e->get() == &dummy && !stack_e);
+                delete heap_e;
+            }
+
+            dct8::heap gen({.collect_bytes = 256ULL << 10,
+                            .eden_bytes    = 96ULL << 10,
+                            .mode          = dct8::collection_mode::generational});
+            auto       a_root = gen.run([&](dct8::scope& s) {
+                return s.make<EdgeBox>(1ULL, dct8::edge<GraphNode>{});
+            });
+            auto       t2_root = gen.run([&](dct8::scope& s) { return s.make<Tier2MidEdge>(); });
+            // Promote a_root & t2_root to mature generation with clean cards!
+            gen.collect();
+
+            // Allocate a >5 MiB vec<edge<GraphNode>> (multi-chunk kLargeSpan!) and promote it too!
+            constexpr std::size_t LARGE_EDGES = (5ULL << 20) / sizeof(dct8::edge<GraphNode>);
+            constexpr std::size_t DEEP_EDGE   = (4608ULL << 10) / sizeof(dct8::edge<GraphNode>);
+            struct LargeEdgeHolder {
+                dct8::vec<dct8::edge<GraphNode>> edges;
+            };
+            auto lg_root = gen.run([&](dct8::scope& s) {
+                auto h  = s.make<LargeEdgeHolder>();
+                h->edges = dct8::vec<dct8::edge<GraphNode>>::with_size(s, LARGE_EDGES);
+                return h;
+            });
+            gen.collect();
+
+            // Also verify stack/malloc edge<T> no-op while has_multi_chunk_spans > 0!
+            {
+                dct8::edge<GraphNode> stack_e;
+                GraphNode             dummy{2, nullptr, nullptr};
+                stack_e = dct8::gc<GraphNode>(&dummy);
+                assert(stack_e.get() == &dummy);
+            }
+
+            gen.run([&](dct8::scope& s) {
+                // 1) Explicit copy-assignment `a->slot = b->slot` (MUST fire barrier!)
+                {
+                    auto b = s.make<EdgeBox>(2ULL, dct8::edge<GraphNode>(s.make<GraphNode>(0x111111LL, nullptr, nullptr)));
+                    a_root->slot = b->slot; // Calls edge::operator=(const edge&) explicitly!
+                }
+                // 2) Mid-object Tier-2 (card 4 of 4096 B object) automatic barrier!
+                t2_root->mid_slot = s.make<GraphNode>(0x222222LL, nullptr, nullptr);
+                // 3) >5 MiB continuation chunk (+4.5 MiB) automatic barrier (zero payload clobber!)
+                const std::uintptr_t lg_base  = reinterpret_cast<std::uintptr_t>(lg_root->edges.data());
+                const std::uintptr_t c0_base  = lg_base & ~(DCT8_CHUNK_SIZE - 1ULL);
+                const std::size_t    c1_idx   = ((c0_base + DCT8_CHUNK_SIZE + 64ULL) - lg_base) / sizeof(dct8::edge<GraphNode>);
+                auto                 sentinel = s.make<GraphNode>(0x333333LL, nullptr, nullptr);
+                lg_root->edges[c1_idx]        = sentinel;
+                lg_root->edges[DEEP_EDGE]     = s.make<GraphNode>(0x444444LL, nullptr, nullptr);
+
+                // Churn to trigger real Minor GCs!
+                for (int i = 0; i < 60'000; ++i) (void)s.make<GraphNode>(i, nullptr, nullptr);
+
+                assert(a_root->slot && a_root->slot->weight == 0x111111LL);
+                assert(t2_root->mid_slot && t2_root->mid_slot->weight == 0x222222LL);
+                assert(lg_root->edges[c1_idx] && lg_root->edges[c1_idx]->weight == 0x333333LL);
+                assert(lg_root->edges[DEEP_EDGE] && lg_root->edges[DEEP_EDGE]->weight == 0x444444LL);
+            });
+            assert(gen.stats().minor_collections >= 1U);
+            lg_root.reset();
+            t2_root.reset();
+            a_root.reset();
+            gen.collect();
+        }
+
+        // (d) `ChunkRadix` + `recip24==0` bounds (Chunk 0 header & tail padding rejected; high 64b ints rejected)
+        {
+            // Arbitrary high 64-bit integers >= 2^57 must NEVER fault in ChunkRadix or chunk_bitmap!
+            constexpr std::uintptr_t BOGUS_ADDRS[] = {
+                0xFFFF800000000000ULL,
+                0x0400000000000000ULL,
+                0x0200000000000000ULL,
+                0xFFFFFFFFFFFFFFFFULL,
+                0x8000000012345678ULL,
+            };
+            for (std::uintptr_t bad : BOGUS_ADDRS) {
+                const void* p = reinterpret_cast<const void*>(bad);
+                assert(dct8_in_managed_pool(p) == 0U);
+                dct8_manual_free(const_cast<void*>(p));
+                dct8_mark_block_finalizable(p);
+                dct8_write_barrier_slot_slow(p);
+            }
+
+            // Exact root-walker verification of `recip24 == 0` bounds (zero conservative stack noise!):
+            // (1) Continuation chunk [+4 MiB + 8 KiB] MUST retain the 5 MiB kLargeSpan;
+            // (2) Chunk 0 header [+4 KiB], tail padding [+7 MiB], & bogus high 64-bit ints MUST NOT retain it!
+            struct BoundsWalkerCtx {
+                std::uintptr_t addrs[3]{};
+                std::size_t    count = 0;
+            };
+            auto bounds_walker = +[](void* raw, dct8_mark_fn mark, void* mark_ctx) {
+                const auto* c = static_cast<const BoundsWalkerCtx*>(raw);
+                for (std::size_t i = 0; i < c->count; ++i) {
+                    mark(mark_ctx, reinterpret_cast<const void*>(c->addrs[i]));
+                }
+            };
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            auto       keep_non_ephemeral = h.run([&](dct8::scope& s) {
+                return s.make<GraphNode>(1, nullptr, nullptr);
+            });
+            const std::uintptr_t payload_base = h.run([&](dct8::scope& s) -> std::uintptr_t {
+                constexpr std::size_t FIVE_MIB_WORDS = (5ULL << 20) / sizeof(std::uint64_t);
+                auto                  v              = dct8::vec<std::uint64_t>::with_size(s, FIVE_MIB_WORDS);
+                v[0]                                 = 0xABCDULL;
+                return reinterpret_cast<std::uintptr_t>(v.data());
+            });
+            const std::uintptr_t chunk0 = payload_base & ~(DCT8_CHUNK_SIZE - 1ULL);
+
+            // (1) Root ONLY via continuation chunk interior address (+4 MiB + 8 KiB): MUST survive!
+            BoundsWalkerCtx wctx{};
+            wctx.addrs[0] = chunk0 + DCT8_CHUNK_SIZE + 8192ULL;
+            wctx.count    = 1U;
+            std::uint32_t wid = dct8_add_root_walker(h.raw_handle(), bounds_walker, &wctx);
+            h.collect();
+            assert(dct8_in_managed_pool(reinterpret_cast<const void*>(payload_base)) == 1U);
+
+            // (2) Root ONLY via Chunk 0 header (+4 KiB), tail padding (+7 MiB), & high 64b int: MUST be freed!
+            wctx.addrs[0] = chunk0 + 4096ULL;
+            wctx.addrs[1] = chunk0 + (7ULL << 20);
+            wctx.addrs[2] = 0xFFFF800000001234ULL;
+            wctx.count    = 3U;
+            h.collect();
+            assert(dct8_in_managed_pool(reinterpret_cast<const void*>(payload_base)) == 0U);
+            dct8_remove_root_walker(h.raw_handle(), wid);
+            keep_non_ephemeral = dct8::root<GraphNode>{};
+        }
+
+        // (e) Formal Bug #4 multi-thread stress: concurrent `pool_free_large_span` vs cross-thread readers!
+        {
+            constexpr std::size_t RING_SZ = 8U;
+            std::atomic<std::uintptr_t> pub[RING_SZ]{};
+            std::atomic<bool>           stop{false};
+
+            std::vector<std::thread> readers;
+            for (int r = 0; r < 3; ++r) {
+                readers.emplace_back([&, r] {
+                    dct8::heap reader_heap({.collect_bytes = 128ULL << 10});
+                    std::size_t iter = 0;
+                    while (!stop.load(std::memory_order_acquire)) {
+                        const std::uintptr_t addr = pub[iter++ & (RING_SZ - 1U)].load(std::memory_order_acquire);
+                        if (addr != 0U) {
+                            void* p = reinterpret_cast<void*>(addr);
+                            if (r == 0) {
+                                dct8_manual_free(p);
+                                dct8_mark_block_finalizable(p);
+                            } else if (r == 1) {
+                                dct8_write_barrier_slot_slow(p);
+                                (void)dct8_in_managed_pool(p);
+                            } else {
+                                // Conservative stack scan with foreign kLargeSpan address on stack!
+                                volatile std::uintptr_t foreign_cand = addr;
+                                reader_heap.run([&](dct8::scope& s) {
+                                    (void)s.make<GraphNode>(static_cast<std::int64_t>(iter), nullptr, nullptr);
+                                    if ((iter & 15U) == 0U) s.collect();
+                                });
+                                (void)foreign_cand;
+                            }
+                        }
+                    }
+                });
+            }
+
+            dct8::heap writer_heap({.collect_bytes = 256ULL << 10});
+            for (int round = 0; round < 64; ++round) {
+                writer_heap.run([&](dct8::scope& s) {
+                    auto v = dct8::vec<std::uint64_t>::with_size(s, (5ULL << 20) / sizeof(std::uint64_t));
+                    v[0]   = static_cast<std::uint64_t>(round);
+                    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(v.data());
+                    const std::uintptr_t cont = base + (4ULL << 20) + 128ULL;
+                    pub[static_cast<std::size_t>(round) & (RING_SZ - 1U)].store(
+                        ((round & 1) == 0) ? base : cont, std::memory_order_release);
+                }); // Ephemeral exit calls pool_free_large_span -> SC reader epoch drain -> munmap!
+            }
+            stop.store(true, std::memory_order_release);
+            for (auto& th : readers) th.join();
+        }
+
+        // (f) Pre-PR review regression suite:
+        // (1) Generational write barrier on mature parent in `vec<T>::reserve` & `operator=(vec&&)`;
+        // (2) Adopted `TRACED_LAZY_FIN` parcel block must NOT be reused by eager `TRACED` (`type_id==0`);
+        // (3) `dct8_parcel_seal` traps if builder is still attached.
+        {
+            // (f1) Mature parent holding `vec<uint64_t>` & `vec<gc<GraphNode>>` under generational GC:
+            struct MatureVecHolder {
+                dct8::vec<std::uint64_t>        nums;
+                dct8::vec<dct8::gc<GraphNode>>  nodes;
+            };
+            dct8::heap gen_h({.collect_bytes = 64ULL << 10, .mode = dct8::collection_mode::generational});
+            auto holder = gen_h.run([&](dct8::scope& s) { return s.make<MatureVecHolder>(); });
+            gen_h.collect(); // Promote `holder` to kWpMatureClean + clear cards!
+
+            // Mutate mature `holder` via `push_back`/`reserve` (for BOTH scalar & pointer vecs) AND `operator=(vec&&)`:
+            gen_h.run([&](dct8::scope& s) {
+                for (std::uint64_t i = 0; i < 16U; ++i) {
+                    holder->nums.push_back(s, 0xCAFE0000ULL + i);
+                }
+                auto fresh_nodes = dct8::vec<dct8::gc<GraphNode>>::with_capacity(s, 4U);
+                fresh_nodes.push_back(s, s.make<GraphNode>(42, nullptr, nullptr));
+                fresh_nodes.push_back(s, s.make<GraphNode>(84, nullptr, nullptr));
+                holder->nodes = std::move(fresh_nodes);
+            });
+            // Churn nursery to trigger Minor GC + overwrite swept blocks!
+            gen_h.run([&](dct8::scope& s) {
+                for (int i = 0; i < 4096; ++i) {
+                    auto junk = dct8::vec<std::uint64_t>::with_size(s, 16U);
+                    for (std::size_t k = 0; k < 16U; ++k) junk[k] = 0xBADBADBADBADBADBULL;
+                    (void)s.make<GraphNode>(i, nullptr, nullptr);
+                }
+            });
+            assert(gen_h.stats().minor_collections >= 1U);
+            assert(holder->nums.size() == 16U);
+            for (std::uint64_t i = 0; i < 16U; ++i) {
+                assert(holder->nums[i] == 0xCAFE0000ULL + i);
+            }
+            assert(holder->nodes.size() == 2U);
+            assert(holder->nodes[0]->weight == 42 && holder->nodes[1]->weight == 84);
+            holder = dct8::root<MatureVecHolder>{};
+
+            // (f2) Adopted `TRACED_LAZY_FIN` parcel block must NEVER be reused by eager `TRACED` (`type_id == 0`)!
+            static std::atomic<int> shared_fin_calls{0};
+            shared_fin_calls.store(0, std::memory_order_relaxed);
+            auto shared_fin = +[](void*) { shared_fin_calls.fetch_add(1, std::memory_order_relaxed); };
+            struct SharedFinObj {
+                std::uint64_t payload[2]{};
+                ~SharedFinObj() { shared_fin_calls.fetch_add(1, std::memory_order_relaxed); }
+            };
+            // Match C++ `make<SharedFinObj>`'s exact finalizer trampoline address via direct `cpp_alloc_fin_slow` OR
+            // verify the exact `DCT8_RECLAIM_TRACED_LAZY_FIN` vs `DCT8_RECLAIM_TRACED` `type_id == 0` path directly:
+            {
+                dct8_heap_t* builder = dct8_parcel_begin();
+                dct8_type_meta tm_lazy{};
+                tm_lazy.byte_size    = sizeof(SharedFinObj);
+                tm_lazy.align        = alignof(SharedFinObj);
+                tm_lazy.reclaim_mode = DCT8_RECLAIM_TRACED_LAZY_FIN;
+                tm_lazy.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                tm_lazy.finalize_fn  = shared_fin;
+                dct8_type_handle hl  = dct8_register_type(builder, &tm_lazy);
+                dct8_thread_hot* tls = dct8_tls_hot();
+                std::uint64_t    bt  = dct8_thread_attach(builder, 0);
+                void*            p0  = dct8_alloc_slow(tls, hl.type_id);
+                assert(p0 != nullptr); // Unlatched: needs_finalize == 0!
+                dct8_thread_detach(bt);
+                dct8_parcel parcel = dct8_parcel_seal(builder, p0);
+
+                dct8::heap dst({.collect_bytes = 256ULL << 10, .mode = dct8::collection_mode::full});
+                void* adopted = dct8_parcel_adopt(dst.raw_handle(), &parcel);
+                assert(adopted == p0);
+                std::uintptr_t* keep = dct8_root_alloc(dst.raw_handle(), reinterpret_cast<std::uintptr_t>(adopted));
+                dst.collect(); // Partially-live adopted LAZY_FIN block (type_id == 0, needs_finalize == 0) -> rec_fin_!
+
+                // Now allocate an EAGER `DCT8_RECLAIM_TRACED` object (`type_id == 0`, same stride & finalize_fn)!
+                dst.run([&](dct8::scope& s) {
+                    (void)s;
+                    void* eager = dct8::detail::cpp_alloc_fin_slow(
+                        tls, sizeof(SharedFinObj), alignof(SharedFinObj), DCT8_SCAN_POINTER_FREE, 0ULL, shared_fin,
+                        reinterpret_cast<const void*>(shared_fin));
+                    assert(eager != nullptr);
+                });
+                dst.collect(); // Eager object is dead -> MUST have finalized deterministically!
+                assert(shared_fin_calls.load(std::memory_order_relaxed) == 1);
+
+                dct8_root_free(dst.raw_handle(), keep);
+                dst.collect(); // Unlatched LAZY_FIN object dies -> finalizer stays 1!
+                assert(shared_fin_calls.load(std::memory_order_relaxed) == 1);
+            }
+
+            // (f3) Sealing an attached parcel builder MUST trap cleanly via SIGABRT!
+            {
+                std::fflush(stdout);
+                std::fflush(stderr);
+                const pid_t pid = ::fork();
+                assert(pid >= 0);
+                if (pid == 0) {
+                    dct8_heap_t*  b = dct8_parcel_begin();
+                    std::uint64_t t = dct8_thread_attach(b, 0);
+                    (void)t;
+                    (void)dct8_parcel_seal(b, nullptr); // Must abort!
+                    ::_exit(0);
+                }
+                int status = 0;
+                assert(::waitpid(pid, &status, 0) == pid);
+                assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+            }
+        }
+    }
+
+    std::printf("[15/15] ALL DCT8 v2 Layers 0/1/2 tests PASSED!\n");
     return 0;
 }
