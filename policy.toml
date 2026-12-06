@@ -4,51 +4,60 @@ schema = 1
 [license]
 spdx = "MIT"
 include = [
-  "include/dct8/*.hpp",
-  "include/pulse/*.hpp",
-  "tests/*.cpp",
-  "bench/*.cpp",
+  "cpp/include/dct8/*.hpp",
+  "cpp/include/pulse/*.hpp",
+  "cpp/tests/*.cpp",
+  "cpp/CMakeLists.txt",
+  "bench/cpp/*.cpp",
   "bench/catalog.toml",
   "bench/plans/*.toml",
   ".github/workflows/*.yml",
   "CMakeLists.txt",
   "policy.toml",
 ]
-exclude = ["bench/benchkit.hpp"]
+exclude = ["bench/cpp/benchkit.hpp"]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
+"cpp/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
 
 [code]
-core = ["include/dct8/*.hpp"]
+core = ["cpp/include/dct8/**/*.hpp"]
 
 [code.subsystems]
-lexical_arena = ["include/dct8/lexical_arena.hpp"]
-tracing_gc = ["include/dct8/dct8.hpp"]
+lexical_arena = ["cpp/include/dct8/lexical_arena.hpp"]
+tracing_gc = ["cpp/include/dct8/dct8.hpp"]
+
+[code.languages.cpp]
+core = ["cpp/include/dct8/**/*.hpp"]
+
+[code.languages.cpp.subsystems]
+lexical_arena = ["cpp/include/dct8/lexical_arena.hpp"]
+tracing_gc = ["cpp/include/dct8/dct8.hpp"]
 
 [[boundaries]]
 name = "lexical-arena-zero-deps"
-files = ["include/dct8/lexical_arena.hpp"]
+files = ["cpp/include/dct8/lexical_arena.hpp"]
 forbid_imports = ["^hwy/", "dct8\\.hpp", "pulse_gc\\.hpp"]
 reason = "dct8::lexical_arena must stay a pure 4 GiB virtual-cage bump substrate with zero Highway, signal, or tracing-GC dependencies so JIT runtimes (v16) link it cleanly."
 
 [[boundaries]]
 name = "portable-build-paths"
-files = ["CMakeLists.txt", "include/**/*.hpp", "bench/*.cpp", "tests/*.cpp"]
+files = ["CMakeLists.txt", "cpp/CMakeLists.txt", "cpp/include/**/*.hpp", "bench/cpp/*.cpp", "cpp/tests/*.cpp"]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
 reason = "Use CMake config packages, PkgConfig, or FetchContent rather than machine-specific filesystem paths."
 
 [[max_loc]]
 name = "lexical-arena-concise"
-files = ["include/dct8/lexical_arena.hpp"]
+files = ["cpp/include/dct8/lexical_arena.hpp"]
 max_lines = 220
 reason = "Keep the 4 GiB zero-scan lexical_arena substrate minimal and auditable."
 
 [[max_loc]]
 name = "tracing-gc-budget"
-files = ["include/dct8/dct8.hpp"]
+files = ["cpp/include/dct8/dct8.hpp"]
 max_lines = 4600
 reason = "Prevent unbounded header bloat; new optimizations must simplify or replace existing paths."

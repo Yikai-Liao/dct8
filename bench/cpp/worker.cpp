@@ -406,7 +406,6 @@ class WriteBarrierKernel final : public benchkit::Kernel {
 public:
     static constexpr int kMutations = 384;
     static constexpr int kSubDepth = 4; // 31 nodes per mutation
-    static constexpr std::uint64_t kWorkUnits = 64ULL + kMutations * ((1ULL << (kSubDepth + 1)) - 1ULL);
 
     WriteBarrierKernel(Engine eng, std::uint64_t seed)
         : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 4093ULL) + 11ULL)) {
@@ -508,7 +507,6 @@ public:
     static constexpr int kWorkers = 4;
     static constexpr int kWindow = 256;
     static constexpr int kSteps = 1024;
-    static constexpr std::uint64_t kWorkUnits = kWorkers * kSteps * 3ULL;
 
     SlidingWindowDagKernel(Engine eng, std::uint64_t seed)
         : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 2039ULL) + 7ULL)) {
@@ -630,7 +628,6 @@ class HeteroNoscanRaiiKernel final : public benchkit::Kernel {
 public:
     static constexpr int kWorkers = 4;
     static constexpr int kDocsPerWorker = 512;
-    static constexpr std::uint64_t kWorkUnits = kWorkers * kDocsPerWorker * 4ULL;
 
     HeteroNoscanRaiiKernel(Engine eng, std::uint64_t seed)
         : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 1021ULL) + 1ULL)) {
@@ -742,7 +739,6 @@ public:
     static constexpr int kPairs = 2;
     static constexpr int kBatches = 64;
     static constexpr int kBatchLen = 32;
-    static constexpr std::uint64_t kWorkUnits = kPairs * kBatches * kBatchLen * 2ULL;
 
     CrossThreadPipeKernel(Engine eng, std::uint64_t seed)
         : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 4093ULL) + 1ULL)) {
@@ -884,8 +880,6 @@ public:
     static constexpr int kGcWorkers = 3;
     static constexpr int kDepth = 8;
     static constexpr int kTreesPerWorker = 6;
-    static constexpr std::uint64_t kWorkUnits =
-        static_cast<std::uint64_t>(kGcWorkers) * kTreesPerWorker * ((1ULL << (kDepth + 1)) - 1ULL);
 
     RealtimeIsolationKernel(Engine eng, std::uint64_t seed)
         : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 4093ULL) + 5ULL)) {
@@ -999,7 +993,7 @@ int main(int argc, char** argv) {
         .operation = "lexical_arena",
         .axes = {{"profile", "lifo_frame_64b"}},
         .work_units = LexicalArenaKernel::kWorkUnits,
-        .unit = "ops",
+        .unit = "items",
         .columns = serial_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<LexicalArenaKernel>(parse_engine(col), seed);
@@ -1010,7 +1004,7 @@ int main(int argc, char** argv) {
         .operation = "ephemeral_ast",
         .axes = {{"profile", "zero_escape"}},
         .work_units = EphemeralAstKernel::work_units_for(1),
-        .unit = "ops",
+        .unit = "items",
         .columns = serial_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<EphemeralAstKernel>(parse_engine(col), 1, seed);
@@ -1021,7 +1015,7 @@ int main(int argc, char** argv) {
         .operation = "ephemeral_ast",
         .axes = {{"profile", "zero_escape"}},
         .work_units = EphemeralAstKernel::work_units_for(4),
-        .unit = "ops",
+        .unit = "items",
         .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<EphemeralAstKernel>(parse_engine(col), 4, seed);
@@ -1032,7 +1026,7 @@ int main(int argc, char** argv) {
         .operation = "gcbench",
         .axes = {{"profile", "generational_trees"}},
         .work_units = GCBenchTreesKernel::single_worker_units(),
-        .unit = "ops",
+        .unit = "items",
         .columns = serial_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<GCBenchTreesKernel>(parse_engine(col), 1, seed);
@@ -1043,7 +1037,7 @@ int main(int argc, char** argv) {
         .operation = "gcbench",
         .axes = {{"profile", "generational_trees"}},
         .work_units = GCBenchTreesKernel::single_worker_units() * 4ULL,
-        .unit = "ops",
+        .unit = "items",
         .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<GCBenchTreesKernel>(parse_engine(col), 4, seed);
@@ -1053,8 +1047,8 @@ int main(int argc, char** argv) {
         .id = "write_barrier/old_to_young_ring@serial",
         .operation = "write_barrier",
         .axes = {{"profile", "old_to_young_ring"}},
-        .work_units = WriteBarrierKernel::kWorkUnits,
-        .unit = "ops",
+        .work_units = 1,
+        .unit = "calls",
         .columns = serial_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<WriteBarrierKernel>(parse_engine(col), seed);
@@ -1064,8 +1058,8 @@ int main(int argc, char** argv) {
         .id = "sliding_window/cyclic_lru_dag@t4",
         .operation = "sliding_window",
         .axes = {{"profile", "cyclic_lru_dag"}},
-        .work_units = SlidingWindowDagKernel::kWorkUnits,
-        .unit = "ops",
+        .work_units = 1,
+        .unit = "calls",
         .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<SlidingWindowDagKernel>(parse_engine(col), seed);
@@ -1075,8 +1069,8 @@ int main(int argc, char** argv) {
         .id = "hetero_noscan/mixed_embed_raii@t4",
         .operation = "hetero_noscan",
         .axes = {{"profile", "mixed_embed_raii"}},
-        .work_units = HeteroNoscanRaiiKernel::kWorkUnits,
-        .unit = "ops",
+        .work_units = 1,
+        .unit = "calls",
         .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<HeteroNoscanRaiiKernel>(parse_engine(col), seed);
@@ -1086,8 +1080,8 @@ int main(int argc, char** argv) {
         .id = "xthread_pipe/producer_consumer@t4",
         .operation = "xthread_pipe",
         .axes = {{"profile", "producer_consumer"}},
-        .work_units = CrossThreadPipeKernel::kWorkUnits,
-        .unit = "ops",
+        .work_units = 1,
+        .unit = "calls",
         .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<CrossThreadPipeKernel>(parse_engine(col), seed);
@@ -1097,8 +1091,8 @@ int main(int argc, char** argv) {
         .id = "realtime_isolation/tail_pause@t4",
         .operation = "realtime_isolation",
         .axes = {{"profile", "tail_pause"}},
-        .work_units = RealtimeIsolationKernel::kWorkUnits,
-        .unit = "ops",
+        .work_units = 1,
+        .unit = "calls",
         .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<RealtimeIsolationKernel>(parse_engine(col), seed);

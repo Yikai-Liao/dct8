@@ -7,7 +7,7 @@ title = "DCT8"
 repo = "Yikai-Liao/dct8"
 primary = "dct8"
 language = "cpp"
-library_paths = ["include"]
+library_paths = ["cpp/include"]
 
 [build]
 type = "cmake"
@@ -47,54 +47,66 @@ language = "cpp"
 id = "lexical_arena"
 label = "4 GiB Lexical Arena (LIFO Frame)"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "items"
+primary_display = "latency"
 
 [[operations]]
 id = "ephemeral_ast"
 label = "Ephemeral Request AST (0% Escape)"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "items"
+primary_display = "latency"
 
 [[operations]]
 id = "gcbench"
 label = "Boehm GCBench / CLBG BinaryTrees"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "items"
+primary_display = "latency"
 
 [[operations]]
 id = "write_barrier"
 label = "Old-to-Young Write-Watch Barrier"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "sliding_window"
 label = "Cyclic LRU Window & Multi-Parent DAG"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "hetero_noscan"
 label = "Hetero Graph + 128B NOSCAN + RAII ~T()"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "xthread_pipe"
 label = "Cross-Thread Producer-Consumer (xmalloc)"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "realtime_isolation"
 label = "Parallel Churn + Unmanaged RT Thread"
 reference = "mimalloc"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
+
+[[operations.aux_metrics]]
+id = "rt_p99_us"
+label = "RT Unmanaged P99 Tick"
+unit = "us"
+lower_is_better = true
+
+[[operations.aux_metrics]]
+id = "rt_max_us"
+label = "RT Unmanaged Max Tick"
+unit = "us"
+lower_is_better = true
