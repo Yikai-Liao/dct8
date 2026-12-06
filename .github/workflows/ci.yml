@@ -52,7 +52,6 @@ jobs:
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
-      shards: 2
       apt-packages: libhwy-dev
 
   main-benchmarks:
