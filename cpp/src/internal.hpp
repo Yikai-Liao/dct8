@@ -5,6 +5,7 @@
 
 #include "dct8/jit_abi.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -12,7 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -65,6 +69,110 @@ struct MallocAllocator {
 
 template <typename T>
 using InternalVec = std::vector<T, MallocAllocator<T>>;
+
+// Uninitialized inline small-buffer vector (trivially-copyable T) bypassing ::operator new & std::malloc for <= N items.
+template <typename T, std::size_t InlineCap>
+class SmallInternalVec {
+    static_assert(std::is_trivially_copyable_v<T>, "SmallInternalVec requires trivially copyable T");
+    static_assert(InlineCap > 0, "SmallInternalVec requires InlineCap > 0");
+
+public:
+    SmallInternalVec() noexcept : data_(inline_ptr()), len_(0), cap_(InlineCap) {}
+    ~SmallInternalVec() noexcept {
+        if (data_ != inline_ptr()) std::free(data_);
+    }
+    SmallInternalVec(const SmallInternalVec&)            = delete;
+    SmallInternalVec& operator=(const SmallInternalVec&) = delete;
+    SmallInternalVec(SmallInternalVec&&)                 = delete;
+    SmallInternalVec& operator=(SmallInternalVec&&)      = delete;
+
+    [[nodiscard]] bool        empty() const noexcept { return len_ == 0; }
+    [[nodiscard]] std::size_t size() const noexcept { return len_; }
+    [[nodiscard]] T*          data() noexcept { return data_; }
+    [[nodiscard]] const T*    data() const noexcept { return data_; }
+    [[nodiscard]] T*          begin() noexcept { return data_; }
+    [[nodiscard]] T*          end() noexcept { return data_ + len_; }
+    [[nodiscard]] const T*    begin() const noexcept { return data_; }
+    [[nodiscard]] const T*    end() const noexcept { return data_ + len_; }
+    [[nodiscard]] T&          operator[](std::size_t i) noexcept { return data_[i]; }
+    [[nodiscard]] const T&    operator[](std::size_t i) const noexcept { return data_[i]; }
+    [[nodiscard]] T&          back() noexcept { return data_[len_ - 1U]; }
+    [[nodiscard]] const T&    back() const noexcept { return data_[len_ - 1U]; }
+
+    void clear() noexcept { len_ = 0; }
+    void pop_back() noexcept { --len_; }
+    void resize(std::size_t n) noexcept {
+        if (n > cap_) grow(n);
+        len_ = n;
+    }
+    void reserve(std::size_t n) noexcept {
+        if (n > cap_) grow(n);
+    }
+    void push_back(const T& v) noexcept {
+        if (DCT8_UNLIKELY(len_ == cap_)) grow(cap_ * 2U);
+        data_[len_++] = v;
+    }
+    void append(const T* src, std::size_t n) noexcept {
+        if (n == 0) return;
+        if (DCT8_UNLIKELY(len_ + n > cap_)) grow(std::max(cap_ * 2U, len_ + n));
+        std::memcpy(data_ + len_, src, n * sizeof(T));
+        len_ += n;
+    }
+    void swap(SmallInternalVec& o) noexcept {
+        const bool a_inl = (data_ == inline_ptr());
+        const bool b_inl = (o.data_ == o.inline_ptr());
+        if (!a_inl && !b_inl) {
+            std::swap(data_, o.data_);
+            std::swap(len_, o.len_);
+            std::swap(cap_, o.cap_);
+            return;
+        }
+        T                 tmp[InlineCap];
+        const std::size_t al = len_;
+        const std::size_t bl = o.len_;
+        if (a_inl && b_inl) {
+            if (al > 0) std::memcpy(tmp, inline_ptr(), al * sizeof(T));
+            if (bl > 0) std::memcpy(inline_ptr(), o.inline_ptr(), bl * sizeof(T));
+            if (al > 0) std::memcpy(o.inline_ptr(), tmp, al * sizeof(T));
+            len_   = bl;
+            o.len_ = al;
+        } else if (a_inl) {
+            if (al > 0) std::memcpy(o.inline_ptr(), inline_ptr(), al * sizeof(T));
+            data_   = o.data_;
+            cap_    = o.cap_;
+            len_    = bl;
+            o.data_ = o.inline_ptr();
+            o.cap_  = InlineCap;
+            o.len_  = al;
+        } else {
+            if (bl > 0) std::memcpy(inline_ptr(), o.inline_ptr(), bl * sizeof(T));
+            o.data_ = data_;
+            o.cap_  = cap_;
+            o.len_  = al;
+            data_   = inline_ptr();
+            cap_    = InlineCap;
+            len_    = bl;
+        }
+    }
+
+private:
+    T* inline_ptr() noexcept { return reinterpret_cast<T*>(inline_buf_); }
+    const T* inline_ptr() const noexcept { return reinterpret_cast<const T*>(inline_buf_); }
+
+    void grow(std::size_t new_cap) noexcept {
+        void* mem = std::malloc(new_cap * sizeof(T));
+        if (!mem) std::abort();
+        if (len_ > 0) std::memcpy(mem, data_, len_ * sizeof(T));
+        if (data_ != inline_ptr()) std::free(data_);
+        data_ = static_cast<T*>(mem);
+        cap_  = new_cap;
+    }
+
+    T*          data_;
+    std::size_t len_;
+    std::size_t cap_;
+    alignas(T) unsigned char inline_buf_[sizeof(T) * InlineCap];
+};
 
 // ----------------------------------------------------------------------------
 // Core Geometry Constants
@@ -212,7 +320,8 @@ inline constexpr std::uint64_t kManualReclaimed = 1ULL << 34;
 struct HeapAttachment;
 struct ThreadSlot;
 
-struct ManualLedger {
+// 128-byte aligned to eliminate cross-heap atomic false sharing on live_bytes (Apple Silicon & server ARM64/x86).
+struct alignas(128) ManualLedger {
     std::atomic<std::int64_t>  live_bytes{0};
     std::atomic<std::uint32_t> active_refs{1}; // +1 for owning heap; +1 per live MANUAL block/span
     std::atomic<std::uint8_t>  orphaned{0};
@@ -271,7 +380,7 @@ struct alignas(64) BlockMeta {
     alignas(64) std::atomic<std::uint64_t> manual_state{0};
     ManualLedger*                          manual_ledger = nullptr;
     HeapAttachment*                        owner_slot    = nullptr;
-    HeapAttachment*                        eden_slot     = nullptr;
+    std::atomic<HeapAttachment*>           eden_slot{nullptr};
     std::uint64_t                          fast_full_tag = 0;
     dct8_finalize_fn                       finalize_fn   = nullptr;
     dct8_trace_fn                          trace_fn      = nullptr;
@@ -321,7 +430,7 @@ struct alignas(64) ChunkHeader {
     std::atomic<std::uint8_t> large_needs_finalize{0};
     std::atomic<std::uint64_t> large_manual_state{0};
     ManualLedger*             large_manual_ledger = nullptr;
-    HeapAttachment*           large_eden_slot     = nullptr;
+    std::atomic<HeapAttachment*> large_eden_slot{nullptr};
     dct8_finalize_fn          large_finalize_fn   = nullptr;
     dct8_trace_fn             large_trace_fn      = nullptr;
     std::uint64_t             large_scan_aux      = 0;
@@ -387,8 +496,8 @@ void                 ensure_atfork_registered() noexcept;
 
 BlockMeta*           pool_alloc_blocks(std::uint32_t heap_id, std::size_t count_blocks) noexcept;
 std::size_t          pool_alloc_block_batch(std::uint32_t heap_id, BlockMeta** out, std::size_t max_count) noexcept;
-void                 pool_free_blocks(BlockMeta* head, std::size_t count_blocks) noexcept;
-void                 pool_free_block_list(BlockMeta* const* blocks, std::size_t count) noexcept;
+void                 pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_cards = true) noexcept;
+void                 pool_free_block_list(BlockMeta* const* blocks, std::size_t count, bool clear_cards = true) noexcept;
 ChunkHeader*         pool_alloc_large_span(std::uint32_t heap_id,
                                            std::size_t   payload_bytes,
                                            std::size_t   align) noexcept;
@@ -464,13 +573,26 @@ struct BinMeta {
     std::uint32_t alloc_start = 0; // For MANUAL blocks: start slot of current bump span
 };
 
-// Exposed layout for Layer 2 `scope::make<T>` inline fast path (zero TLS lookup!)
+// Exposed layout for Layer 2 `scope::make<T>` inline fast path (32 B single-cache-line bins;
+// cursor isolated at +0 from limit/mask at +16/+24 to prevent 8B STR -> 16B LDP forwarding stalls!)
+struct alignas(32) CppScanBin {
+    std::uintptr_t cursor   = 0;
+    std::uint64_t  pad_     = 0;
+    std::uintptr_t limit    = 0;
+    std::uint64_t  ptr_mask = 0;
+};
+
+struct alignas(32) CppFinBin {
+    std::uintptr_t cursor = 0;
+    std::uint64_t  pad_   = 0;
+    std::uintptr_t limit  = 0;
+    const void*    tag    = nullptr;
+};
+
 struct CppFastBins {
-    dct8_bump_bin    scan[kMaxSmallWords + 1]{};
+    CppScanBin       scan[kMaxSmallWords + 1]{};
     dct8_bump_bin    noscan[kMaxSmallWords + 1]{};
-    std::uint64_t    scan_masks[kMaxSmallWords + 1]{};
-    dct8_bump_bin    fin_bin{};
-    const void*      fin_tag = nullptr;
+    CppFinBin        fin{};
     dct8_bump_bin    untyped[kMaxSmallWords + 1]{};
     BinMeta          scan_meta[kMaxSmallWords + 1]{};
     BinMeta          noscan_meta[kMaxSmallWords + 1]{};

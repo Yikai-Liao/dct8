@@ -1157,6 +1157,284 @@ int main() {
         }
     }
 
-    std::printf("[13/13] ALL DCT8 1.0 Layers 0/1/2 tests PASSED!\n");
+    // ------------------------------------------------------------------------
+    // [14/14] Wave-2 regressions: consteval_type_ptr_mask parity, >32 inline
+    //         root overflow, deferred write-watch root sealing, 6-thread
+    //         lock-free attach/detach + GC + stats stress, & fin_bin recycling
+    // ------------------------------------------------------------------------
+    std::printf("[14/14] Testing Wave-2 consteval mask, root slabs, deferred seal, & lock-free attach...\n");
+    {
+        // (1) consteval_type_ptr_mask<T>() vs compute_type_ptr_mask<T>() parity
+        struct WordAlignedPair {
+            std::int64_t a;
+            GraphNode*   p;
+        };
+        struct NestedWordAligned {
+            WordAlignedPair     pair;
+            dct8::gc<GraphNode> g;
+            std::uint64_t       tail;
+        };
+        struct PtrRing64 {
+            GraphNode* slots[64]{};
+        };
+        struct PaddedMixed {
+            std::uint8_t  tag;
+            GraphNode*    p0;
+            std::uint32_t id;
+            GraphNode*    p1;
+        };
+        static_assert(dct8::detail::kHasConstevalPtrMask<WordAlignedPair>);
+        static_assert(dct8::detail::kHasConstevalPtrMask<NestedWordAligned>);
+        static_assert(dct8::detail::kHasConstevalPtrMask<PtrRing64>);
+        static_assert(!dct8::detail::kHasConstevalPtrMask<PaddedMixed>);
+        assert(dct8::detail::get_type_ptr_mask<WordAlignedPair>()
+               == dct8::detail::compute_type_ptr_mask<WordAlignedPair>());
+        assert(dct8::detail::get_type_ptr_mask<NestedWordAligned>()
+               == dct8::detail::compute_type_ptr_mask<NestedWordAligned>());
+        assert(dct8::detail::get_type_ptr_mask<PtrRing64>()
+               == dct8::detail::compute_type_ptr_mask<PtrRing64>());
+        assert(dct8::detail::get_type_ptr_mask<PaddedMixed>()
+               == dct8::detail::compute_type_ptr_mask<PaddedMixed>());
+        assert(dct8::detail::get_type_ptr_mask<GraphNode>()
+               == dct8::detail::compute_type_ptr_mask<GraphNode>());
+
+        // (2) Inline 32-root buffer overflowing into 4096-slot root_slabs_ + reuse
+        {
+            dct8::heap h({.collect_bytes = 256ULL << 10, .mode = dct8::collection_mode::generational_write_watch});
+            std::vector<dct8::root<GraphNode>> roots;
+            roots.reserve(80);
+            h.run([&](dct8::scope& s) {
+                for (int i = 0; i < 80; ++i) {
+                    auto leaf = s.make<GraphNode>(i * 10 + 1, nullptr, nullptr);
+                    auto top  = s.make<GraphNode>(i, leaf, nullptr);
+                    roots.push_back(s.pin(top));
+                }
+            });
+            h.collect();
+            // Free alternating roots from both inline [0..31] and overflow slab [32..79], then refill!
+            for (std::size_t i = 0; i < roots.size(); i += 2) {
+                roots[i].reset();
+            }
+            h.run([&](dct8::scope& s) {
+                for (std::size_t i = 0; i < roots.size(); i += 2) {
+                    auto leaf = s.make<GraphNode>(static_cast<int>(i) * 100 + 7, nullptr, nullptr);
+                    auto top  = s.make<GraphNode>(static_cast<int>(i) + 1000, leaf, nullptr);
+                    roots[i]  = s.pin(top);
+                }
+                // Churn young garbage so GC scans both inline_roots_ and root_slabs_
+                for (int k = 0; k < 20'000; ++k) {
+                    (void)s.make<GraphNode>(k, nullptr, nullptr);
+                }
+            });
+            h.collect();
+            for (std::size_t i = 0; i < roots.size(); ++i) {
+                if ((i & 1U) == 0U) {
+                    assert(roots[i]->weight == static_cast<int>(i) + 1000);
+                    assert(roots[i]->left->weight == static_cast<int>(i) * 100 + 7);
+                } else {
+                    assert(roots[i]->weight == static_cast<int>(i));
+                    assert(roots[i]->left->weight == static_cast<int>(i) * 10 + 1);
+                }
+            }
+        }
+
+        // (3) Deferred write-watch root sealing when caller skips explicit gc.collect()
+        {
+            dct8::heap h({.collect_bytes = 256ULL << 10,
+                          .eden_bytes    = 128ULL << 10,
+                          .mode          = dct8::collection_mode::generational_write_watch});
+            auto       holder = h.run([&](dct8::scope& s) {
+                auto child = s.make<GraphNode>(42, nullptr, nullptr);
+                return s.make<GraphNode>(7, child, nullptr);
+            });
+            // Intentionally skip h.collect()! Second run must trigger auto-GC, promote & seal holder,
+            // and keep subsequently written young children alive across Minor GC!
+            std::int64_t observed = h.run([&](dct8::scope& s) {
+                for (int round = 0; round < 60; ++round) {
+                    auto young   = s.make<GraphNode>(1000 + round, nullptr, nullptr);
+                    holder->left = young;
+                    for (int k = 0; k < 1200; ++k) {
+                        (void)s.make<GraphNode>(k, nullptr, nullptr);
+                    }
+                    assert(holder->left->weight == 1000 + round);
+                }
+                return holder->left->weight;
+            });
+            assert(observed == 1059);
+            assert(h.stats().minor_collections >= 1);
+        }
+
+        // (4) 6-thread lock-free attach/detach (>4 inline slots) + concurrent GC + stats() + fin_bin recycling
+        {
+            static std::atomic<int> w2_dtors{0};
+            w2_dtors.store(0, std::memory_order_relaxed);
+            struct RaiiItem {
+                std::int64_t val;
+                GraphNode*   ref;
+                ~RaiiItem() { w2_dtors.fetch_add(1, std::memory_order_relaxed); }
+            };
+            constexpr int kThreads    = 6;
+            constexpr int kScopes     = 40;
+            constexpr int kPerScope   = 80;
+            {
+                dct8::heap               h({.collect_bytes = 256ULL << 10, .eden_bytes = 128ULL << 10});
+                std::atomic<bool>        stop_reader{false};
+                std::thread              stats_reader([&] {
+                    while (!stop_reader.load(std::memory_order_acquire)) {
+                        auto st = h.stats();
+                        (void)st.traced_live_bytes;
+                        std::this_thread::yield();
+                    }
+                });
+                std::vector<std::thread> workers;
+                workers.reserve(kThreads);
+                for (int t = 0; t < kThreads; ++t) {
+                    workers.emplace_back([&, t] {
+                        for (int sc_i = 0; sc_i < kScopes; ++sc_i) {
+                            const int got = h.run([&](dct8::scope& s) {
+                                int acc = 0;
+                                for (int k = 0; k < kPerScope; ++k) {
+                                    auto g = s.make<GraphNode>(t * 1000 + sc_i * 10 + k, nullptr, nullptr);
+                                    auto r = s.make<RaiiItem>(g->weight, g.get());
+                                    acc += static_cast<int>(r->val);
+                                }
+                                if ((sc_i & 7) == 0 && t == 0) s.collect();
+                                return acc;
+                            });
+                            assert(got >= 0);
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
+                stop_reader.store(true, std::memory_order_release);
+                stats_reader.join();
+            }
+            assert(w2_dtors.load(std::memory_order_acquire) == kThreads * kScopes * kPerScope);
+        }
+
+        // (5) Standard-layout union & struct-with-union compile-time trait + GC tracing
+        {
+            union PtrOrInt {
+                std::uint64_t u;
+                GraphNode*    ptr;
+            };
+            struct TaggedUnion {
+                std::uint64_t tag;
+                PtrOrInt      payload;
+            };
+            union SmallScalarUnion {
+                std::uint16_t a;
+                std::uint32_t b;
+            };
+            static_assert(std::is_aggregate_v<PtrOrInt> && std::is_standard_layout_v<PtrOrInt>
+                          && std::is_union_v<PtrOrInt>);
+            static_assert(!dct8::detail::kHasConstevalPtrMask<PtrOrInt>);
+            static_assert(dct8::detail::type_has_any_ptr<PtrOrInt>());
+            static_assert(!dct8::detail::type_has_any_ptr<SmallScalarUnion>());
+            assert(dct8::detail::get_type_ptr_mask<PtrOrInt>() == 1ULL);
+            assert(dct8::detail::get_type_ptr_mask<TaggedUnion>() == 0b10ULL);
+
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            h.run([&](dct8::scope& s) {
+                auto target = s.make<GraphNode>(0x55AA, nullptr, nullptr);
+                auto tu     = s.make<TaggedUnion>();
+                tu->tag     = 1U;
+                tu->payload.ptr = target.get();
+                target      = nullptr;
+                for (int k = 0; k < 4000; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
+                s.collect();
+                assert(tu->payload.ptr->weight == 0x55AA);
+            });
+        }
+
+        // (6) fast_reset -> root flips local_eden -> owned_free reuse under WRITE_WATCH + Minor GC
+        {
+            dct8::heap h({.collect_bytes = 256ULL << 10,
+                          .eden_bytes    = 128ULL << 10,
+                          .mode          = dct8::collection_mode::generational_write_watch});
+            // Ephemeral run populates slot->owned_free_* via fast_reset_all_locked (NOT in nursery_blocks_!).
+            h.run([&](dct8::scope& s) {
+                for (int k = 0; k < 2000; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
+            });
+            // Flip can_use_local_eden() true -> false by pinning a root BEFORE allocating holder from owned_free_*.
+            dct8::root<GraphNode> dummy;
+            auto                  holder = h.run([&](dct8::scope& s) {
+                dummy      = s.pin(s.make<GraphNode>(1, nullptr, nullptr));
+                auto child = s.make<GraphNode>(77, nullptr, nullptr);
+                return s.make<GraphNode>(99, child, nullptr);
+            });
+            h.collect(); // Must drain detached_nursery, promote & PROT_READ-seal holder's recycled owned_free block!
+            std::int64_t final_w = h.run([&](dct8::scope& s) {
+                for (int round = 0; round < 60; ++round) {
+                    auto young   = s.make<GraphNode>(2000 + round, nullptr, nullptr);
+                    holder->left = young;
+                    for (int k = 0; k < 1200; ++k) (void)s.make<GraphNode>(k, nullptr, nullptr);
+                    assert(holder->left->weight == 2000 + round);
+                }
+                return holder->left->weight;
+            });
+            assert(final_w == 2059);
+            assert(h.stats().minor_collections >= 1);
+            dummy.reset();
+        }
+
+        // (7) Detached live Eden blocks moved to detached_nursery cannot be Eden-swept by next slot occupant
+        {
+            static std::atomic<int> detached_fin_dtors{0};
+            detached_fin_dtors.store(0, std::memory_order_relaxed);
+            struct DetachedFin {
+                std::int64_t magic;
+                ~DetachedFin() { detached_fin_dtors.fetch_add(1, std::memory_order_relaxed); }
+            };
+            constexpr int kItems = 64;
+            {
+                dct8::heap        h({.collect_bytes = 4ULL << 20, .eden_bytes = 128ULL << 10});
+                std::atomic<bool> anchor_ready{false};
+                std::atomic<bool> release_anchor{false};
+                std::atomic<DetachedFin*> shared_first{nullptr};
+
+                // Anchor thread stays attached so Thread B's detach takes the general (non-fast-reset) path.
+                std::thread anchor([&] {
+                    h.run([&](dct8::scope&) {
+                        anchor_ready.store(true, std::memory_order_release);
+                        while (!release_anchor.load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                    });
+                });
+                while (!anchor_ready.load(std::memory_order_acquire)) std::this_thread::yield();
+
+                // Thread B allocates DetachedFin objects in Eden and detaches.
+                std::thread producer([&] {
+                    h.run([&](dct8::scope& s) {
+                        for (int i = 0; i < kItems; ++i) {
+                            auto p = s.make<DetachedFin>(0xBEEF0000LL + i);
+                            if (i == 0) shared_first.store(p.get(), std::memory_order_release);
+                        }
+                    });
+                });
+                producer.join();
+
+                // Thread C reclaims the inactive slot and triggers multiple local Eden GCs:
+                // Thread B's detached blocks (eden_slot == nullptr) must NOT be finalized or swept!
+                std::thread churner([&] {
+                    h.run([&](dct8::scope& s) {
+                        for (int k = 0; k < 25'000; ++k) {
+                            (void)s.make<GraphNode>(k, nullptr, nullptr);
+                        }
+                    });
+                });
+                churner.join();
+
+                assert(detached_fin_dtors.load(std::memory_order_acquire) == 0);
+                assert(shared_first.load(std::memory_order_acquire)->magic == 0xBEEF0000LL);
+                release_anchor.store(true, std::memory_order_release);
+                anchor.join();
+            }
+            assert(detached_fin_dtors.load(std::memory_order_acquire) == kItems);
+        }
+    }
+
+    std::printf("[14/14] ALL DCT8 1.0 Layers 0/1/2 tests PASSED!\n");
     return 0;
 }

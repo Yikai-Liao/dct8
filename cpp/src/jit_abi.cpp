@@ -24,17 +24,23 @@ static_assert(offsetof(dct8_thread_hot, bins) + 3 * sizeof(dct8_bump_bin) + 8 <=
 static_assert(offsetof(dct8_thread_hot, bins) + 15 * sizeof(dct8_bump_bin) == 304,
               "bins[15] must be at +304 (<= ARM64 LDP +504 imm)");
 
+static_assert(sizeof(CppScanBin) == 32, "CppScanBin must be 32 B");
+static_assert(offsetof(CppScanBin, cursor) == 0, "CppScanBin::cursor must be at +0");
+static_assert(offsetof(CppScanBin, limit) == 16, "CppScanBin::limit must be at +16");
+static_assert(offsetof(CppScanBin, ptr_mask) == 24, "CppScanBin::ptr_mask must be at +24");
+static_assert(sizeof(CppFinBin) == 32, "CppFinBin must be 32 B");
+static_assert(offsetof(CppFinBin, cursor) == 0, "CppFinBin::cursor must be at +0");
+static_assert(offsetof(CppFinBin, limit) == 16, "CppFinBin::limit must be at +16");
+static_assert(offsetof(CppFinBin, tag) == 24, "CppFinBin::tag must be at +24");
 static_assert(offsetof(ThreadSlot, hot) == 0, "dct8_thread_hot must be embedded at +0 of ThreadSlot");
 static_assert(offsetof(CppFastBins, scan) == 0, "CppFastBins::scan must be at +0");
-static_assert(offsetof(CppFastBins, noscan) == sizeof(dct8_bump_bin) * (kMaxSmallWords + 1),
+static_assert(offsetof(CppFastBins, noscan) == sizeof(CppScanBin) * (kMaxSmallWords + 1),
               "CppFastBins::noscan offset mismatch with gc.hpp view");
-static_assert(offsetof(CppFastBins, scan_masks) == 2 * sizeof(dct8_bump_bin) * (kMaxSmallWords + 1),
-              "CppFastBins::scan_masks offset mismatch with gc.hpp view");
-static_assert(offsetof(CppFastBins, fin_bin)
-                  == 2 * sizeof(dct8_bump_bin) * (kMaxSmallWords + 1) + sizeof(std::uint64_t) * (kMaxSmallWords + 1),
-              "CppFastBins::fin_bin offset mismatch with gc.hpp view");
-static_assert(offsetof(CppFastBins, fin_tag) == offsetof(CppFastBins, fin_bin) + sizeof(dct8_bump_bin),
-              "CppFastBins::fin_tag offset mismatch with gc.hpp view");
+static_assert(offsetof(CppFastBins, fin)
+                  == align_up(sizeof(CppScanBin) * (kMaxSmallWords + 1)
+                                  + sizeof(dct8_bump_bin) * (kMaxSmallWords + 1),
+                              alignof(CppFinBin)),
+              "CppFastBins::fin offset mismatch with gc.hpp view");
 
 // Internal C++ implementations provided by heap.cpp
 dct8_heap_t*     abi_heap_create(const dct8_heap_config* cfg) noexcept;
