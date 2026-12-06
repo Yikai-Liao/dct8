@@ -5,8 +5,9 @@
 // Hides: demand-paged scratch VA cage (up to 4 GiB, gracefully downscaled
 //   under RLIMIT_AS), recycled 4 MiB per-thread slices (up to 1,024 concurrent
 //   threads), and unbounded overflow chunks.
-// Caller contract: never dereference memory allocated from a `lexical_scope`
-//   after it exits.
+// Caller contract: allocate strictly LIFO (do not allocate from an outer
+//   `lexical_scope` while an inner `lexical_scope` is active) and never
+//   dereference memory allocated from a `lexical_scope` after it exits.
 // Failure semantics: `alloc`/`alloc_array` return nullptr / empty span on OOM,
 //   invalid alignment, or arithmetic overflow (noexcept).
 // ============================================================================
@@ -37,9 +38,13 @@ namespace dct8 {
 
 namespace detail {
 
+struct alignas(64) LexicalSlot {
+    std::byte raw[64];
+};
+
 struct LexicalTlsHot {
-    std::uintptr_t cur;
-    std::uintptr_t end;
+    LexicalSlot*   cur;
+    LexicalSlot*   end;
     std::uintptr_t slice_base;
     std::uint32_t  overflow_depth;
     std::uint32_t  initialized;
@@ -107,6 +112,8 @@ public:
         }
 #endif
         saved_cur_ = tls_->cur;
+        cur_       = reinterpret_cast<std::uintptr_t>(saved_cur_);
+        end_       = reinterpret_cast<std::uintptr_t>(tls_->end);
         saved_ovf_ = tls_->overflow_depth;
     }
 
@@ -130,24 +137,23 @@ public:
 
     [[nodiscard]] void* alloc(std::size_t bytes, std::size_t align = 64) noexcept {
         if (align == 0 || (align & (align - 1U)) != 0) return nullptr;
-        const std::size_t eff_align = align < 8U ? 8U : align;
-        const std::size_t sz        = bytes == 0 ? eff_align : bytes;
-        const std::uintptr_t cur    = tls_->cur;
-        const std::uintptr_t mask   = eff_align - 1U;
-        const std::uintptr_t aligned = (cur + mask) & ~mask;
-        const std::uintptr_t next   = aligned + sz;
+        if (align <= 64U && bytes <= (static_cast<std::size_t>(-1) - 63U)) {
+            const std::size_t    stride = (bytes == 0U) ? 64U : ((bytes + 63U) & ~std::size_t{63U});
+            const std::uintptr_t cur    = cur_;
 #if defined(__GNUC__) || defined(__clang__)
-        if (__builtin_expect(cur != 0 && aligned >= cur && next >= aligned && next <= tls_->end, 1)) {
-            tls_->cur = next;
-            return reinterpret_cast<void*>(aligned);
-        }
+            if (__builtin_expect(stride <= (end_ - cur), 1)) {
 #else
-        if (cur != 0 && aligned >= cur && next >= aligned && next <= tls_->end) {
-            tls_->cur = next;
-            return reinterpret_cast<void*>(aligned);
-        }
+            if (stride <= (end_ - cur)) {
 #endif
-        return detail::lexical_alloc_slow(tls_, sz, eff_align);
+                const std::uintptr_t next = cur + stride;
+                cur_                      = next;
+                tls_->cur                 = reinterpret_cast<detail::LexicalSlot*>(next);
+                return reinterpret_cast<void*>(cur);
+            }
+        }
+        void* p = detail::lexical_alloc_slow(tls_, bytes, align);
+        cur_    = reinterpret_cast<std::uintptr_t>(tls_->cur);
+        return p;
     }
 
     template <typename T>
@@ -163,7 +169,9 @@ public:
 
 private:
     detail::LexicalTlsHot* tls_;
-    std::uintptr_t         saved_cur_;
+    detail::LexicalSlot*   saved_cur_;
+    std::uintptr_t         cur_;
+    std::uintptr_t         end_;
     std::uint32_t          saved_ovf_;
 };
 
