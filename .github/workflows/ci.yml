@@ -29,21 +29,37 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Google Highway (macOS)
+      - name: Install Google Highway & ccache (macOS)
         if: runner.os == 'macOS'
-        run: brew install highway
-      - name: Install Google Highway & Clang (Linux)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install highway ccache
+      - name: Install Google Highway, Clang & ccache (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libhwy-dev clang
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        with:
+          variant: ccache
+          max-size: 1G
+          key: dct8-test-${{ runner.os }}-${{ runner.arch }}
       - name: Configure, Build & Test
         env:
           CC: clang
           CXX: clang++
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DDCT8_BUILD_TESTS=ON -DDCT8_BUILD_BENCHMARKS=ON
-          cmake --build build -j 4
+          cmake --build build --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           ctest --test-dir build --output-on-failure -V
           ./build/dct8_bench_worker
 
@@ -62,7 +78,7 @@ jobs:
 
   pr-benchmarks:
     if: github.event_name == 'pull_request'
-    needs: [governance, test]
+    needs: [governance]
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
@@ -70,7 +86,7 @@ jobs:
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [governance, test]
+    needs: [governance]
     uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
