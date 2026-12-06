@@ -692,12 +692,14 @@ namespace detail {
 consteval std::array<uint32_t, kMaxSmallWords + 1> make_recip24_table() {
     std::array<uint32_t, kMaxSmallWords + 1> t{};
     for (uint32_t w = 1; w <= kMaxSmallWords; ++w) {
-        t[w] = ((1U << 24) + w - 1U) / w;
-        for (uint32_t x = 0; x < 4096; ++x) {
-            if (((static_cast<uint64_t>(x) * t[w]) >> 24) != (x / w)) {
-                throw "Exact reciprocal invariant violated";
-            }
+        const uint32_t r = ((1U << 24) + w - 1U) / w;
+        const uint32_t x_rem = (4096U / w) * w - 1U;
+        if (static_cast<uint64_t>(r) * w < (1ULL << 24) ||
+            ((static_cast<uint64_t>(x_rem) * r) >> 24) != (x_rem / w) ||
+            ((static_cast<uint64_t>(4095U) * r) >> 24) != (4095U / w)) {
+            throw "Exact reciprocal invariant violated";
         }
+        t[w] = r;
     }
     return t;
 }
