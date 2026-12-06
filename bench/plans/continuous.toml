@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+name = "continuous"
+executions = ["serial", "t4"]
+pairs = 25
+blocks = 8
+warm_ms = 50
+window_ms = 200
+sample_ms = 15
+
+[[include]]

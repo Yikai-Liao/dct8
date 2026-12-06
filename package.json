@@ -1,0 +1,12 @@
+{
+  "name": "dct8-tools",
+  "private": true,
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "tools": "foundry",
+    "check": "foundry check"
+  },
+  "devDependencies": {
+    "@yikai/foundry": "github:Yikai-Liao/foundry#main"
+  }
+}

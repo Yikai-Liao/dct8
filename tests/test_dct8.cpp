@@ -1,4 +1,5 @@
-#include "pulse/pulse_gc.hpp"
+// SPDX-License-Identifier: MIT
+#include "dct8/dct8.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -244,21 +245,28 @@ int main() {
             ::pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
             #endif
             pulse::guard _(auto_gc);
-            for (int i = 0; i < 60'000; ++i) (void)new GraphNode{i, nullptr, nullptr};
+            for (int i = 0; i < 60'000; ++i) {
+                auto* p = new GraphNode{i, nullptr, nullptr};
+                asm volatile("" : : "r"(p) : "memory");
+            }
         });
         std::thread p_worker([&] {
             #if defined(__APPLE__)
             ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             #endif
             pulse::guard _(auto_gc);
-            for (int i = 0; i < 60'000; ++i) (void)new GraphNode{i, nullptr, nullptr};
+            for (int i = 0; i < 60'000; ++i) {
+                auto* p = new GraphNode{i, nullptr, nullptr};
+                asm volatile("" : : "r"(p) : "memory");
+            }
         });
         e_worker.join();
         p_worker.join();
 
         custom_eden_gc.run([&] {
             for (int i = 0; i < 40'000; ++i) {
-                (void)new GraphNode{i, nullptr, nullptr};
+                auto* p = new GraphNode{i, nullptr, nullptr};
+                asm volatile("" : : "r"(p) : "memory");
             }
         });
         assert(custom_eden_gc.get_stats().collections >= 1);

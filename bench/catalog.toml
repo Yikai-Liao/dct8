@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[project]
+id = "dct8"
+title = "DCT8"
+repo = "Yikai-Liao/dct8"
+primary = "dct8"
+language = "cpp"
+library_paths = ["include"]
+
+[build]
+type = "cmake"
+worker_relpath = "dct8_bench_worker"
+cmake_target = "dct8_bench_worker"
+cmake_flags = ["-DDCT8_BUILD_TESTS=OFF", "-DDCT8_BUILD_BENCHMARKS=ON"]
+
+[[axes]]
+id = "profile"
+label = "Workload Profile"
+
+[[implementations]]
+id = "dct8"
+label = "DCT8 (Zero-Intrusion)"
+role = "primary"
+language = "cpp"
+
+[[implementations]]
+id = "dct8-make"
+label = "DCT8 (Typed make<T>)"
+role = "peer"
+language = "cpp"
+
+[[implementations]]
+id = "mimalloc"
+label = "Microsoft mimalloc v3.7"
+role = "reference"
+language = "cpp"
+
+[[implementations]]
+id = "sys-malloc"
+label = "System malloc/free"
+role = "peer"
+language = "cpp"
+
+[[operations]]
+id = "lexical_arena"
+label = "4 GiB Lexical Arena Burst"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "ephemeral_ast"
+label = "Ephemeral Request AST (W1)"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "binary_trees"
+label = "Generational BinaryTrees (W2)"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "realtime_isolation"
+label = "Parallel Churn + Unmanaged RT Thread (W7)"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"

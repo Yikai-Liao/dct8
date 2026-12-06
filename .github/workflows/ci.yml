@@ -1,11 +1,21 @@
+# SPDX-License-Identifier: MIT
 name: CI
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
 
 jobs:
+  governance:
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+
   test:
     strategy:
       fail-fast: false
@@ -19,23 +29,36 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
       - name: Install Google Highway (macOS)
         if: runner.os == 'macOS'
         run: brew install highway
-
       - name: Install Google Highway & Clang (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libhwy-dev clang
-
-      - name: Configure & Build
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang
+      - name: Configure, Build & Test
         env:
           CXX: clang++
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPULSEGC_BUILD_TESTS=ON -DPULSEGC_BUILD_BENCHMARKS=ON
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DDCT8_BUILD_TESTS=ON -DDCT8_BUILD_BENCHMARKS=ON
           cmake --build build -j 4
+          ctest --test-dir build --output-on-failure -V
+          ./build/dct8_bench_worker
 
-      - name: Run Correctness, MMU Write-Watch & Concurrency Suite
-        run: ctest --test-dir build --output-on-failure -V
+  pr-benchmarks:
+    if: github.event_name == 'pull_request'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      shards: 2
+      apt-packages: libhwy-dev
+
+  main-benchmarks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      apt-packages: libhwy-dev

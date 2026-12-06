@@ -1,12 +1,13 @@
+// SPDX-License-Identifier: MIT
 // ============================================================================
-// bench_cpp.cpp — Comprehensive W1-W8 Benchmark Suite on Apple Silicon M4
+// bench_cpp.cpp — Comprehensive W1-W8 Benchmark Suite
 // Compares:
 //   1. PulseGC (Unmodified `new`)  — Zero struct & zero call-site intrusion
 //   2. PulseGC (Typed `pulse::make`) — Zero struct intrusion + compile-time NOSCAN
 //   3. Microsoft mimalloc          — Official upstream microsoft/mimalloc (<mimalloc.h>)
 //   4. Apple libmalloc             — macOS native std::malloc / std::free
 // ============================================================================
-#include "pulse/pulse_gc.hpp"
+#include "dct8/dct8.hpp"
 #include <mimalloc.h>
 
 #include <algorithm>

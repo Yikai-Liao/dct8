@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[license]
+spdx = "MIT"
+include = [
+  "include/dct8/*.hpp",
+  "include/pulse/*.hpp",
+  "tests/*.cpp",
+  "bench/*.cpp",
+  "bench/catalog.toml",
+  "bench/plans/*.toml",
+  ".github/workflows/*.yml",
+  "CMakeLists.txt",
+  "policy.toml",
+]
+exclude = ["bench/benchkit.hpp"]
+
+[symlinks]
+"CLAUDE.md" = "AGENTS.md"
+
+[pins]
+bun_package_manager = true
+
+[code]
+core = ["include/dct8/*.hpp"]
+
+[[boundaries]]
+name = "lexical-arena-zero-deps"
+files = ["include/dct8/lexical_arena.hpp"]
+forbid_imports = ["^hwy/", "dct8\\.hpp", "pulse_gc\\.hpp"]
+reason = "dct8::lexical_arena must stay a pure 4 GiB virtual-cage bump substrate with zero Highway, signal, or tracing-GC dependencies so JIT runtimes (v16) link it cleanly."

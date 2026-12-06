@@ -1,19 +1,10 @@
-# Build directories
 build/
-cmake-build-*/
-out/
-
-# Internal workspace & OS files
-artifacts/
+build-*/
+target/
+node_modules/
+bench/results/
 .DS_Store
-*.dSYM/
 *.o
 *.a
 *.so
 *.dylib
-
-# Standalone Go benchmark binaries
-bench/bench_go
-bench/bench_go_legacy
-bench_go
-bench_go_legacy
