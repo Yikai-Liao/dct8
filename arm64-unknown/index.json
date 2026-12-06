@@ -80,7 +80,35 @@
       "axes": {
         "profile": "tail_pause"
       }
+    },
+    {
+      "id": "jit_manual_hotbin/hotbin_96b_manual@serial",
+      "operation": "jit_manual_hotbin",
+      "axes": {
+        "profile": "hotbin_96b_manual"
+      }
+    },
+    {
+      "id": "jit_manual_hotbin/hotbin_xthread_manual_free@t4",
+      "operation": "jit_manual_hotbin",
+      "axes": {
+        "profile": "hotbin_xthread_manual_free"
+      }
+    },
+    {
+      "id": "jit_card_barrier/card_tagged_lazy_fin@serial",
+      "operation": "jit_card_barrier",
+      "axes": {
+        "profile": "card_tagged_lazy_fin"
+      }
+    },
+    {
+      "id": "medium_large_rss/tier2_large_madvise@serial",
+      "operation": "medium_large_rss",
+      "axes": {
+        "profile": "tier2_large_madvise"
+      }
     }
   ],
-  "updated_at": "2026-12-06T16:22:25.343Z"
+  "updated_at": "2026-12-06T17:06:41.716Z"
 }
