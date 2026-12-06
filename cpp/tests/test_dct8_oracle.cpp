@@ -135,16 +135,16 @@ struct OracleUnionBox {
 static_assert(dct8::detail::type_has_any_ptr<OracleUnionBox>());
 
 // 96-byte node: does NOT divide 512 B card size -> straddles 512 B card boundaries!
-// Tail pointer `tail_edge` sits at offset +88 (frequently in card k+1 while head is in card k).
+// Tail pointer `tail_edge` (`dct8::edge<OracleGraphNode>`) sits at offset +88 (auto card barrier!).
 struct OracleGraphNode {
-    std::uint64_t              id;        // +0
-    std::uint8_t               body[40];  // +8..+47
-    dct8::gc<OracleGraphNode>  left;      // +48
-    dct8::gc<OracleUnionBox>   ubox;      // +56
-    dct8::gc<OracleFinObj>     fin;       // +64
-    ExternalRawObj*            raw_ext;   // +72 (allocated via `new ExternalRawObj`)
-    dct8::vec<std::uint64_t>   blob;      // +80 (Tier-2 320B..8KiB or 5 MiB kLargeSpan)
-    dct8::gc<OracleGraphNode>  tail_edge; // +88 (straddles 512 B boundary from head!)
+    std::uint64_t               id;        // +0
+    std::uint8_t                body[40];  // +8..+47
+    dct8::gc<OracleGraphNode>   left;      // +48
+    dct8::gc<OracleUnionBox>    ubox;      // +56
+    dct8::gc<OracleFinObj>      fin;       // +64
+    ExternalRawObj*             raw_ext;   // +72 (allocated via `new ExternalRawObj`)
+    dct8::vec<std::uint64_t>    blob;      // +80 (Tier-2 320B..8KiB or 5 MiB kLargeSpan)
+    dct8::edge<OracleGraphNode> tail_edge; // +88 (straddles 512 B boundary with auto card barrier!)
 };
 static_assert(sizeof(OracleGraphNode) == 96);
 
@@ -369,7 +369,8 @@ void run_layer2_graph_oracle(dct8::collection_mode mode, std::uint64_t seed) {
                         for (std::size_t hop = 0; hop < (step & 3U) && target->left; ++hop) {
                             target = target->left.get();
                         }
-                        s.write(target, &OracleGraphNode::tail_edge, child);
+                        // Automatic card barrier via dct8::edge<OracleGraphNode> operator=!
+                        target->tail_edge = child;
                         model_nodes[target->id].tail_edge_id = child->id;
                     }
                 } else if (op == 2U) {
@@ -531,7 +532,14 @@ void run_generational_minor_gc_oracle(std::uint64_t seed) {
                     t = t->left.get();
                 }
                 auto young = make_plain(s);
-                s.write(t, &OracleGraphNode::tail_edge, young);
+                if ((k & 1U) == 0U) {
+                    // Direct edge<T>::operator=(gc<T>)
+                    t->tail_edge = young;
+                } else {
+                    // Explicit copy-assignment edge<T>::operator=(const edge<T>&)
+                    dct8::edge<OracleGraphNode> stack_edge(young);
+                    t->tail_edge = stack_edge;
+                }
                 model_nodes[t->id].tail_edge_id = young->id;
             }
             // Churn > 256 KiB of young garbage per round to force real Minor GCs!
@@ -997,13 +1005,12 @@ void run_manual_mirror_oracle(std::uint64_t seed) {
         std::atomic<bool>       live_ready{false};
         std::atomic<bool>       remote_done{false};
         std::atomic<bool>       stop_stats{false};
-        std::atomic<dct8_heap_t*> published_heap{nullptr};
 
+        // Poll global orphaned manual bytes concurrently across threads (single-owner heaps are !Sync).
         std::thread stats_poller([&] {
             while (!stop_stats.load(std::memory_order_acquire)) {
-                dct8_heap_t*    hp = published_heap.load(std::memory_order_acquire);
                 dct8_heap_stats st{};
-                ::dct8_heap_stats_read(hp, &st);
+                ::dct8_heap_stats_read(nullptr, &st);
                 std::this_thread::yield();
             }
         });
@@ -1021,7 +1028,6 @@ void run_manual_mirror_oracle(std::uint64_t seed) {
                 tm.flags        = DCT8_TYPE_HOT_BIN;
                 hs[i]           = ::dct8_register_type(heap, &tm);
             }
-            published_heap.store(heap, std::memory_order_release);
 
             dct8_thread_hot* tls = ::dct8_tls_hot();
             std::uint64_t    tok = ::dct8_thread_attach(heap, 0);
@@ -1056,7 +1062,6 @@ void run_manual_mirror_oracle(std::uint64_t seed) {
             while (!remote_done.load(std::memory_order_acquire)) std::this_thread::yield();
 
             ::dct8_thread_detach(tok);
-            published_heap.store(nullptr, std::memory_order_release);
             stop_stats.store(true, std::memory_order_release);
             stats_poller.join();
 
@@ -1107,12 +1112,12 @@ void run_manual_mirror_oracle(std::uint64_t seed) {
 }
 
 // ============================================================================
-// Oracle 4: 8-Thread Attach/Detach + fast_reset + Concurrent GC + Unmanaged
+// Oracle 4: 8-Thread Single-Owner Heaps + fast_reset + Cross-Thread parcel<T>/adopt
 // ============================================================================
 void run_8thread_concurrency_oracle(std::uint64_t seed) {
     constexpr int NUM_THREADS = 8;
 
-    // (a) Ephemeral fast_reset storm: rapid single-thread & multi-thread attach/detach
+    // (a) Ephemeral fast_reset storm: rapid single-thread attach/detach
     {
         dct8::heap h({.collect_bytes = 256ULL << 10, .eden_bytes = 128ULL << 10});
         for (int round = 0; round < 32; ++round) {
@@ -1131,107 +1136,157 @@ void run_8thread_concurrency_oracle(std::uint64_t seed) {
         }
     }
 
-    // (b) 8 concurrent threads mixing attach/detach, >32 roots, make<Union>, Tier-2 vec,
-    //     finalizers, nested lexical_scope, scope::unmanaged, & concurrent stats() reader!
+    // (b) 8 concurrent per-thread single-owner heaps + cross-thread parcel<T> drop & adopt!
     {
-        OracleFinalizerRegistry          fin_reg;
-        std::atomic<std::size_t>         total_fins{0};
-        std::atomic<std::uint64_t>       next_id{1};
-        std::atomic<bool>                stop_reader{false};
+        OracleFinalizerRegistry    fin_reg;
+        std::atomic<std::size_t>   total_fins{0};
+        std::atomic<std::uint64_t> next_id{1};
 
+        struct ParcelEnvelope {
+            dct8::parcel<OracleGraphNode> parcel;
+            std::uint64_t                 expected_id = 0;
+            std::array<std::uint8_t, 40>  expected_body{};
+            std::uint64_t                 expected_fin_id = 0;
+            std::size_t                   expected_blob_len = 0;
+        };
+        std::mutex                  inbox_mtx;
+        std::vector<ParcelEnvelope> inbox;
+
+        std::vector<std::thread> workers;
+        workers.reserve(NUM_THREADS);
+        for (int t = 0; t < NUM_THREADS; ++t) {
+            workers.emplace_back([&, t] {
+                SplitMix64 rng(seed + static_cast<std::uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL);
+                dct8::heap h({.collect_bytes = 256ULL << 10, .eden_bytes = 96ULL << 10});
+                for (int iter = 0; iter < 18; ++iter) {
+                    std::array<dct8::root<OracleGraphNode>, 6>             local_roots;
+                    std::map<std::uint64_t, std::array<std::uint8_t, 40>> expected_bodies;
+                    std::array<std::uint64_t, 6>                           expected_ids{};
+
+                    h.run([&](dct8::scope& s) {
+                        for (std::size_t r = 0; r < local_roots.size(); ++r) {
+                            const std::uint64_t          id = next_id.fetch_add(1U, std::memory_order_relaxed);
+                            std::array<std::uint8_t, 40> body{};
+                            fill_pattern_bytes(body.data(), body.size(), rng.next());
+
+                            auto n = s.make<OracleGraphNode>();
+                            n->id  = id;
+                            std::memcpy(n->body, body.data(), body.size());
+
+                            const std::uint64_t          fid = next_id.fetch_add(1U, std::memory_order_relaxed);
+                            std::array<std::uint8_t, 24> fbytes{};
+                            fill_pattern_bytes(fbytes.data(), fbytes.size(), rng.next());
+                            n->fin = s.make<OracleFinObj>(fid, fbytes, &fin_reg);
+                            total_fins.fetch_add(1U, std::memory_order_relaxed);
+
+                            const std::size_t wc = TIER2_WORD_COUNTS[rng.next_range(TIER2_WORD_COUNTS.size())];
+                            auto              v  = dct8::vec<std::uint64_t>::filled(s, wc, id ^ 0x7777ULL);
+                            n->blob              = std::move(v);
+
+                            auto ub      = s.make<OracleUnionBox>();
+                            ub->id       = id + 1000000ULL;
+                            ub->has_ptr  = 1U;
+                            ub->slot.ptr = n.get();
+                            n->ubox      = ub;
+
+                            local_roots[r]      = s.pin(n);
+                            expected_ids[r]     = id;
+                            expected_bodies[id] = body;
+                        }
+
+                        // Nested lexical_scope + garbage churn
+                        {
+                            dct8::lexical_scope ls;
+                            auto                arr = ls.alloc_array<std::uint64_t>(64U);
+                            for (std::size_t k = 0; k < arr.size(); ++k) arr[k] = k ^ static_cast<std::uint64_t>(t);
+                            for (int g = 0; g < 180; ++g) {
+                                auto junk = s.make<OracleGraphNode>();
+                                junk->id  = static_cast<std::uint64_t>(g);
+                            }
+                            assert(arr[63] == (63U ^ static_cast<std::uint64_t>(t)));
+                        }
+
+                        if ((iter % 5) == 0) s.collect();
+
+                        for (std::size_t r = 0; r < local_roots.size(); ++r) {
+                            const OracleGraphNode* p = local_roots[r].get();
+                            assert(p != nullptr && p->id == expected_ids[r]);
+                            assert(std::memcmp(p->body, expected_bodies.at(p->id).data(), 40U) == 0);
+                            assert(p->ubox && p->ubox->slot.ptr == p);
+                            assert(!p->blob.empty() && p->blob[0] == (p->id ^ 0x7777ULL));
+                            assert(p->fin && fin_reg.count_for(p->fin->id) == 0);
+                        }
+                    });
+
+                    for (auto& rt : local_roots) rt.reset();
+
+                    // Pack a cross-thread parcel (cyclic + Tier-2 vec + finalizer) for main thread to adopt/drop!
+                    const std::uint64_t          pid  = next_id.fetch_add(1U, std::memory_order_relaxed);
+                    const std::uint64_t          pfid = next_id.fetch_add(1U, std::memory_order_relaxed);
+                    std::array<std::uint8_t, 40> pbody{};
+                    fill_pattern_bytes(pbody.data(), pbody.size(), rng.next());
+                    std::array<std::uint8_t, 24> pfbytes{};
+                    fill_pattern_bytes(pfbytes.data(), pfbytes.size(), rng.next());
+                    const std::size_t pwc = TIER2_WORD_COUNTS[rng.next_range(TIER2_WORD_COUNTS.size())];
+
+                    auto parcel = dct8::pack([&](dct8::scope& ps) {
+                        auto root = ps.make<OracleGraphNode>();
+                        root->id  = pid;
+                        std::memcpy(root->body, pbody.data(), pbody.size());
+                        root->fin  = ps.make<OracleFinObj>(pfid, pfbytes, &fin_reg);
+                        total_fins.fetch_add(1U, std::memory_order_relaxed);
+                        root->blob      = dct8::vec<std::uint64_t>::filled(ps, pwc, pid ^ 0x5555ULL);
+                        root->tail_edge = root; // self-cycle inside parcel!
+                        return root;
+                    });
+                    {
+                        std::lock_guard<std::mutex> lk(inbox_mtx);
+                        inbox.push_back({std::move(parcel), pid, pbody, pfid, pwc});
+                    }
+                }
+                h.collect();
+            });
+        }
+        for (auto& th : workers) th.join();
+
+        // Consumer thread adopts half of the parcels into a fresh heap and drops the other half directly!
         {
-            dct8::heap h({.collect_bytes = 256ULL << 10, .eden_bytes = 96ULL << 10});
+            dct8::heap                                 consumer_heap({.collect_bytes = 256ULL << 10});
+            std::vector<dct8::root<OracleGraphNode>>   adopted_roots;
+            std::vector<std::size_t>                   adopted_indices;
 
-            std::thread reader([&] {
-                while (!stop_reader.load(std::memory_order_acquire)) {
-                    const auto st = h.stats();
-                    (void)st.collections;
-                    std::this_thread::yield();
+            consumer_heap.run([&](dct8::scope& cs) {
+                for (std::size_t i = 0; i < inbox.size(); ++i) {
+                    auto& env = inbox[i];
+                    assert(env.parcel->id == env.expected_id);
+                    assert(std::memcmp(env.parcel->body, env.expected_body.data(), 40U) == 0);
+                    assert(env.parcel->tail_edge.get() == env.parcel.get());
+                    assert(env.parcel->blob.size() == env.expected_blob_len
+                           && env.parcel->blob[0] == (env.expected_id ^ 0x5555ULL));
+                    assert(fin_reg.count_for(env.expected_fin_id) == 0);
+
+                    if ((i & 1U) == 0U) {
+                        auto g = cs.adopt(std::move(env.parcel));
+                        adopted_roots.push_back(cs.pin(g));
+                        adopted_indices.push_back(i);
+                    } else {
+                        env.parcel.reset();
+                        assert(fin_reg.count_for(env.expected_fin_id) == 1);
+                    }
+                }
+                cs.collect();
+                for (std::size_t k = 0; k < adopted_roots.size(); ++k) {
+                    const auto&            env = inbox[adopted_indices[k]];
+                    const OracleGraphNode* g   = adopted_roots[k].get();
+                    assert(g->id == env.expected_id);
+                    assert(std::memcmp(g->body, env.expected_body.data(), 40U) == 0);
+                    assert(g->tail_edge.get() == g);
+                    assert(g->blob.size() == env.expected_blob_len && g->blob[0] == (env.expected_id ^ 0x5555ULL));
+                    assert(fin_reg.count_for(env.expected_fin_id) == 0);
                 }
             });
-
-            std::vector<std::thread> workers;
-            workers.reserve(NUM_THREADS);
-            for (int t = 0; t < NUM_THREADS; ++t) {
-                workers.emplace_back([&, t] {
-                    SplitMix64 rng(seed + static_cast<std::uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL);
-                    for (int iter = 0; iter < 18; ++iter) {
-                        std::array<dct8::root<OracleGraphNode>, 6> local_roots;
-                        std::map<std::uint64_t, std::array<std::uint8_t, 40>> expected_bodies;
-                        std::array<std::uint64_t, 6> expected_ids{};
-
-                        h.run([&](dct8::scope& s) {
-                            for (std::size_t r = 0; r < local_roots.size(); ++r) {
-                                const std::uint64_t          id = next_id.fetch_add(1U, std::memory_order_relaxed);
-                                std::array<std::uint8_t, 40> body{};
-                                fill_pattern_bytes(body.data(), body.size(), rng.next());
-
-                                auto n = s.make<OracleGraphNode>();
-                                n->id  = id;
-                                std::memcpy(n->body, body.data(), body.size());
-
-                                const std::uint64_t          fid = next_id.fetch_add(1U, std::memory_order_relaxed);
-                                std::array<std::uint8_t, 24> fbytes{};
-                                fill_pattern_bytes(fbytes.data(), fbytes.size(), rng.next());
-                                n->fin = s.make<OracleFinObj>(fid, fbytes, &fin_reg);
-                                total_fins.fetch_add(1U, std::memory_order_relaxed);
-
-                                const std::size_t wc = TIER2_WORD_COUNTS[rng.next_range(TIER2_WORD_COUNTS.size())];
-                                auto              v  = dct8::vec<std::uint64_t>::filled(s, wc, id ^ 0x7777ULL);
-                                n->blob              = std::move(v);
-
-                                auto ub        = s.make<OracleUnionBox>();
-                                ub->id         = id + 1000000ULL;
-                                ub->has_ptr    = 1U;
-                                ub->slot.ptr   = n.get();
-                                n->ubox        = ub;
-
-                                local_roots[r]      = s.pin(n);
-                                expected_ids[r]     = id;
-                                expected_bodies[id] = body;
-                            }
-
-                            // Nested lexical_scope + garbage churn + scope::unmanaged
-                            {
-                                dct8::lexical_scope ls;
-                                auto                arr = ls.alloc_array<std::uint64_t>(64U);
-                                for (std::size_t k = 0; k < arr.size(); ++k) arr[k] = k ^ static_cast<std::uint64_t>(t);
-                                for (int g = 0; g < 180; ++g) {
-                                    auto junk = s.make<OracleGraphNode>();
-                                    junk->id  = static_cast<std::uint64_t>(g);
-                                }
-                                assert(arr[63] == (63U ^ static_cast<std::uint64_t>(t)));
-                            }
-
-                            const int uv = s.unmanaged([t, iter] {
-                                std::this_thread::yield();
-                                return t * 100 + iter;
-                            });
-                            assert(uv == t * 100 + iter);
-
-                            if ((iter % 5) == 0 && (t & 1) == 0) {
-                                s.collect();
-                            }
-
-                            // Verify every pinned root is intact and NOT prematurely finalized!
-                            for (std::size_t r = 0; r < local_roots.size(); ++r) {
-                                const OracleGraphNode* p = local_roots[r].get();
-                                assert(p != nullptr && p->id == expected_ids[r]);
-                                assert(std::memcmp(p->body, expected_bodies.at(p->id).data(), 40U) == 0);
-                                assert(p->ubox && p->ubox->slot.ptr == p);
-                                assert(!p->blob.empty() && p->blob[0] == (p->id ^ 0x7777ULL));
-                                assert(p->fin && fin_reg.count_for(p->fin->id) == 0);
-                            }
-                        });
-
-                        for (auto& rt : local_roots) rt.reset();
-                    }
-                });
-            }
-            for (auto& th : workers) th.join();
-            stop_reader.store(true, std::memory_order_release);
-            reader.join();
-            h.collect();
+            for (auto& rt : adopted_roots) rt.reset();
+            consumer_heap.collect();
         }
         assert(fin_reg.total_destroyed() == total_fins.load(std::memory_order_acquire));
     }
@@ -1257,7 +1312,7 @@ int main() {
     std::printf("[5/6] Mirror-model oracle: MANUAL 16B..128B + Tier-2/3/5MiB + cross-thread + orphan reclaim...\n");
     run_manual_mirror_oracle(BASE_SEED + 4U);
 
-    std::printf("[6/6] Mirror-model oracle: 8-thread attach/detach + fast_reset + concurrent GC + stats()...\n");
+    std::printf("[6/6] Mirror-model oracle: 8-thread per-thread heaps + fast_reset + cross-thread parcel<T>/adopt...\n");
     run_8thread_concurrency_oracle(BASE_SEED + 5U);
 
     std::printf("ALL 6 Mirror-Model Differential Oracle suites PASSED!\n");

@@ -46,7 +46,6 @@ tracing_gc = [
   "cpp/src/va_pool.cpp",
   "cpp/src/mark_sweep_simd.cpp",
   "cpp/src/heap.cpp",
-  "cpp/src/jit_abi.cpp",
 ]
 interpose = ["cpp/src/interpose.cpp"]
 
@@ -69,7 +68,6 @@ tracing_gc = [
   "cpp/src/va_pool.cpp",
   "cpp/src/mark_sweep_simd.cpp",
   "cpp/src/heap.cpp",
-  "cpp/src/jit_abi.cpp",
 ]
 interpose = ["cpp/src/interpose.cpp"]
 
@@ -103,7 +101,6 @@ files = [
   "cpp/src/lexical_arena.cpp",
   "cpp/src/va_pool.cpp",
   "cpp/src/heap.cpp",
-  "cpp/src/jit_abi.cpp",
   "cpp/src/interpose.cpp",
 ]
 forbid_imports = ["^hwy/"]

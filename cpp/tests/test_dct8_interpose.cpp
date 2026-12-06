@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// DCT8 1.0 Layer 3 (`dct8::interpose`) Test Suite:
+// DCT8 v2 Layer 3 (`dct8::interpose`) Test Suite:
 // Verifies opt-in global ::operator new / ::operator delete interposition inside `dct8::scope`,
-// 0.0 ns bypass on unmanaged/RT threads, `unmanaged()` bypass, over-aligned `new`, & signal-free card barrier.
+// 0.0 ns bypass on unmanaged/RT threads, over-aligned `new`, signal-free card barrier, & per-thread heaps.
 #include "dct8/dct8.hpp"
 
 #include <atomic>
@@ -43,7 +43,7 @@ int main() {
         delete ext0;
 
         dct8::heap h({.collect_bytes = 512ULL << 10});
-        auto       persistent = h.run([&](dct8::scope& s) {
+        auto       persistent = h.run([&](dct8::scope&) {
             RawNode* tree = legacy_make_tree(10, 7);
             assert(dct8_in_managed_pool(tree) == 1);
             const std::int64_t expected = legacy_sum_tree(tree);
@@ -52,13 +52,6 @@ int main() {
             assert(dct8_in_managed_pool(aligned) == 1);
             assert((reinterpret_cast<std::uintptr_t>(aligned) & 63U) == 0);
             aligned->data[0] = 0xCAFE;
-
-            // Unmanaged escape inside scope routes new/delete back to system malloc!
-            s.unmanaged([&] {
-                auto* ext = new RawNode{777, nullptr, nullptr};
-                assert(dct8_in_managed_pool(ext) == 0);
-                delete ext;
-            });
 
             // Churn cyclic raw `new` graphs (delete is safe no-op on managed objects)
             for (int i = 0; i < 150'000; ++i) {
@@ -97,9 +90,8 @@ int main() {
         assert(gen.stats().minor_collections >= 1);
     }
 
-    std::printf("[3/3] Testing 4-thread parallel interpose + unmanaged RT thread bypass...\n");
+    std::printf("[3/3] Testing 4-thread per-thread interpose heaps + unmanaged RT thread bypass...\n");
     {
-        dct8::heap        h({.collect_bytes = 2ULL << 20});
         std::atomic<bool> stop_rt{false};
         std::thread       rt_thread([&] {
             while (!stop_rt.load(std::memory_order_acquire)) {
@@ -113,7 +105,8 @@ int main() {
         std::vector<std::thread> workers;
         for (int t = 0; t < 4; ++t) {
             workers.emplace_back([&, t] {
-                h.run([&](dct8::scope&) {
+                dct8::heap local_h({.collect_bytes = 2ULL << 20});
+                local_h.run([&](dct8::scope&) {
                     for (int i = 0; i < 200; ++i) {
                         RawNode* n = legacy_make_tree(7, t + i);
                         if (legacy_sum_tree(n) < 0) std::abort();
@@ -126,6 +119,6 @@ int main() {
         rt_thread.join();
     }
 
-    std::printf("[3/3] ALL DCT8 1.0 Layer 3 interpose tests PASSED!\n");
+    std::printf("[3/3] ALL DCT8 v2 Layer 3 interpose tests PASSED!\n");
     return 0;
 }

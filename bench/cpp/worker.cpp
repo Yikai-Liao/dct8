@@ -366,6 +366,20 @@ public:
             return;
         }
         for (std::size_t b = 0; b < batch; ++b) {
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+            std::atomic<std::int64_t> total{0};
+            std::vector<std::thread>  ts;
+            ts.reserve(static_cast<std::size_t>(workers_));
+            for (int w = 0; w < workers_; ++w) {
+                ts.emplace_back([&, w] {
+                    dct8::heap local_gc({.collect_bytes = 2ULL << 20});
+                    total.fetch_add(run_one(w, local_gc), std::memory_order_relaxed);
+                });
+            }
+            for (auto& t : ts) t.join();
+            last_ = total.load(std::memory_order_relaxed);
+            benchkit::do_not_optimize(last_);
+#else
 #if DCT8_BENCH_V1
             dct8::heap shared_gc({.collect_bytes = 6ULL << 20});
 #else
@@ -380,6 +394,7 @@ public:
             for (auto& t : ts) t.join();
             last_ = total.load(std::memory_order_relaxed);
             benchkit::do_not_optimize(last_);
+#endif
         }
     }
 
@@ -484,6 +499,12 @@ struct RingContainer {
     TreeNode* slots[64]{};
 };
 
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+struct EdgeRingContainer {
+    dct8::edge<TreeNode> slots[64]{};
+};
+#endif
+
 class WriteBarrierKernel final : public benchkit::Kernel {
 public:
     static constexpr int kMutations = 384;
@@ -505,7 +526,33 @@ public:
         for (std::size_t b = 0; b < batch; ++b) {
             std::int64_t sum = 0;
             if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+                dct8::heap gc({.collect_bytes = 256ULL << 10,
+                               .eden_bytes    = 128ULL << 10,
+                               .mode          = dct8::collection_mode::generational});
+                auto ring = gc.run([&](dct8::scope& sc) {
+                    EdgeRingContainer* r =
+                        (eng_ == Engine::kDct8Make) ? sc.make<EdgeRingContainer>().get() : new EdgeRingContainer{};
+                    for (int i = 0; i < 64; ++i) {
+                        TreeNode* child = (eng_ == Engine::kDct8Make) ? build_make(sc, 2, base_seed_ + i)
+                                                                      : build_raw(2, base_seed_ + i);
+                        r->slots[i]     = dct8::gc<TreeNode>(child);
+                    }
+                    return dct8::gc<EdgeRingContainer>(r);
+                });
+                gc.collect(); // Promote EdgeRingContainer into Mature generation!
+                sum = gc.run([&](dct8::scope& sc) {
+                    for (int m = 0; m < kMutations; ++m) {
+                        TreeNode* child = (eng_ == Engine::kDct8Make)
+                                              ? build_make(sc, kSubDepth, base_seed_ + 100 + m)
+                                              : build_raw(kSubDepth, base_seed_ + 100 + m);
+                        ring->slots[m & 63] = dct8::gc<TreeNode>(child);
+                    }
+                    std::int64_t s = 0;
+                    for (int i = 0; i < 64; ++i) s += walk_tree(ring->slots[i].get());
+                    return s;
+                });
+#elif DCT8_BENCH_V1
 #if defined(DCT8_HAS_CARD_GENERATIONAL_CPP)
                 dct8::heap gc({.collect_bytes = 256ULL << 10,
                                .eden_bytes    = 128ULL << 10,
@@ -641,10 +688,12 @@ public:
 
     void run_batch(std::size_t batch) override {
         for (std::size_t b = 0; b < batch; ++b) {
+#if !(DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2)
 #if DCT8_BENCH_V1
             dct8::heap shared_gc({.collect_bytes = 2ULL << 20});
 #else
             dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20});
+#endif
 #endif
             std::atomic<std::int64_t> total{0};
             std::vector<std::thread>  ts;
@@ -653,7 +702,34 @@ public:
                 ts.emplace_back([&, w] {
                     std::int64_t local_sum = 0;
                     if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+                        dct8::heap local_gc({.collect_bytes = 2ULL << 20});
+                        local_sum = local_gc.run([&](dct8::scope& sc) {
+                            std::vector<DagNode*> window(kWindow, nullptr);
+                            for (int s = 0; s < kSteps; ++s) {
+                                const std::int64_t base = base_seed_ + w * 97 + s;
+                                DagNode*           leaf = (eng_ == Engine::kDct8Make)
+                                                              ? sc.make<DagNode>(base, nullptr, nullptr, nullptr).get()
+                                                              : new DagNode{base, nullptr, nullptr, nullptr};
+                                DagNode*           l    = (eng_ == Engine::kDct8Make)
+                                                              ? sc.make<DagNode>(base + 1, leaf, nullptr, nullptr).get()
+                                                              : new DagNode{base + 1, leaf, nullptr, nullptr};
+                                DagNode*           r    = (eng_ == Engine::kDct8Make)
+                                                              ? sc.make<DagNode>(base + 2, leaf, nullptr, nullptr).get()
+                                                              : new DagNode{base + 2, leaf, nullptr, nullptr};
+                                DagNode*           top  = (eng_ == Engine::kDct8Make)
+                                                              ? sc.make<DagNode>(base + 3, l, r, nullptr).get()
+                                                              : new DagNode{base + 3, l, r, nullptr};
+                                top->self_cycle           = top;
+                                window[s & (kWindow - 1)] = top;
+                            }
+                            std::int64_t sum = 0;
+                            for (DagNode* d : window) {
+                                sum += d->val + (d->p0->val + d->p0->p0->val) + (d->p1->val + d->p1->p0->val);
+                            }
+                            return sum;
+                        });
+#elif DCT8_BENCH_V1
                         local_sum = shared_gc.run([&](dct8::scope& sc) {
                             std::vector<DagNode*> window(kWindow, nullptr);
                             for (int s = 0; s < kSteps; ++s) {
@@ -794,10 +870,12 @@ public:
             std::atomic<std::int64_t> dtors{0};
             std::atomic<std::int64_t> sum{0};
             {
+#if !(DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2)
 #if DCT8_BENCH_V1
                 dct8::heap shared_gc({.collect_bytes = 2ULL << 20});
 #else
                 dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20});
+#endif
 #endif
                 std::vector<std::thread> ts;
                 ts.reserve(kWorkers);
@@ -805,7 +883,23 @@ public:
                     ts.emplace_back([&, w] {
                         std::int64_t local = 0;
                         if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+                            dct8::heap local_gc({.collect_bytes = 2ULL << 20});
+                            local = local_gc.run([&](dct8::scope& sc) {
+                                std::int64_t acc = 0;
+                                for (int d = 0; d < kDocsPerWorker; ++d) {
+                                    const std::int64_t v   = base_seed_ + w * 29 + d;
+                                    auto*              t0  = sc.make<TermNode>(v + 1, nullptr, 1).get();
+                                    auto*              t1  = sc.make<TermNode>(v + 2, t0, 2).get();
+                                    auto*              emb = sc.make<Embedding128>().get();
+                                    emb->v[0]              = static_cast<float>(v & 15);
+                                    auto* doc              = sc.make<DocRecord>(v, t1, emb, &dtors).get();
+                                    acc += doc->doc_id + doc->terms->id + doc->terms->next->id
+                                           + static_cast<std::int64_t>(doc->emb->v[0]);
+                                }
+                                return acc;
+                            });
+#elif DCT8_BENCH_V1
                             local = shared_gc.run([&](dct8::scope& sc) {
                                 std::int64_t acc = 0;
                                 for (int d = 0; d < kDocsPerWorker; ++d) {
@@ -903,6 +997,20 @@ struct alignas(64) SpscRing {
     alignas(64) std::atomic<std::size_t> tail{0};
 };
 
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+struct ParcelSlot {
+    dct8::parcel<MsgPacket> owner;
+    MsgPacket*              items[SpscRing::kBatch];
+};
+
+struct alignas(64) ParcelSpscRing {
+    static constexpr std::size_t CAP = SpscRing::kCap;
+    ParcelSlot                   buf[CAP];
+    alignas(64) std::atomic<std::size_t> head{0};
+    alignas(64) std::atomic<std::size_t> tail{0};
+};
+#endif
+
 class CrossThreadPipeKernel final : public benchkit::Kernel {
 public:
     static constexpr int kPairs    = 2;
@@ -925,25 +1033,89 @@ public:
 
     void run_batch(std::size_t batch) override {
         for (std::size_t b = 0; b < batch; ++b) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                ParcelSpscRing            prings[kPairs];
+                std::atomic<std::int64_t> total{0};
+                std::vector<std::thread>  ts;
+                ts.reserve(kPairs * 2);
+
+                for (int p = 0; p < kPairs; ++p) {
+                    ts.emplace_back([&, p] {
+                        auto&      r = prings[p];
+                        MsgPacket* local_batch[SpscRing::kBatch];
+                        for (int bi = 0; bi < kBatches; ++bi) {
+                            auto parcel = dct8::pack([&](dct8::scope& sc) {
+                                for (int i = 0; i < kBatchLen; ++i) {
+                                    const std::int64_t v = base_seed_ + p * 53 + bi * 7 + i;
+                                    if (eng_ == Engine::kDct8Raw) {
+                                        auto* sub      = new MsgPacket{v ^ 0x55, nullptr, 0};
+                                        local_batch[i] = new MsgPacket{v, sub, 1};
+                                    } else {
+                                        auto* sub      = sc.make<MsgPacket>(v ^ 0x55, nullptr, 0).get();
+                                        local_batch[i] = sc.make<MsgPacket>(v, sub, 1).get();
+                                    }
+                                }
+                                return dct8::gc<MsgPacket>(local_batch[0]);
+                            });
+                            const std::size_t h = r.head.load(std::memory_order_relaxed);
+                            while (h - r.tail.load(std::memory_order_acquire) >= ParcelSpscRing::CAP - 1) {
+                                std::this_thread::yield();
+                            }
+                            auto& slot = r.buf[h & (ParcelSpscRing::CAP - 1)];
+                            slot.owner = std::move(parcel);
+                            std::copy_n(local_batch, SpscRing::kBatch, slot.items);
+                            r.head.store(h + 1, std::memory_order_release);
+                        }
+                    });
+
+                    ts.emplace_back([&, p] {
+                        auto&        r    = prings[p];
+                        std::int64_t csum = 0;
+                        for (int bi = 0; bi < kBatches; ++bi) {
+                            const std::size_t t = r.tail.load(std::memory_order_relaxed);
+                            while (r.head.load(std::memory_order_acquire) == t) {
+                                std::this_thread::yield();
+                            }
+                            auto&                   slot  = r.buf[t & (ParcelSpscRing::CAP - 1)];
+                            dct8::parcel<MsgPacket> owner = std::move(slot.owner);
+                            MsgPacket*              local_batch[SpscRing::kBatch];
+                            std::copy_n(slot.items, SpscRing::kBatch, local_batch);
+                            r.tail.store(t + 1, std::memory_order_release);
+                            for (int i = 0; i < kBatchLen; ++i) {
+                                const MsgPacket* m = local_batch[i];
+                                csum += m->seq + m->sub->seq;
+                            }
+                        } // ~parcel() drops batch block in O(1)!
+                        total.fetch_add(csum, std::memory_order_relaxed);
+                    });
+                }
+                for (auto& t : ts) t.join();
+                last_ = total.load(std::memory_order_relaxed);
+                benchkit::do_not_optimize(last_);
+                continue;
+            }
+#endif
+#if DCT8_BENCH_V1 && (!defined(DCT8_ABI_VERSION) || DCT8_ABI_VERSION < 2)
             dct8::heap                         shared_gc({.collect_bytes = 4ULL << 20});
             std::vector<dct8::root<MsgPacket*>> ring_roots;
-#else
+#elif !DCT8_BENCH_V1
             dct8::space                       shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 4ULL << 20});
             std::vector<dct8::var<MsgPacket*>> ring_roots;
 #endif
             SpscRing                rings[kPairs];
             std::vector<MsgPacket*> raw_backing[kPairs];
             if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+#if DCT8_BENCH_V1 && (!defined(DCT8_ABI_VERSION) || DCT8_ABI_VERSION < 2)
                 ring_roots.reserve(kPairs);
-#if DCT8_BENCH_V1
                 shared_gc.run([&](dct8::scope& sc) {
                     for (int p = 0; p < kPairs; ++p) {
                         rings[p].buf = new MsgPacket*[SpscRing::kCap * SpscRing::kBatch]();
                         ring_roots.push_back(sc.pin(dct8::gc<MsgPacket*>(rings[p].buf)));
                     }
                 });
-#else
+#elif !DCT8_BENCH_V1
+                ring_roots.reserve(kPairs);
                 shared_gc.run([&] {
                     for (int p = 0; p < kPairs; ++p) {
                         rings[p].buf = new MsgPacket*[SpscRing::kCap * SpscRing::kBatch]();
@@ -967,7 +1139,7 @@ public:
                     auto&      r = rings[p];
                     MsgPacket* local_batch[SpscRing::kBatch];
                     if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && (!defined(DCT8_ABI_VERSION) || DCT8_ABI_VERSION < 2)
                         shared_gc.run([&](dct8::scope& sc) {
                             for (int bi = 0; bi < kBatches; ++bi) {
                                 for (int i = 0; i < kBatchLen; ++i) {
@@ -990,7 +1162,7 @@ public:
                                 r.head.store(h + 1, std::memory_order_release);
                             }
                         });
-#else
+#elif !DCT8_BENCH_V1
                         dct8::guard _(shared_gc);
                         for (int bi = 0; bi < kBatches; ++bi) {
                             for (int i = 0; i < kBatchLen; ++i) {
@@ -1041,7 +1213,7 @@ public:
                     std::int64_t csum = 0;
                     MsgPacket*   local_batch[SpscRing::kBatch];
                     if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && (!defined(DCT8_ABI_VERSION) || DCT8_ABI_VERSION < 2)
                         csum = shared_gc.run([&](dct8::scope& sc) {
                             std::int64_t s = 0;
                             for (int bi = 0; bi < kBatches; ++bi) {
@@ -1061,7 +1233,7 @@ public:
                             }
                             return s;
                         });
-#else
+#elif !DCT8_BENCH_V1
                         dct8::guard _(shared_gc);
                         for (int bi = 0; bi < kBatches; ++bi) {
                             const std::size_t t = r.tail.load(std::memory_order_relaxed);
@@ -1144,10 +1316,12 @@ public:
     void run_batch(std::size_t batch) override {
         ticks_us_.clear();
         for (std::size_t b = 0; b < batch; ++b) {
+#if !(DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2)
 #if DCT8_BENCH_V1
             dct8::heap shared_gc({.collect_bytes = 1ULL << 20});
 #else
             dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 1ULL << 20});
+#endif
 #endif
             std::atomic<bool>         done{false};
             std::atomic<std::int64_t> sum{0};
@@ -1170,17 +1344,24 @@ public:
             for (int w = 0; w < kGcWorkers; ++w) {
                 workers.emplace_back([&, w] {
                     std::int64_t local = 0;
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+                    dct8::heap local_gc({.collect_bytes = 1ULL << 20});
+#endif
                     for (int r = 0; r < kTreesPerWorker; ++r) {
                         const std::int64_t rv = base_seed_ + w * 17 + r;
                         if (eng_ == Engine::kDct8Raw) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+                            local += local_gc.run([&](dct8::scope&) { return walk_tree(build_raw(kDepth, rv)); });
+#elif DCT8_BENCH_V1
                             local += shared_gc.run([&](dct8::scope&) { return walk_tree(build_raw(kDepth, rv)); });
 #else
                             dct8::guard _(shared_gc);
                             local += walk_tree(build_raw(kDepth, rv));
 #endif
                         } else if (eng_ == Engine::kDct8Make) {
-#if DCT8_BENCH_V1
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+                            local += local_gc.run([&](dct8::scope& sc) { return walk_tree(build_make(sc, kDepth, rv)); });
+#elif DCT8_BENCH_V1
                             local += shared_gc.run([&](dct8::scope& sc) { return walk_tree(build_make(sc, kDepth, rv)); });
 #else
                             dct8::guard _(shared_gc);

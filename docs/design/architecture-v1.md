@@ -36,7 +36,7 @@ The 4,331-line 0.x header-only `dct8.hpp` is replaced by two compiled CMake stat
 
 | CMake target | Artifact | Compiled translation units | Dependencies and responsibility |
 |---|---|---|---|
-| `dct8::dct8` | `libdct8.a` | `cpp/src/{os_vm,lexical_arena,va_pool,heap,mark_sweep_simd,jit_abi}.cpp` | `PRIVATE` mandatory Google Highway (only `mark_sweep_simd.cpp` includes `<hwy/...>`), `PUBLIC Threads::Threads`, `PRIVATE DCT8_ENABLE_NATIVE_OPT`; never overrides `::operator new` or `::operator delete` |
+| `dct8::dct8` | `libdct8.a` | `cpp/src/{os_vm,lexical_arena,va_pool,heap,mark_sweep_simd}.cpp` | `PRIVATE` mandatory Google Highway (only `mark_sweep_simd.cpp` includes `<hwy/...>`), `PUBLIC Threads::Threads`, `PRIVATE DCT8_ENABLE_NATIVE_OPT`; C11 ABI exports merged directly into `heap.cpp`; never overrides `::operator new` or `::operator delete` |
 | `dct8::interpose` | `libdct8_interpose.a` | `cpp/src/interpose.cpp` | `PUBLIC dct8::dct8`; single-TU explicit link target overriding global `::operator new`/`::operator delete` inside `dct8::scope` with `0.0 ns` bypass for unmanaged and real-time threads; zero separate public header in Phase 1 |
 
 ### 3.1 Memory Architecture (Unbounded 4 MiB Chunks + 8 MiB `chunk_bitmap`)
@@ -45,8 +45,8 @@ The 4,331-line 0.x header-only `dct8.hpp` is replaced by two compiled CMake stat
   - `+0 .. +8191` (`8 KiB`): per-chunk card table (`512 B/card` = `64 B` / 1 cache line per 32 KiB block, enabling single-SIMD dirty-block detection with zero external global card table).
   - `+8192 .. +163839`: `ChunkHeader` (`+8192..+32767`) + `BlockMeta[128]` (`+32768..+163839`, 1,024 B each, storing 32-bit `owner_heap_id`, eliminating both external global `meta_table` reservations and the 256-heap ceiling). Conservative stack scanning and interior-pointer resolution unconditionally reject chunk offsets `< 160 KiB` (`block_idx < 5`) so chunk metadata pointers can never be mistaken for user objects.
   - Empty 4 MiB chunks exceeding a small `16 MiB` warm cache immediately discard data blocks `[5..127]` via `madvise(MADV_DONTNEED)` (Linux) / `MADV_FREE_REUSABLE` (macOS) to return 96.1% physical RSS without `munmap` ABA races on concurrent header reads.
-- **Unbounded multi-MiB large objects (`> 3,936 KiB`) + parallel `8 MiB` `MAP_NORESERVE` `continuation_bitmap`:** Allocated via 4 MiB-aligned OS `mmap` spanning `[B, B + M * 4 MiB)` with a `kLargeSpan` marker in head chunk `B`'s `ChunkHeader`, continuation chunks `[B + 4 MiB, B + M * 4 MiB)` marked in a parallel `8 MiB` `MAP_NORESERVE` `continuation_bitmap` **before** publishing all `M` bits in `chunk_bitmap` with release ordering. Maximum alignment is bounded by the 32 KiB block size (`align <= 32768`), guaranteeing payload start is always at head chunk `B + 160 KiB` (`card[320]`). Interior-pointer resolution, conservative stack scanning, `dct8_manual_free`, and `dct8_mark_block_finalizable` test `continuation_bitmap` first, scan backward to head chunk `B`, and bypass the `< 160 KiB` chunk-header filter on continuation chunks so interior pointers anywhere in a multi-chunk `vec<T>` resolve safely without UAF or corrupting user data. `dct8_write_barrier_unchecked(owner)` requires the object head (inside head chunk `B`, never past `B + 4 MiB`), and card-table Minor GC checks head chunk `B`'s payload head card (`card[320]`) as the dirty bit for the entire `kLargeSpan`.
-- **8 MiB `MAP_NORESERVE` `chunk_bitmap` (linearizable O(1) membership across 48-bit / 256 TiB VA + dynamically growing LA57/multi-span tables):** One bit per 4 MiB chunk across `2^48` bytes equals `2^26` bits = **`8 MiB`** `MAP_NORESERVE` (~2 KiB L1D resident for a 64 GiB heap; `8,000×` smaller VA reservation than a 64.6 GiB fixed cage, remaining safe under `ulimit -v`, Docker, ASan/TSan, and CUDA). The base pointer `chunk_bitmap` is allocated once at initialization and never moves; writers initialize `ChunkHeader` before `fetch_or(..., memory_order_release)`, and readers load `chunk_bitmap[chunk_idx >> 6]` with `memory_order_acquire` (free plain `mov` under x86_64 TSO; zero extra fence instructions on ARM64/x86_64). Addresses `>= 2^48` (Intel **LA57** 57-bit VA Xeon servers) and multi-chunk interior span registries use dynamically growing power-of-2 lock-free-reader tables (rehashed on >50% load or >25% tombstones; OOM returns `nullptr`/`false`, never `std::abort()`).
+- **Unified `BlockMeta` (`recip24 = 0`, 64-bit `span_bytes`) + Lock-Free CAS 2-Level `ChunkRadix`:** Tier-3 intra-chunk spans (`> 8 KiB..3,936 KiB`) and unbounded multi-MiB `kLargeSpan`s (`> 3,936 KiB`) share one unified `BlockMeta` representation (`metas[5]` for `kLargeSpan`, `capacity = 1`, `recip24 = 0`, 64-bit `span_bytes`) with unsigned bounds validation `(addr - m->block_addr) < m->span_bytes` rejecting Chunk 0 `[0..160 KiB)` & tail padding while accepting continuation chunks `[+4 MiB..+4 MiB + 160 KiB)`. A lock-free CAS-installed 2-level `ChunkRadix` (`19b L1` = 4 MiB `MAP_NORESERVE` + lazy `16b L2` = 512 KiB per 256 GiB band, guarded by `idx < (1ULL << 35)`) replaces `continuation_bitmap`, `La57Table`, and `MultiSpanTable`. `pool_free_large_span` drains active cross-thread readers via a sequentially-consistent reader-epoch counter before `munmap`.
+- **8 MiB `MAP_NORESERVE` `chunk_bitmap` (O(1) fast membership across 48-bit / 256 TiB VA + `ChunkRadix` LA57 fallback):** One bit per 4 MiB chunk across `2^48` bytes equals `2^26` bits = **`8 MiB`** `MAP_NORESERVE` (~2 KiB L1D resident for a 64 GiB heap), guarded by `idx < DCT8_CHUNK_BITMAP_BITS` with `dct8_in_managed_pool_slow` dispatching to `ChunkRadix` for LA57 (`>= 2^48`) addresses.
 - **L2-aware multi-heap Eden scaling:** Automatic `eden_bytes` (`cfg.eden_bytes == 0`) tracks global `active_heap_count` and partitions cluster L2 (`cluster_L2 / max(1, active_heap_count)`, with a `256 KiB` floor) so multi-heap per-thread hosts (e.g. V16) share L2 cleanly without inflating Eden across concurrent heaps while single-heap workloads retain full L2 budgets.
 - **Layer 0 `lexical_arena`:** Uses a demand-paged scratch reservation with recycled **4 MiB** per-thread slices (supporting 1,024 concurrent threads in the 4 GiB cage without hitting a 64-thread Xeon cliff), gracefully scaling down the initial reservation if `RLIMIT_AS` refuses 4 GiB and falling back to unbounded overflow chunks so Layer 0 likewise imposes no hard process memory cap.
 - **Thin headers and mechanical boundaries:** `<dct8/dct8.hpp>` shrinks to a ~10-line umbrella header including only `<dct8/lexical_arena.hpp>` and `<dct8/gc.hpp>` (never `interpose`). In Phase 1, `policy.toml` will enforce that `cpp/include/dct8/**/*.{h,hpp}` never includes `^hwy/`, `^sys/mman\.h$`, `^csignal$`, `^signal\.h$`, `^pthread\.h$`, `^setjmp\.h$`, `^sys/sysctl\.h$`, or `^Python\.h$`.
@@ -58,7 +58,7 @@ The 4,331-line 0.x header-only `dct8.hpp` is replaced by two compiled CMake stat
 3. **`SIG_DFL` handler calling `_Exit` and MMU `mprotect` faults:** Eliminated completely by deleting `WRITE_WATCH` / `mprotect` / `SIGSEGV` handlers; all modes (`DCT8_BARRIER_NONE` and `DCT8_BARRIER_CARD_TABLE`) are 100% signal-free.
 4. **Multi-TU link conflicts from header-only global `operator new`:** Eliminated by separating global interposition into the single compiled TU `libdct8_interpose.a`.
 5. **Alignment UB for `alignof(T) > 8`:** Fixed with explicit power-of-2 alignment-preserving bin selection and allocation paths.
-6. **Dangling stack frame in `unmanaged_guard`:** Replaced by scoped `scope::unmanaged(fn)` forwarding through the single compiled Dekker-safe `dct8_foreign_call` trampoline.
+6. **Cross-thread STW pause interference and dangling `unmanaged_guard` frames:** Eliminated completely by the v2 single-owner (`Send + !Sync`) heap contract + zero-copy `dct8::parcel<T>` / `scope::adopt` cross-thread graph transfer (removing `safepoint_flag`, `dct8_safepoint`, `dct8_foreign_call`, and `scope::unmanaged()` permanently).
 7. **256-heap ceiling (`arena_slot_id & 255`):** Eliminated via 32-bit `owner_heap_id` inside each chunk's inline `BlockMeta[128]`.
 8. **Shared `scan_bins` pollution:** Eliminated by per-type deterministic registration with explicit mutually exclusive `reclaim_mode` and `scan_kind`.
 9. **Unreclaimed large-object region and `257 B–32 KiB` fragmentation hole (98.4% internal waste):** Replaced by three managed allocation tiers — Tier 1 (`<= 256 B` fixed-stride Stride-Immix), Tier 2 (`320 B..8 KiB` geometric Immix), and Tier 3 (`> 8 KiB` 32 KiB spans up to 4 MiB, plus unbounded `kLargeSpan` 4 MiB-aligned OS spans above 4 MiB) — with reclamation across all tiers.
@@ -120,7 +120,7 @@ Layer 1 is a language-neutral, byte-locked C11/C++20 `extern "C"` contract with 
 extern "C" {
 #endif
 
-#define DCT8_ABI_VERSION        1u
+#define DCT8_ABI_VERSION        2u
 #define DCT8_CHUNK_SHIFT        22u            /* 4 MiB self-describing aligned chunks */
 #define DCT8_CHUNK_SIZE         (1ULL << DCT8_CHUNK_SHIFT)
 #define DCT8_CHUNK_BITMAP_BITS  (1ULL << 26)   /* 48-bit / 256 TiB VA coverage = 8 MiB bitmap */
@@ -165,18 +165,22 @@ typedef struct dct8_bump_bin {
     uintptr_t limit;  /* +8 (0 when unrefilled; unsigned next > limit traps to slow path) */
 } dct8_bump_bin;      /* sizeof == 16 */
 
-/* Public prefix at +0 of private `ThreadSlot` (foreign_sp/active_heap/medium_bins stay private).
- * sizeof == 320 B exact (5 cache lines); bins[0] at +64 prevents false sharing with safepoint_flag@+0.
- * bins[0..3] (+64..+120) fit within x86_64 disp8 (+127) for 3-byte compact addressing off R_TLS=rbx,
- * and bins[15] (+304) fits within ARM64 LDP +504 immediate range. */
+/* Public prefix at +0 of private `ThreadSlot` (single-owner v2 ABI; sizeof == 320 B exact).
+ * bins[0] at +64 isolates hot bump cursors from cold header fields; bins[0..3] (+64..+120) fit
+ * within x86_64 disp8 (+127) off R_TLS=rbx, and bins[15] (+304) fits within ARM64 LDP +504. */
 typedef struct dct8_thread_hot {
-    uint32_t        safepoint_flag; /* +0:  atomic<u32> GC stop flag (non-zero => dct8_safepoint) */
-    uint32_t        pad0_;          /* +4 */
-    const uint64_t* chunk_bitmap;   /* +8:  immutable 8 MiB MAP_NORESERVE bitmap covering 256 TiB */
-    void*           host_tls_ctx;   /* +16: opaque VM per-thread context */
-    uint64_t        reserved_[5];   /* +24..+63: cache-line isolation padding */
-    dct8_bump_bin   bins[DCT8_HOT_BIN_COUNT]; /* +64..+319 (bins[0..3]<=+127 disp8; bins[15]@+304<=LDP+504) */
+    const uint64_t* chunk_bitmap;          /* +0:  immutable 8 MiB MAP_NORESERVE bitmap (48-bit VA) */
+    void*           host_tls_ctx;          /* +8:  opaque VM per-thread context */
+    dct8_heap_t*    active_heap;           /* +16: currently attached single-owner heap (or NULL) */
+    const uint32_t* has_multi_chunk_spans; /* +24: pointer to global live kLargeSpan count */
+    uint64_t        reserved_[4];          /* +32..+63: cache-line isolation padding */
+    dct8_bump_bin   bins[DCT8_HOT_BIN_COUNT]; /* +64..+319 */
 } dct8_thread_hot;
+
+typedef struct dct8_parcel {
+    void* root;   /* +0: root object pointer (NULL when empty/consumed) */
+    void* blocks; /* +8: opaque intrusive BlockMeta* list */
+} dct8_parcel;    /* sizeof == 16 */
 
 typedef struct dct8_type_meta {
     uint32_t       byte_size;     /* Fixed size (0 => variable-size via dct8_alloc_bytes) */
@@ -233,12 +237,15 @@ void             dct8_heap_collect(dct8_heap_t* heap);
 void             dct8_heap_stats_read(const dct8_heap_t* heap, dct8_heap_stats* out); /* NULL => orphaned MANUAL stats */
 dct8_type_handle dct8_register_type(dct8_heap_t* heap, const dct8_type_meta* meta);
 
-/* Thread Attach, Safepoints, & Single Compiled Dekker-Safe Foreign Trampoline */
+/* Single-Owner Thread Attach/Detach & Zero-Copy Cross-Thread Parcels */
 dct8_thread_hot* dct8_tls_hot(void);
 uint64_t         dct8_thread_attach(dct8_heap_t* heap, uintptr_t stack_hi_hint);
 void             dct8_thread_detach(uint64_t attach_token);
-void             dct8_safepoint(dct8_thread_hot* tls);
-void             dct8_foreign_call(dct8_thread_hot* tls, void (*fn)(void*), void* ctx);
+dct8_heap_t*     dct8_parcel_begin(void);
+dct8_parcel      dct8_parcel_seal(dct8_heap_t* builder, void* root);
+void             dct8_parcel_drop(dct8_parcel* parcel);
+void*            dct8_parcel_adopt(dct8_heap_t* dst_heap, dct8_parcel* parcel);
+void             dct8_write_barrier_slot_slow(const void* slot_addr);
 
 /* Allocation Slow Paths (Tier 1 <=256B, Tier 2 320B..8KiB geometric Immix, Tier 3 >8KiB spans + >4MiB kLargeSpan) */
 void*            dct8_alloc_slow(dct8_thread_hot* tls, dct8_type_id type_id);
@@ -266,15 +273,19 @@ static inline uint8_t dct8_in_managed_pool_hot(const dct8_thread_hot* tls, const
     return (uint8_t)((word >> (idx & 63u)) & 1u);
 }
 
-/* 3-instruction zero-TLS card mark (and + ubfx + strb) for known DCT8 chunk objects */
+/* 3-instruction zero-TLS non-atomic card mark (and + ubfx + strb) for known DCT8 chunk objects */
 static inline void dct8_write_barrier_unchecked(const void* owner) {
     uintptr_t p = (uintptr_t)owner;
     uint8_t* chunk_cards = (uint8_t*)(p & ~(uintptr_t)(DCT8_CHUNK_SIZE - 1u));
     size_t card_idx = (size_t)((p & (uintptr_t)(DCT8_CHUNK_SIZE - 1u)) >> DCT8_CARD_SHIFT);
-    __atomic_store_n(&chunk_cards[card_idx], (uint8_t)1u, __ATOMIC_RELAXED);
+    chunk_cards[card_idx] = (uint8_t)1u;
 }
 
 static inline void dct8_write_barrier(const dct8_thread_hot* tls, const void* owner) {
+    if (__builtin_expect(__atomic_load_n(tls->has_multi_chunk_spans, __ATOMIC_ACQUIRE) != 0u, 0)) {
+        dct8_write_barrier_slot_slow(owner);
+        return;
+    }
     if (dct8_in_managed_pool_hot(tls, owner)) {
         dct8_write_barrier_unchecked(owner);
     }
@@ -297,28 +308,23 @@ static inline void dct8_write_barrier(const dct8_thread_hot* tls, const void* ow
   - 4 MiB chunk alignment matches Linux x86_64 **2 MiB THP** (`2×`), `chunk_bitmap` handles 48-bit VA natively with lock-free `dct8_in_managed_pool_slow` for Intel **LA57 (57-bit VA)** servers, and x86_64 TSO makes `load_acquire`/`store_release` free plain `mov` instructions (only `dct8_foreign_call` exit requires `xchg` / `seq_cst`).
 - **Per-thread VM heaps without cross-thread STW:** Because 4 MiB chunks are allocated lazily on demand and `dct8_register_type` assigns deterministic `type_id` / `hot_bin` indices in registration order, language VMs like V16 can create one private `dct8_heap_t` per thread, share compiled machine code across threads, and avoid cross-thread STW pauses, `dct8_foreign_call`, and `safepoint_flag` polling altogether.
 
-## 6. Layer 2: `<dct8/gc.hpp>` (Six Orthogonal C++20 Concepts)
+## 6. Layer 2: `<dct8/gc.hpp>` (Orthogonal Single-Owner C++20 Concepts)
 
-Layer 2 exposes exactly six C++20 types (`heap`, `scope`, `gc<T>`, `root<T>`, `vec<T>`, `allocator<T>`), all 100% signal-free and `mprotect`-free so LLDB, ASan, TSan, CUDA, kernel I/O syscalls, and embedded Python hosts never encounter unexpected `SIGSEGV`/`SIGBUS` faults. `collection_mode::full` (`DCT8_BARRIER_NONE`, default) needs zero write barriers; `collection_mode::generational` (`DCT8_BARRIER_CARD_TABLE`) enables fast Minor GC paired with `scope::write(owner, ...)`.
+Layer 2 exposes eight orthogonal C++20 types (`heap`, `scope`, `gc<T>`, `edge<T>`, `root<T>`, `parcel<T>`, `vec<T>`, `allocator<T>`), all 100% signal-free, `mprotect`-free, and single-owner (`Send + !Sync`) so LLDB, ASan, TSan, CUDA, kernel I/O syscalls, and real-time threads never encounter `SIGSEGV`/`SIGBUS` faults or cross-thread STW pauses. `collection_mode::full` (`DCT8_BARRIER_NONE`, default) needs zero write barriers; `collection_mode::generational` (`DCT8_BARRIER_CARD_TABLE`) enables fast Minor GC paired with automatic `dct8::edge<T>` member references or explicit `scope::write(owner, ...)`.
 
 ```cpp
-// Hides: non-moving Stride-Immix/medium/large/kLargeSpan allocation, Highway SIMD GC, and parallel safepoints.
-// Caller contract: keep `gc<T>`/`vec<T>` on scoped stacks or inside the same heap; store off-heap
-//   refs in `root<T>` (destroyed before `heap`); wrap blocking/C calls in `scope::unmanaged(fn)`.
-// Failure semantics: allocating calls throw `std::bad_alloc` with ctor-throw rollback; wrong-heap
-//   `allocator::allocate()` traps (`std::abort`) rather than silently corrupting memory.
+// Hides: non-moving Stride-Immix/medium/large/kLargeSpan allocation, non-atomic Highway SIMD mark,
+//   lazy sweep, and zero-copy cross-thread parcel transfer.
+// Caller contract: each `heap` is single-owner (`Send + !Sync`); move an unattached `heap` or transfer
+//   self-contained graphs via `dct8::pack` / `parcel<T>` / `scope::adopt`; keep `gc<T>`/`vec<T>` on
+//   scoped stacks or inside the same heap; store off-heap refs in `root<T>` (destroyed before `heap`).
+// Failure semantics: allocating calls throw `std::bad_alloc` with ctor-throw rollback; concurrent
+//   second-thread attach or wrong-heap `allocator::allocate()` traps (`std::abort`).
 namespace dct8 {
 
 enum class collection_mode : uint8_t {
     full,         // Default: DCT8_BARRIER_NONE (0 signals, 0 write barriers)
-    generational, // Opt-in: DCT8_BARRIER_CARD_TABLE (0 signals, use scope::write for old->young stores)
-};
-
-struct heap_options {
-    size_t max_bytes     = 0;
-    size_t collect_bytes = 0;
-    size_t eden_bytes    = 0;
-    collection_mode mode = collection_mode::full;
+    generational, // Opt-in: DCT8_BARRIER_CARD_TABLE (0 signals, use edge<T> or scope::write)
 };
 
 class heap {
@@ -326,12 +332,11 @@ public:
     explicit heap(heap_options opts = {});
     ~heap(); // Debug builds assert live_roots_ == 0
     heap(const heap&) = delete;
+    heap(heap&& other) noexcept;            // Send across threads while unattached
+    heap& operator=(heap&& other) noexcept;
 
-    // Compile-time safe: R must satisfy is_heap_independent_v<R> (void, gc<T>->root<T>, root<T>, or POD).
-    // Returning unpinned composite structs like std::pair<gc<A>, gc<B>> is a hard compile error.
     template <typename Fn>
-    auto run(Fn&& fn);
-
+    auto run(Fn&& fn); // Returns void, gc<T> (auto-pinned to root<T>), root<T>, parcel<T>, or POD
     void collect();
     heap_stats stats() const noexcept;
 };
@@ -339,39 +344,23 @@ public:
 class scope { // Capability token: non-copyable, non-movable, stack-only
 public:
     template <typename T, typename... Args>
-    [[nodiscard]] gc<T> make(Args&&... args); // 16-bin alignment-preserving, ctor-throw rollback
-
-    // 3-instruction software card-table write barrier (for collection_mode::generational)
+    [[nodiscard]] gc<T> make(Args&&... args);
     template <typename Owner, typename Field, typename Val>
     void write(gc<Owner> owner, Field Owner::*member, Val&& val) const noexcept;
-    template <typename Owner, typename Slot, typename Val>
-    void write(const root<Owner>& owner, Slot& slot, Val&& val) const noexcept;
-
     template <typename T>
     [[nodiscard]] root<T> pin(gc<T> p);
-
-    template <typename Fn>
-    decltype(auto) unmanaged(Fn&& fn); // Forwards via compiled Dekker-safe `dct8_foreign_call`
-
+    template <typename T>
+    [[nodiscard]] gc<T> adopt(parcel<T>&& p) noexcept; // O(1) zero-copy block splice
     void collect();
 };
 
-template <typename T> class gc;         // 8 B, trivially destructible, zero atomic RC, no implicit T*
-template <typename T> class root;       // Move-only off-heap GC root; explicit `clone()`
-template <typename T>                   // 8 B, move-only, trivially destructible (O(0) drop)
-requires std::is_trivially_destructible_v<T>
-class vec { /* inline {size_t size, size_t cap} 16B header (zero 4 GiB cap, 16B SIMD aligned) in Tier-1/2/3/kLargeSpan;
-               POINTER_FREE ONLY when !type_has_any_ptr<T>() (never is_trivially_copyable_v!), CONTIGUOUS_RANGE for gc<U>/vec<U>,
-               exact CALLBACK/conservative scan for compound pointer-bearing structs like struct Edge { gc<Node> n; double w; } */ };
-
-template <typename T>
-class allocator { // Explicitly bound to `scope&` (stores `dct8_heap_t*`; `dct8::current_scope()` deleted)
-public:
-    explicit allocator(scope& s) noexcept;
-    bool operator==(const allocator& other) const noexcept; // Compares `heap_`
-    // Must reside on attached stack or same heap; wrong/unattached heap calls `std::abort()`.
-};
-
+template <typename T> class gc;     // 8 B, trivially destructible, zero atomic RC
+template <typename T> class edge;   // 8 B, trivially destructible, auto card barrier on both operator=
+template <typename T> class root;   // Move-only off-heap GC root; explicit `clone()`
+template <typename T> class parcel; // 16 B, move-only (`Send`), zero-copy cross-thread graph transfer
+template <typename Fn> [[nodiscard]] auto pack(Fn&& fn); // Build `parcel<T>` in isolated builder scope
+template <typename T> requires std::is_trivially_destructible_v<T> class vec;
+template <typename T> class allocator; // Explicitly bound to `scope&`
 } // namespace dct8
 ```
 
@@ -398,6 +387,6 @@ Every layout or constant duplicated across translation units or repositories is 
 
 | Retained copy | Single authority | Reason retained | Mechanical drift check |
 |---|---|---|---|
-| `dct8_thread_hot` field offsets consumed by V16 JIT | `cpp/include/dct8/jit_abi.h` (zero copy: `_v16` uses `offsetof(...)` directly) | Direct immediate-offset emission in JIT machine code | Bidirectional `static_assert` in `dct8/cpp/src/jit_abi.cpp` and `v16/cpp/include/pyjit/abi_layout.hpp` |
+| `dct8_thread_hot` field offsets consumed by V16 JIT | `cpp/include/dct8/jit_abi.h` (zero copy: `_v16` uses `offsetof(...)` directly) | Direct immediate-offset emission in JIT machine code | Bidirectional `static_assert` in `dct8/cpp/src/heap.cpp` and `v16/cpp/include/pyjit/abi_layout.hpp` |
 | `BlockMeta` fixed-point reciprocal slot table (`kRecip24`) | `consteval` generator in `cpp/src/va_pool.cpp` | Two-cycle division-free slot index lookup | `static_assert` verification across all strides `w = 1..32` |
 | Header dependency boundaries and Core SLOC scope | [`policy.toml`](../../policy.toml) | Automated Foundry AST and SLOC enforcement | `bun run --silent tools check` and CI governance gate |

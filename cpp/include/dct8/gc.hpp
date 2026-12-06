@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MIT
 // ============================================================================
-// DCT8 Layer 2: Six Orthogonal C++20 GC Concepts (`heap`, `scope`, `gc<T>`,
-// `root<T>`, `vec<T>`, `allocator<T>`)
+// DCT8 Layer 2: Orthogonal C++20 Single-Owner GC Concepts (`heap`, `scope`,
+// `gc<T>`, `edge<T>`, `root<T>`, `parcel<T>`, `vec<T>`, `allocator<T>`)
 // ----------------------------------------------------------------------------
-// Hides: unbounded 4 MiB self-describing chunks, Stride-Immix/medium/large/
-//   kLargeSpan allocation, Highway SIMD GC, and parallel safepoints.
-// Caller contract: keep `gc<T>`/`vec<T>` on scoped stacks or inside the same
-//   heap; store off-heap refs in `root<T>` (destroyed before `heap`); wrap
-//   blocking/C calls in `scope::unmanaged(fn)`.
+// Hides: unbounded 4 MiB self-describing chunks, 2-level ChunkRadix, Stride-
+//   Immix/medium/large/kLargeSpan allocation, non-atomic Highway SIMD mark,
+//   lazy sweep, and zero-copy cross-thread parcel transfer.
+// Caller contract: each `heap` is single-owner (`Send + !Sync`); move an
+//   unattached `heap` or transfer self-contained graphs via `dct8::pack` /
+//   `parcel<T>` / `scope::adopt`; keep `gc<T>`/`vec<T>` on scoped stacks or
+//   inside the same heap; store off-heap refs in `root<T>` (destroyed before
+//   `heap`); use `edge<T>` or `scope::write` for mature->young generational
+//   writes.
 // Failure semantics: allocating calls throw `std::bad_alloc` with ctor-throw
-//   rollback; wrong-heap `allocator::allocate()` traps (`std::abort`) rather
-//   than silently corrupting memory.
+//   rollback; concurrent second-thread attach or wrong-heap `allocator` traps
+//   (`std::abort`) rather than silently corrupting memory.
 // ============================================================================
 #pragma once
 
@@ -40,7 +44,13 @@ template <typename T>
 class gc;
 
 template <typename T>
+class edge;
+
+template <typename T>
 class root;
+
+template <typename T>
+class parcel;
 
 template <typename T>
 requires std::is_trivially_destructible_v<T>
@@ -48,6 +58,10 @@ class vec;
 
 template <typename T>
 class allocator;
+
+namespace detail {
+struct ParcelPackAccess;
+} // namespace detail
 
 enum class collection_mode : std::uint8_t {
     full,         // Default: DCT8_BARRIER_NONE (signal-free full mark-sweep)
@@ -132,6 +146,13 @@ std::uint64_t cpp_scope_enter(dct8_heap_t*      heap,
                               std::uintptr_t    stack_hi_hint,
                               dct8_thread_hot** tls_out,
                               CppFastBinsView** fast_bins_out) noexcept;
+dct8_heap_t*  cpp_parcel_scope_enter(dct8_thread_hot** tls_out,
+                                     CppFastBinsView** fast_bins_out,
+                                     std::uint64_t*    token_out) noexcept;
+dct8_parcel   cpp_parcel_scope_seal(dct8_heap_t*  builder,
+                                    std::uint64_t token,
+                                    void*         root) noexcept;
+void          cpp_write_barrier_slot(const void* slot_addr) noexcept;
 
 // Type traits for DCT8 handles
 template <typename T>
@@ -142,11 +163,25 @@ template <typename T>
 inline constexpr bool is_gc_v = is_gc_handle<std::remove_cvref_t<T>>::value;
 
 template <typename T>
+struct is_edge_handle : std::false_type {};
+template <typename T>
+struct is_edge_handle<edge<T>> : std::true_type {};
+template <typename T>
+inline constexpr bool is_edge_v = is_edge_handle<std::remove_cvref_t<T>>::value;
+
+template <typename T>
 struct is_root_handle : std::false_type {};
 template <typename T>
 struct is_root_handle<root<T>> : std::true_type {};
 template <typename T>
 inline constexpr bool is_root_v = is_root_handle<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+struct is_parcel_handle : std::false_type {};
+template <typename T>
+struct is_parcel_handle<parcel<T>> : std::true_type {};
+template <typename T>
+inline constexpr bool is_parcel_v = is_parcel_handle<std::remove_cvref_t<T>>::value;
 
 template <typename T>
 struct is_vec_handle : std::false_type {};
@@ -242,7 +277,7 @@ constexpr decltype(auto) visit_aggregate_n(T& obj, Fn&& fn) {
 template <typename T>
 consteval bool type_has_any_ptr() {
     using U = std::remove_all_extents_t<std::remove_cvref_t<T>>;
-    if constexpr (is_gc_v<U> || is_vec_v<U>) {
+    if constexpr (is_gc_v<U> || is_edge_v<U> || is_vec_v<U>) {
         return true;
     } else if constexpr (std::is_pointer_v<U>) {
         return !std::is_function_v<std::remove_pointer_t<U>>;
@@ -272,7 +307,7 @@ std::uint64_t compute_type_ptr_mask() noexcept {
         return 0ULL;
     } else if constexpr (sizeof(T) > 512U) {
         return ~0ULL;
-    } else if constexpr (std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>) {
+    } else if constexpr (std::is_pointer_v<T> || is_gc_v<T> || is_edge_v<T> || is_vec_v<T>) {
         return 1ULL;
     } else if constexpr (std::is_aggregate_v<T> && !std::is_union_v<T>) {
         constexpr std::size_t N = detect_exact_arity<T>();
@@ -288,7 +323,7 @@ std::uint64_t compute_type_ptr_mask() noexcept {
                     const std::size_t off = reinterpret_cast<std::uintptr_t>(&f) - base;
                     const std::size_t w0  = off >> 3;
                     const std::size_t wn  = (sizeof(F) + 7U) >> 3;
-                    if constexpr (std::is_pointer_v<F> || is_gc_v<F> || is_vec_v<F>) {
+                    if constexpr (std::is_pointer_v<F> || is_gc_v<F> || is_edge_v<F> || is_vec_v<F>) {
                         if (w0 < 64U) mask |= (1ULL << w0);
                     } else if constexpr (!std::is_array_v<F> && sizeof(F) <= 512U) {
                         if (w0 < 64U) mask |= (compute_type_ptr_mask<F>() << w0);
@@ -319,7 +354,7 @@ consteval bool field_supports_consteval_mask() {
     if constexpr (std::is_empty_v<U> || alignof(U) != sizeof(void*)
                   || sizeof(U) < sizeof(void*) || (sizeof(U) % sizeof(void*)) != 0U) {
         return false;
-    } else if constexpr (!type_has_any_ptr<U>() || std::is_pointer_v<U> || is_gc_v<U> || is_vec_v<U>
+    } else if constexpr (!type_has_any_ptr<U>() || std::is_pointer_v<U> || is_gc_v<U> || is_edge_v<U> || is_vec_v<U>
                          || std::is_array_v<U>) {
         return true;
     } else {
@@ -352,7 +387,7 @@ consteval bool is_exact_word_aligned_aggregate() {
 
 template <typename T>
 inline constexpr bool HAS_CONSTEVAL_PTR_MASK =
-    !type_has_any_ptr<T>() || (sizeof(T) > 512U) || std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>
+    !type_has_any_ptr<T>() || (sizeof(T) > 512U) || std::is_pointer_v<T> || is_gc_v<T> || is_edge_v<T> || is_vec_v<T>
     || is_exact_word_aligned_aggregate<T>();
 
 template <typename T>
@@ -366,7 +401,7 @@ consteval std::uint64_t consteval_fields_mask() noexcept {
         using U = std::remove_cvref_t<F>;
         constexpr std::size_t WORD_COUNT = sizeof(U) / sizeof(void*);
         if constexpr (type_has_any_ptr<U>()) {
-            if constexpr (std::is_pointer_v<U> || is_gc_v<U> || is_vec_v<U>) {
+            if constexpr (std::is_pointer_v<U> || is_gc_v<U> || is_edge_v<U> || is_vec_v<U>) {
                 if (w0 < 64U) mask |= (1ULL << w0);
             } else if constexpr (!std::is_array_v<U> && is_exact_word_aligned_aggregate<U>()) {
                 if (w0 < 64U) mask |= (consteval_type_ptr_mask<U>() << w0);
@@ -388,7 +423,7 @@ consteval std::uint64_t consteval_type_ptr_mask() noexcept {
         return 0ULL;
     } else if constexpr (sizeof(T) > 512U) {
         return ~0ULL;
-    } else if constexpr (std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>) {
+    } else if constexpr (std::is_pointer_v<T> || is_gc_v<T> || is_edge_v<T> || is_vec_v<T>) {
         return 1ULL;
     } else if constexpr (is_exact_word_aligned_aggregate<T>()) {
         constexpr std::size_t N = detect_exact_arity<T>();
@@ -424,8 +459,8 @@ template <typename T>
 template <typename T>
 struct is_heap_independent
     : std::bool_constant<
-          std::is_void_v<T> || detail::is_root_v<T>
-          || (!std::is_pointer_v<T> && !detail::is_gc_v<T> && !detail::is_vec_v<T>
+          std::is_void_v<T> || detail::is_root_v<T> || detail::is_parcel_v<T>
+          || (!std::is_pointer_v<T> && !detail::is_gc_v<T> && !detail::is_edge_v<T> && !detail::is_vec_v<T>
               && (std::is_arithmetic_v<T> || std::is_enum_v<T> || std::is_empty_v<T>
                   || (std::is_aggregate_v<T> && std::is_trivially_copyable_v<T>
                       && !detail::type_has_any_ptr<T>())))> {};
@@ -456,6 +491,8 @@ inline constexpr bool is_heap_independent_v = is_heap_independent<std::remove_cv
 template <typename T>
 class gc {
 public:
+    using element_type = T;
+
     constexpr gc() noexcept = default;
     constexpr gc(std::nullptr_t) noexcept : ptr_(nullptr) {}
     constexpr explicit gc(T* raw) noexcept : ptr_(raw) {}
@@ -463,6 +500,10 @@ public:
     template <typename U>
     requires std::is_convertible_v<U*, T*>
     constexpr gc(gc<U> other) noexcept : ptr_(other.get()) {}
+
+    template <typename U>
+    requires std::is_convertible_v<U*, T*>
+    constexpr explicit gc(edge<U> other) noexcept;
 
     [[nodiscard]] constexpr T* get() const noexcept { return ptr_; }
     [[nodiscard]] constexpr T* operator->() const noexcept { return ptr_; }
@@ -481,11 +522,162 @@ static_assert(std::is_trivially_destructible_v<gc<int>>, "gc<T> must be triviall
 static_assert(std::is_trivially_copyable_v<gc<int>>, "gc<T> must be trivially copyable");
 
 // ============================================================================
+// 1b. `dct8::edge<T>` — 8 B Trivially Destructible Member Reference with Auto Card Barrier
+// ============================================================================
+/**
+ * Managed object member reference with automatic 512 B card-table write barrier.
+ *
+ * Notes
+ * -----
+ * Stores an 8-byte raw pointer with zero destructor overhead (`is_trivially_destructible_v`).
+ * Both `operator=(gc<T>)` and explicit copy-assignment `operator=(const edge&)` emit
+ * `detail::cpp_write_barrier_slot(this)` whenever the stored pointer is non-null, safely
+ * no-oping on stack or `malloc` slots and resolving `> 4 MiB` `kLargeSpan` continuation
+ * chunks via `ChunkRadix` onto `head_chunk->cards[320]`. Assigning `nullptr` skips the barrier.
+ */
+template <typename T>
+class edge {
+public:
+    using element_type = T;
+
+    constexpr edge() noexcept = default;
+    constexpr explicit edge(std::nullptr_t) noexcept : ptr_(nullptr) {}
+    constexpr explicit edge(gc<T> p) noexcept : ptr_(p.get()) {}
+    constexpr explicit edge(T* raw) noexcept : ptr_(raw) {}
+
+    template <typename U>
+    requires std::is_convertible_v<U*, T*>
+    constexpr explicit edge(gc<U> other) noexcept : ptr_(other.get()) {}
+
+    edge(const edge&) noexcept = default;
+    ~edge() noexcept           = default;
+
+    edge& operator=(std::nullptr_t) noexcept {
+        ptr_ = nullptr;
+        return *this;
+    }
+
+    edge& operator=(gc<T> p) noexcept {
+        ptr_ = p.get();
+        if (ptr_ != nullptr) detail::cpp_write_barrier_slot(this);
+        return *this;
+    }
+
+    template <typename U>
+    requires std::is_convertible_v<U*, T*>
+    edge& operator=(gc<U> p) noexcept {
+        ptr_ = p.get();
+        if (ptr_ != nullptr) detail::cpp_write_barrier_slot(this);
+        return *this;
+    }
+
+    edge& operator=(const edge& other) noexcept {
+        ptr_ = other.ptr_;
+        if (ptr_ != nullptr) detail::cpp_write_barrier_slot(this);
+        return *this;
+    }
+
+    template <typename U>
+    requires std::is_convertible_v<U*, T*>
+    edge& operator=(const edge<U>& other) noexcept {
+        ptr_ = other.get();
+        if (ptr_ != nullptr) detail::cpp_write_barrier_slot(this);
+        return *this;
+    }
+
+    [[nodiscard]] constexpr gc<T> as_gc() const noexcept { return gc<T>(ptr_); }
+    [[nodiscard]] constexpr T*    get() const noexcept { return ptr_; }
+    [[nodiscard]] constexpr T*    operator->() const noexcept { return ptr_; }
+    [[nodiscard]] constexpr T&    operator*() const noexcept { return *ptr_; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    friend constexpr bool operator==(edge a, edge b) noexcept { return a.ptr_ == b.ptr_; }
+    friend constexpr bool operator==(edge a, gc<T> b) noexcept { return a.ptr_ == b.get(); }
+    friend constexpr bool operator==(edge a, std::nullptr_t) noexcept { return a.ptr_ == nullptr; }
+
+private:
+    T* ptr_ = nullptr;
+};
+
+template <typename T>
+template <typename U>
+requires std::is_convertible_v<U*, T*>
+constexpr gc<T>::gc(edge<U> other) noexcept : ptr_(other.get()) {}
+
+static_assert(sizeof(edge<int>) == sizeof(void*), "edge<T> must be 8 bytes");
+static_assert(std::is_trivially_destructible_v<edge<int>>, "edge<T> must be trivially destructible");
+
+// ============================================================================
+// 1c. `dct8::parcel<T>` — 16 B Move-Only Zero-Copy Cross-Thread Graph Transfer
+// ============================================================================
+/**
+ * Self-contained, move-only (`Send`) handle owning an intrusive list of detached blocks.
+ *
+ * Notes
+ * -----
+ * Built via `dct8::pack(fn)` on a producer thread and either inspected/dropped directly
+ * on a consumer thread (running any RAII `~T()` finalizers before returning blocks to the
+ * global chunk pool) or spliced into a destination `dct8::heap` in O(1) via `scope::adopt`.
+ */
+template <typename T>
+class parcel {
+public:
+    using element_type = T;
+
+    constexpr parcel() noexcept = default;
+    parcel(const parcel&)            = delete;
+    parcel& operator=(const parcel&) = delete;
+
+    parcel(parcel&& other) noexcept
+        : raw_(std::exchange(other.raw_, dct8_parcel{nullptr, nullptr})) {}
+
+    parcel& operator=(parcel&& other) noexcept {
+        if (this != &other) {
+            reset();
+            raw_ = std::exchange(other.raw_, dct8_parcel{nullptr, nullptr});
+        }
+        return *this;
+    }
+
+    ~parcel() { reset(); }
+
+    void reset() noexcept {
+        if (raw_.blocks != nullptr || raw_.root != nullptr) {
+            ::dct8_parcel_drop(&raw_);
+        }
+    }
+
+    [[nodiscard]] T*       get() noexcept { return static_cast<T*>(raw_.root); }
+    [[nodiscard]] const T* get() const noexcept { return static_cast<const T*>(raw_.root); }
+    [[nodiscard]] T*       operator->() noexcept { return get(); }
+    [[nodiscard]] const T* operator->() const noexcept { return get(); }
+    [[nodiscard]] T&       operator*() noexcept { return *get(); }
+    [[nodiscard]] const T& operator*() const noexcept { return *get(); }
+    [[nodiscard]] explicit operator bool() const noexcept { return raw_.root != nullptr; }
+
+    [[nodiscard]] dct8_parcel release_raw() noexcept {
+        return std::exchange(raw_, dct8_parcel{nullptr, nullptr});
+    }
+
+private:
+    friend class scope;
+    friend struct detail::ParcelPackAccess;
+
+    explicit parcel(dct8_parcel raw) noexcept : raw_(raw) {}
+
+    dct8_parcel raw_{nullptr, nullptr};
+};
+
+static_assert(sizeof(parcel<int>) == 16, "parcel<T> must be 16 bytes");
+
+// ============================================================================
 // 2. `dct8::root<T>` — Move-Only Persistent Off-Heap GC Root
 // ============================================================================
 template <typename T>
 class root {
 public:
+    using element_type = T;
+
     root() noexcept = default;
 
     root(const root&)            = delete;
@@ -730,93 +922,52 @@ public:
         return root<T>(heap_, slot);
     }
 
-    template <typename Fn>
-    decltype(auto) unmanaged(Fn&& fn) {
-        using R = std::invoke_result_t<Fn>;
-        if constexpr (std::is_void_v<R>) {
-            struct Ctx {
-                Fn&                fn;
-                std::exception_ptr ep{};
-            } ctx{fn};
-            ::dct8_foreign_call(
-                tls_,
-                +[](void* raw) {
-                    auto* c = static_cast<Ctx*>(raw);
-                    try {
-                        std::forward<Fn>(c->fn)();
-                    } catch (...) {
-                        c->ep = std::current_exception();
-                    }
-                },
-                &ctx);
-            if (ctx.ep) std::rethrow_exception(ctx.ep);
-        } else if constexpr (std::is_reference_v<R>) {
-            using Ptr = std::add_pointer_t<std::remove_reference_t<R>>;
-            struct Ctx {
-                Fn&                fn;
-                Ptr                result = nullptr;
-                std::exception_ptr ep{};
-            } ctx{fn};
-            ::dct8_foreign_call(
-                tls_,
-                +[](void* raw) {
-                    auto* c = static_cast<Ctx*>(raw);
-                    try {
-                        c->result = std::addressof(std::forward<Fn>(c->fn)());
-                    } catch (...) {
-                        c->ep = std::current_exception();
-                    }
-                },
-                &ctx);
-            if (ctx.ep) std::rethrow_exception(ctx.ep);
-            return static_cast<R>(*ctx.result);
-        } else {
-            struct Ctx {
-                Fn&                  fn;
-                std::optional<R>     result{};
-                std::exception_ptr   ep{};
-            } ctx{fn};
-            ::dct8_foreign_call(
-                tls_,
-                +[](void* raw) {
-                    auto* c = static_cast<Ctx*>(raw);
-                    try {
-                        c->result.emplace(std::forward<Fn>(c->fn)());
-                    } catch (...) {
-                        c->ep = std::current_exception();
-                    }
-                },
-                &ctx);
-            if (ctx.ep) std::rethrow_exception(ctx.ep);
-            return R(std::move(*ctx.result));
-        }
+    /**
+     * Splice a self-contained `parcel<T>` into this heap in O(1) without copying objects.
+     *
+     * Parameters
+     * ----------
+     * p : parcel<T>&&
+     *     Consumed parcel whose blocks are relabeled and spliced into the active heap.
+     *
+     * Returns
+     * -------
+     * gc<T>
+     *     Managed root reference valid within this scope (null if `p` was empty).
+     */
+    template <typename T>
+    [[nodiscard]] gc<T> adopt(parcel<T>&& p) noexcept {
+        void* raw = ::dct8_parcel_adopt(heap_, &p.raw_);
+        return gc<T>(static_cast<T*>(raw));
     }
 
     void collect() noexcept { ::dct8_heap_collect(heap_); }
 
-    void safepoint() noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-        if (__builtin_expect(__atomic_load_n(&tls_->safepoint_flag, __ATOMIC_RELAXED) != 0U, 0)) {
-            ::dct8_safepoint(tls_);
-        }
-#else
-        if (tls_->safepoint_flag != 0U) ::dct8_safepoint(tls_);
-#endif
-    }
-
 private:
     friend class heap;
+    friend struct detail::ParcelPackAccess;
     template <typename T>
     friend class allocator;
     template <typename T>
     requires std::is_trivially_destructible_v<T>
     friend class vec;
 
+    struct ParcelScopeTag {};
+
     explicit scope(dct8_heap_t* h, std::uintptr_t stack_hi_hint) noexcept
         : heap_(h),
           token_(detail::cpp_scope_enter(h, stack_hi_hint, &tls_, &fast_bins_)) {}
 
-    ~scope() { ::dct8_thread_detach(token_); }
+    explicit scope(ParcelScopeTag,
+                   dct8_heap_t*             h,
+                   std::uint64_t            tok,
+                   dct8_thread_hot*         tls,
+                   detail::CppFastBinsView* fast_bins) noexcept
+        : heap_(h), token_(tok), tls_(tls), fast_bins_(fast_bins) {}
+
+    ~scope() {
+        if (token_ != 0ULL) ::dct8_thread_detach(token_);
+    }
 
     dct8_heap_t*             heap_;
     std::uint64_t            token_;
@@ -848,11 +999,33 @@ public:
     heap(const heap&)            = delete;
     heap& operator=(const heap&) = delete;
 
+    /**
+     * Move-construct a single-owner heap (`Send` transfer between threads).
+     *
+     * Parameters
+     * ----------
+     * other : heap&&
+     *     Source unattached heap whose handle is transferred (`other` becomes empty).
+     *
+     * Notes
+     * -----
+     * Existing `root<T>` handles remain valid because the underlying `dct8_heap_t*`
+     * address is unchanged.
+     */
+    heap(heap&& other) noexcept : raw_(std::exchange(other.raw_, nullptr)) {}
+
+    heap& operator=(heap&& other) noexcept {
+        if (this != &other) {
+            if (raw_) ::dct8_heap_destroy(raw_);
+            raw_ = std::exchange(other.raw_, nullptr);
+        }
+        return *this;
+    }
+
     // Compile-time safe: R must be void, gc<T> (auto-pinned to root<T>), root<T>, or heap-independent POD!
     template <typename Fn>
     auto run(Fn&& fn) {
-        const std::uintptr_t hint = reinterpret_cast<std::uintptr_t>(&fn) + 4096U;
-        scope                s(raw_, hint);
+        scope s(raw_, 0U);
         if constexpr (std::is_invocable_v<Fn, scope&>) {
             using R = std::remove_cvref_t<std::invoke_result_t<Fn, scope&>>;
             if constexpr (std::is_void_v<R>) {
@@ -882,11 +1055,13 @@ public:
         }
     }
 
-    void collect() noexcept { ::dct8_heap_collect(raw_); }
+    void collect() noexcept {
+        if (raw_) ::dct8_heap_collect(raw_);
+    }
 
     [[nodiscard]] heap_stats stats() const noexcept {
         dct8_heap_stats raw_st{};
-        ::dct8_heap_stats_read(raw_, &raw_st);
+        if (raw_) ::dct8_heap_stats_read(raw_, &raw_st);
         return {
             raw_st.collections,
             raw_st.minor_collections,
@@ -904,6 +1079,65 @@ public:
 private:
     dct8_heap_t* raw_ = nullptr;
 };
+
+namespace detail {
+
+struct ParcelPackAccess {
+    template <typename Fn>
+    [[nodiscard]] static auto pack_impl(Fn&& fn) {
+        using Ret = std::remove_cvref_t<std::invoke_result_t<Fn, scope&>>;
+        static_assert(is_gc_v<Ret>, "dct8::pack(fn) callback must return dct8::gc<T>.");
+        using T = typename Ret::element_type;
+
+        dct8_thread_hot* tls = nullptr;
+        CppFastBinsView* fb  = nullptr;
+        std::uint64_t    tok = 0ULL;
+        dct8_heap_t*     builder = cpp_parcel_scope_enter(&tls, &fb, &tok);
+        if (!builder) throw std::bad_alloc{};
+
+        struct ParcelRollback {
+            dct8_heap_t* h;
+            ~ParcelRollback() {
+                if (h != nullptr) {
+                    dct8_parcel aborted = ::dct8_parcel_seal(h, nullptr);
+                    ::dct8_parcel_drop(&aborted);
+                }
+            }
+        } rollback{builder};
+
+        scope s(scope::ParcelScopeTag{}, builder, tok, tls, fb);
+        Ret   res     = std::forward<Fn>(fn)(s);
+        s.token_      = 0ULL; // Normal path detaches & seals in one fused call below.
+        rollback.h    = nullptr;
+        return parcel<T>(cpp_parcel_scope_seal(builder, tok, res.get()));
+    }
+};
+
+} // namespace detail
+
+/**
+ * Build a self-contained, zero-copy cross-thread `parcel<T>` in an isolated builder scope.
+ *
+ * Parameters
+ * ----------
+ * fn : Fn&&
+ *     Callable invoked with `dct8::scope&`, returning `dct8::gc<T>` pointing to the root
+ *     object allocated inside the parcel builder scope.
+ *
+ * Returns
+ * -------
+ * parcel<T>
+ *     Move-only 16-byte handle owning all blocks allocated during `fn`.
+ *
+ * Throws
+ * ------
+ * std::bad_alloc or any exception propagated from `fn` (partial allocations are finalized
+ * and released deterministically on unwind).
+ */
+template <typename Fn>
+[[nodiscard]] auto pack(Fn&& fn) {
+    return detail::ParcelPackAccess::pack_impl(std::forward<Fn>(fn));
+}
 
 // ============================================================================
 // 5. `dct8::vec<T>` — 8 B Move-Only Trivially Destructible GC Vector
@@ -925,7 +1159,7 @@ class vec {
         !detail::type_has_any_ptr<T>()
             ? 0U
             : ((sizeof(T) == sizeof(void*) && kDataOffset == 16U
-                && (std::is_pointer_v<T> || detail::is_gc_v<T> || detail::is_vec_v<T>))
+                && (std::is_pointer_v<T> || detail::is_gc_v<T> || detail::is_edge_v<T> || detail::is_vec_v<T>))
                    ? 1U
                    : 2U);
 
@@ -992,7 +1226,12 @@ public:
 
     vec(vec&& other) noexcept : hdr_(std::exchange(other.hdr_, nullptr)) {}
     vec& operator=(vec&& other) noexcept {
-        if (this != &other) hdr_ = std::exchange(other.hdr_, nullptr);
+        if (this != &other) {
+            hdr_ = std::exchange(other.hdr_, nullptr);
+            if (hdr_ != nullptr) {
+                detail::cpp_write_barrier_slot(&hdr_);
+            }
+        }
         return *this;
     }
 
@@ -1064,6 +1303,7 @@ public:
             nh->size = n;
         }
         hdr_ = nh;
+        detail::cpp_write_barrier_slot(&hdr_);
         if constexpr (detail::type_has_any_ptr<T>()) {
             ::dct8_write_barrier_unchecked(hdr_);
         }

@@ -34,10 +34,11 @@ target_link_libraries(my_app PRIVATE dct8::dct8)
 | Drive a dynamic-language JIT or VM heap from C11/C++20 | `<dct8/jit_abi.h>` (`dct8_heap_create`, `dct8_register_type`, `dct8_thread_hot`, `dct8_manual_free`) |
 | Create an isolated signal-free local C++20 GC heap | `<dct8/gc.hpp>` (`dct8::heap`, `heap::run([](dct8::scope& s) { ... })`) |
 | Allocate managed objects with compile-time `NOSCAN` routing and `~T()` | `s.make<T>(args...)` -> `dct8::gc<T>` |
+| Store a member reference with automatic generational card barrier | `dct8::edge<T>` (8 B, trivially destructible) |
 | Pin a persistent off-heap root across collections | `s.pin(p)` -> `dct8::root<T>` (or return `gc<T>` from `heap::run`) |
+| Transfer a self-contained graph across threads with zero copy | `dct8::pack([](dct8::scope& s) { ... })` -> `dct8::parcel<T>`, `s.adopt(std::move(p))` |
 | Use a trivially destructible GC-backed dynamic array | `dct8::vec<T>` (`with_size`, `filled`, `emplace_back`, `clone`) |
 | Bind an STL container to a specific GC heap | `dct8::allocator<T>(s)` |
-| Escape a managed scope for blocking I/O or real-time work | `s.unmanaged([&] { ... })` |
 | Route unmodified `new` / `delete` inside `heap::run` | Link `dct8::interpose` (0.0 ns bypass on unmanaged threads) |
 
 ## Using `dct8::lexical_scope` (Layer 0)
@@ -86,6 +87,6 @@ int main() {
 } // `persistent` is destroyed before `gc`
 ```
 
-## Opt-in generational card-table GC and `dct8::interpose`
+## Opt-in generational card-table GC, cross-thread `parcel<T>`, and `dct8::interpose`
 
-Pass `dct8::heap_options{.mode = dct8::collection_mode::generational}` to opt into signal-free, `mprotect`-free generational Minor GC backed by per-chunk 512 B software card tables, and route mature-to-young pointer writes through `s.write(owner, &Owner::field, val)` (or `s.write(owner, owner->slot, val)` — 3 instructions on `gc<T>`/`root<T>`). Link `dct8::interpose` instead of `dct8::dct8` only in executables that want unmodified `new`/`delete` inside `dct8::scope` routed into the active heap.
+Pass `dct8::heap_options{.mode = dct8::collection_mode::generational}` to opt into signal-free, `mprotect`-free generational Minor GC backed by per-chunk 512 B software card tables, and either use `dct8::edge<T>` member fields (automatic card barrier on assignment) or route mature-to-young writes through `s.write(owner, &Owner::field, val)`. Each `dct8::heap` is single-owner (`Send + !Sync`): move an unattached `heap` between threads or ship self-contained graphs zero-copy with `dct8::pack(...) -> dct8::parcel<T>` and `s.adopt(std::move(parcel))`. Link `dct8::interpose` instead of `dct8::dct8` only in executables that want unmodified `new`/`delete` inside `dct8::scope` routed into the active heap.

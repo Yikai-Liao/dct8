@@ -17,7 +17,7 @@ namespace {
 DCT8_INLINE void* fast_interpose_alloc(std::size_t sz, std::size_t align) noexcept {
     using namespace dct8::detail;
     ThreadSlot* tls = current_thread_slot_try();
-    if (DCT8_LIKELY(tls != nullptr && tls->active_heap != nullptr && !tls->in_gc_internal)) {
+    if (DCT8_LIKELY(tls != nullptr && tls->hot.active_heap != nullptr && !tls->in_gc_internal)) {
         if (DCT8_LIKELY(align <= 8U)) {
             const std::size_t aligned_sz = (sz <= kMinStrideBytes) ? kMinStrideBytes : ((sz + 7U) & ~std::size_t{7});
             const std::size_t w          = aligned_sz >> 3;

@@ -17,9 +17,9 @@ Manual allocators (`malloc`, `mimalloc`) keep allocation fast but push cyclic-gr
 
 - **Zero-dependency virtual-cage arena.** `<dct8/lexical_arena.hpp>` reserves one 4 GiB demand-paged virtual cage (`MAP_NORESERVE`) split into 64 MiB per-thread slices, classifying cage pointers in 1 ALU op (`in_cage`) and rewinding frames in a single store (`enter` / `alloc` / `leave`) with zero Highway, signal, or GC coupling (powering [`v16`](https://github.com/Yikai-Liao/v16) JIT frames).
 - **Zero-intrusion plain structs.** `<dct8/dct8.hpp>` requires no base classes, no object headers, and no user macros. C++20 `consteval` aggregate inspection computes exact pointer bitmasks and routes pointer-free structs statically to `NOSCAN` blocks.
-- **Signal-free inline card-table barriers.** Every 4 MiB self-describing chunk places an 8 KiB card table at chunk `+0` (`512 B/card` = 1 cache line per 32 KiB block), enabling 3-instruction software write barriers (`scope::write` / `dct8_write_barrier_unchecked`) with zero `mprotect` syscalls and zero `SIGSEGV`/`SIGBUS` handlers.
-- **Real-time unmanaged thread isolation.** Only threads inside an active `dct8::guard` participate in safepoints; external threads and threads inside `dct8::unmanaged_guard` experience `0.0 ns` GC pause interference.
-- **Portable SIMD and cache topology.** A single Google Highway (`hwy::HWY_NAMESPACE`) wavefront kernel covers ARM64 NEON/SVE2 and x86_64 AVX2/AVX-512, with runtime L1/L2/L3 (including P/E core cluster) Eden sizing.
+- **Signal-free inline card-table barriers.** Every 4 MiB self-describing chunk places an 8 KiB card table at chunk `+0` (`512 B/card` = 1 cache line per 32 KiB block), enabling 3-instruction non-atomic write barriers (`dct8::edge<T>` / `scope::write` / `dct8_write_barrier_unchecked`) with zero `mprotect` syscalls and zero `SIGSEGV`/`SIGBUS` handlers.
+- **Single-owner (`Send + !Sync`) real-time isolation & zero-copy `parcel<T>`.** Every `dct8::heap` is single-owner with zero cross-thread stop-the-world pauses (`0.0 ns` interference on all other threads); transfer self-contained cyclic graphs across threads without copying via `dct8::pack` / `parcel<T>` / `scope::adopt`.
+- **Portable SIMD, lazy sweep, and cache topology.** A pure non-atomic Google Highway (`hwy::HWY_NAMESPACE`) wavefront kernel covers ARM64 NEON/SVE2 and x86_64 AVX2/AVX-512 with zero-pause lazy sweep on non-finalizable blocks and L2-aware multi-heap sizing.
 
 ## Quick start
 
@@ -39,9 +39,9 @@ target_link_libraries(my_app PRIVATE dct8::dct8)
 #include <dct8/dct8.hpp>
 
 struct GraphNode {
-    int64_t    weight;
-    GraphNode* left;
-    GraphNode* right;
+    int64_t             weight;
+    dct8::gc<GraphNode> left;
+    dct8::gc<GraphNode> right;
 };
 
 struct Embedding128 {
@@ -49,18 +49,16 @@ struct Embedding128 {
 };
 
 int main() {
-    dct8::space gc;
-    dct8::var<GraphNode> persistent_root(gc);
+    dct8::heap gc; // Single-owner (Send + !Sync), signal-free default
 
-    {
-        dct8::guard _(gc);
-        auto* a = new GraphNode{1, nullptr, nullptr};
-        auto* b = new GraphNode{2, a, nullptr};
+    auto persistent = gc.run([&](dct8::scope& s) {
+        auto a = s.make<GraphNode>(1, nullptr, nullptr);
+        auto b = s.make<GraphNode>(2, a, nullptr);
         a->right = b; // Cyclic graphs are reclaimed automatically
-        auto* emb = dct8::make<Embedding128>();
-        (void)emb;
-        persistent_root = a;
-    }
+        auto emb = s.make<Embedding128>();
+        emb->v[0] = 1.0f;
+        return a; // Auto-pinned to dct8::root<GraphNode>
+    });
 
     gc.collect();
 }
@@ -68,14 +66,14 @@ int main() {
 
 | API | Use |
 |---|---|
-| `dct8::lexical_arena` | 4 GiB virtual-cage bump allocator with `in_cage(ptr)` and single-store `enter()` / `alloc()` / `leave(mark)` |
-| `dct8::space` | Isolated generational Stride-Immix local GC heap with runtime cache-topology sizing |
-| `dct8::guard` / `space::run` | Lexical scope routing unmodified `new` / `delete` into a `space` |
-| `dct8::var<T>` | Persistent root handle pinned across collections |
-| `dct8::make<T>(args...)` | Compile-time `NOSCAN`-routed typed allocation with RAII `~T()` finalization |
-| `dct8::unmanaged_guard` / `dct8::poll()` | Escape a managed scope for RT/blocking work, or cooperate with parallel safepoints |
+| `dct8::lexical_scope` / `lexical_arena` | 4 GiB virtual-cage bump allocator with `in_cage(ptr)` and single-store RAII LIFO rewind |
+| `dct8::heap` | Single-owner (`Send + !Sync`) signal-free Stride-Immix local GC heap with lazy sweep |
+| `dct8::scope` / `heap::run` | Stack-only capability token; `s.make<T>(args...)` allocates with `NOSCAN` routing & RAII `~T()` |
+| `dct8::edge<T>` / `scope::write` | 8 B member reference with automatic 512 B card-table write barrier (or explicit barrier) |
+| `dct8::root<T>` | Move-only persistent off-heap root pinned across collections |
+| `dct8::pack` / `parcel<T>` / `scope::adopt` | Zero-copy cross-thread graph transfer (16 B move-only parcel, O(1) adopt or drop) |
 
-See [getting started](docs/guide/getting-started.md) for standalone `<dct8/lexical_arena.hpp>` usage, opting out of global `operator new` override (`DCT8_DISABLE_GLOBAL_NEW_OVERRIDE`), and 0.x `<pulse/...>` compatibility aliases.
+See [getting started](docs/guide/getting-started.md) for standalone `<dct8/lexical_arena.hpp>`, Layer-1 `<dct8/jit_abi.h>`, and opt-in `dct8::interpose` link target usage.
 
 ## Performance
 

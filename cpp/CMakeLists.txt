@@ -95,18 +95,28 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/dct8/jit_abi.h")
-    # DCT8 1.0 compiled core static library (`libdct8.a`):
+    # DCT8 compiled core static library (`libdct8.a`):
     # - Mandatory Google Highway linked PRIVATE (isolated to mark_sweep_simd.cpp)
     # - Never overrides ::operator new / ::operator delete
     # - Never leaks -mcpu=native / -march=native as INTERFACE
-    add_library(dct8 STATIC
+    set(DCT8_CORE_SOURCES
         src/os_vm.cpp
         src/lexical_arena.cpp
         src/va_pool.cpp
         src/heap.cpp
         src/mark_sweep_simd.cpp
-        src/jit_abi.cpp
     )
+    set(DCT8_NATIVE_SOURCES
+        src/os_vm.cpp
+        src/lexical_arena.cpp
+        src/va_pool.cpp
+        src/heap.cpp
+    )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/jit_abi.cpp")
+        list(APPEND DCT8_CORE_SOURCES src/jit_abi.cpp)
+        list(APPEND DCT8_NATIVE_SOURCES src/jit_abi.cpp)
+    endif()
+    add_library(dct8 STATIC ${DCT8_CORE_SOURCES})
     add_library(dct8::dct8 ALIAS dct8)
 
     set_target_properties(dct8 PROPERTIES
@@ -130,11 +140,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/dct8/jit_abi.h")
         # Never pass -march=native / -mcpu=native to mark_sweep_simd.cpp so Highway's
         # HWY_EXPORT / HWY_DYNAMIC_DISPATCH preserves multi-ISA (AVX2 + AVX-512) dispatch.
         set_source_files_properties(
-            src/os_vm.cpp
-            src/lexical_arena.cpp
-            src/va_pool.cpp
-            src/heap.cpp
-            src/jit_abi.cpp
+            ${DCT8_NATIVE_SOURCES}
             PROPERTIES COMPILE_OPTIONS "${DCT8_NATIVE_FLAGS}"
         )
     endif()
