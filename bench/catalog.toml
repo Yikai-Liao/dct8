@@ -7,7 +7,7 @@ title = "DCT8"
 repo = "Yikai-Liao/dct8"
 primary = "dct8"
 language = "cpp"
-library_paths = ["cpp/include"]
+library_paths = ["cpp/include", "cpp/src"]
 
 [build]
 type = "cmake"
@@ -45,7 +45,7 @@ language = "cpp"
 
 [[operations]]
 id = "lexical_arena"
-label = "4 GiB Lexical Arena (LIFO Frame)"
+label = "4 MiB Lexical Arena (LIFO Frame)"
 reference = "mimalloc"
 unit = "items"
 primary_display = "latency"
@@ -109,4 +109,37 @@ lower_is_better = true
 id = "rt_max_us"
 label = "RT Unmanaged Max Tick"
 unit = "us"
+lower_is_better = true
+
+[[operations]]
+id = "jit_manual_hotbin"
+label = "JIT Manual Hot-Bin (96B + XThread Free)"
+reference = "mimalloc"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "jit_card_barrier"
+label = "JIT Card Barrier + Tagged Slots + Lazy Fin"
+reference = "mimalloc"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "medium_large_rss"
+label = "Tier-2 Immix (320B-8KiB) + >4MiB LargeSpan RSS"
+reference = "mimalloc"
+unit = "calls"
+primary_display = "latency"
+
+[[operations.aux_metrics]]
+id = "rss_delta_bytes"
+label = "Post-Sweep RSS Delta"
+unit = "bytes"
+lower_is_better = true
+
+[[operations.aux_metrics]]
+id = "peak_rss_bytes"
+label = "Peak Live RSS"
+unit = "bytes"
 lower_is_better = true

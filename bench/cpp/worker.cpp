@@ -4,18 +4,30 @@
 #include <mimalloc.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
 #if __has_include("dct8/gc.hpp")
+#include "dct8/jit_abi.h"
 #define DCT8_BENCH_V1 1
 #else
 #define DCT8_BENCH_V1 0
@@ -1209,6 +1221,1378 @@ private:
     std::vector<double> ticks_us_;
 };
 
+#if DCT8_BENCH_V1
+
+// Portable current resident set size (RSS) query in bytes for aux metrics.
+std::uint64_t current_rss_bytes() noexcept {
+#if defined(__APPLE__)
+    mach_task_basic_info   info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count)
+        == KERN_SUCCESS) {
+        return static_cast<std::uint64_t>(info.resident_size);
+    }
+    return 0ULL;
+#elif defined(__linux__)
+    std::FILE* fp = std::fopen("/proc/self/statm", "r");
+    if (!fp) return 0ULL;
+    unsigned long size_pages     = 0;
+    unsigned long resident_pages = 0;
+    const int     n              = std::fscanf(fp, "%lu %lu", &size_pages, &resident_pages);
+    std::fclose(fp);
+    (void)size_pages;
+    if (n != 2) return 0ULL;
+    const long page = ::sysconf(_SC_PAGESIZE);
+    return (page > 0) ? (static_cast<std::uint64_t>(resident_pages) * static_cast<std::uint64_t>(page))
+                      : (static_cast<std::uint64_t>(resident_pages) * 4096ULL);
+#else
+    return 0ULL;
+#endif
+}
+
+// Inline Layer-1 4-instruction hot-bin bump fast path matching <dct8/jit_abi.h>.
+[[gnu::always_inline]] inline void* jit_hotbin_alloc(dct8_thread_hot* tls,
+                                                     dct8_type_handle h) noexcept {
+    dct8_bump_bin* const bin  = &tls->bins[h.hot_bin];
+    const std::uintptr_t p    = bin->cursor;
+    const std::uintptr_t next = p + h.stride_bytes;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(next <= bin->limit, 1)) {
+#else
+    if (next <= bin->limit) {
+#endif
+        bin->cursor = next;
+        return reinterpret_cast<void*>(p);
+    }
+    return ::dct8_alloc_slow(tls, h.type_id);
+}
+
+// Typed C++20 wrapper over Layer-1 DCT8_RECLAIM_MANUAL hot-bin slots (`dct8-make` column).
+template <typename T>
+class ManualHotBin {
+public:
+    ManualHotBin() noexcept = default;
+    explicit ManualHotBin(dct8_heap_t* heap) noexcept {
+        dct8_type_meta meta{};
+        meta.byte_size    = static_cast<std::uint32_t>(sizeof(T));
+        meta.align        = static_cast<std::uint16_t>(alignof(T) > 8U ? alignof(T) : 8U);
+        meta.reclaim_mode = DCT8_RECLAIM_MANUAL;
+        meta.scan_kind    = DCT8_SCAN_POINTER_FREE;
+        meta.flags        = DCT8_TYPE_HOT_BIN;
+        handle_           = ::dct8_register_type(heap, &meta);
+    }
+
+    template <typename... Args>
+    [[gnu::always_inline]] T* make(dct8_thread_hot* tls, Args&&... args) const noexcept {
+        void* mem = jit_hotbin_alloc(tls, handle_);
+        if (!mem) return nullptr;
+        if constexpr (sizeof...(Args) == 0U) {
+            return ::new (mem) T;
+        } else if constexpr (std::is_constructible_v<T, Args...>) {
+            return ::new (mem) T(std::forward<Args>(args)...);
+        } else {
+            return ::new (mem) T{std::forward<Args>(args)...};
+        }
+    }
+
+    static void destroy(T* p) noexcept {
+        if (!p) return;
+        p->~T();
+        ::dct8_manual_free(p);
+    }
+
+    [[nodiscard]] dct8_type_handle handle() const noexcept { return handle_; }
+
+private:
+    dct8_type_handle handle_{};
+};
+
+// 9a. Layer-1 JIT Manual Hot-Bin Allocation & Free (`bins[0..7]`, 96B SWAR Note + mixed slots)
+template <std::size_t kBytes>
+struct ManualSlot {
+    static constexpr std::size_t kWords = kBytes / sizeof(std::uint64_t);
+    std::uint64_t                words[kWords];
+};
+
+struct SwarNote96 {
+    std::uint64_t header;
+    std::uint64_t tags;
+    void*         aux64;
+    void*         tag48;
+    void*         extra;
+    std::uint64_t extra_kind;
+    std::uint64_t payload[6];
+};
+static_assert(sizeof(SwarNote96) == 96);
+static_assert(sizeof(ManualSlot<64>) == 64);
+static_assert(sizeof(ManualSlot<48>) == 48);
+static_assert(sizeof(ManualSlot<32>) == 32);
+static_assert(sizeof(ManualSlot<80>) == 80);
+static_assert(sizeof(ManualSlot<112>) == 112);
+static_assert(sizeof(ManualSlot<128>) == 128);
+static_assert(sizeof(ManualSlot<16>) == 16);
+
+class JitManualHotbinSerialKernel final : public benchkit::Kernel {
+public:
+    static constexpr std::size_t   kRounds         = 8;
+    static constexpr std::size_t   kWindow         = 512;
+    static constexpr std::size_t   kItemsPerBundle = 4;
+    static constexpr std::uint64_t kWorkUnits      = kRounds * kWindow * kItemsPerBundle;
+
+    static constexpr std::array<std::size_t, 5> kExtraSizes = {32, 80, 112, 128, 16};
+
+    JitManualHotbinSerialKernel(Engine eng, std::uint64_t seed) : eng_(eng), seed_(seed) {
+        std::uint64_t acc = 0;
+        for (std::size_t r = 0; r < kRounds; ++r) {
+            for (std::size_t i = 0; i < kWindow; ++i) {
+                const std::uint64_t v = benchkit::mix64(seed_ + r * 1009ULL + i * 17ULL);
+                const std::size_t   k = (r + i) % 5U;
+                const std::uint64_t bundle_sum =
+                    v + (v + 1ULL) + (v + 5ULL) + (v + 2ULL) + (v ^ 0x64ULL) + (v + 3ULL)
+                    + (v ^ 0x48ULL) + (v + 4ULL + k) + (v ^ (0x10ULL * (k + 1ULL)));
+                acc ^= bundle_sum;
+                acc ^= 1ULL; // in_managed_pool_hot hit
+            }
+            acc ^= 0ULL; // in_managed_pool_hot stack miss
+        }
+        expected_ = acc;
+    }
+
+    void run_batch(std::size_t batch) override {
+        std::uint64_t stack_sentinel = 0xDEADBEEFULL;
+        leaked_bytes_                = 0;
+
+        if (eng_ == Engine::kDct8Raw) {
+            dct8_heap_t* heap = ::dct8_heap_create(nullptr);
+            if (!heap) return;
+
+            constexpr std::array<std::uint32_t, 8> kBinSizes = {96, 64, 48, 32, 80, 112, 128, 16};
+            std::array<dct8_type_handle, 8>        handles{};
+            for (std::size_t idx = 0; idx < 8U; ++idx) {
+                dct8_type_meta meta{};
+                meta.byte_size    = kBinSizes[idx];
+                meta.align        = 8;
+                meta.reclaim_mode = DCT8_RECLAIM_MANUAL;
+                meta.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                meta.flags        = DCT8_TYPE_HOT_BIN;
+                handles[idx]      = ::dct8_register_type(heap, &meta);
+            }
+
+            dct8_thread_hot* const tls = ::dct8_tls_hot();
+            const std::uint64_t    tok = ::dct8_thread_attach(heap, 0);
+
+            SwarNote96* notes[kWindow];
+            for (std::size_t b = 0; b < batch; ++b) {
+                std::uint64_t acc = 0;
+                for (std::size_t r = 0; r < kRounds; ++r) {
+                    for (std::size_t i = 0; i < kWindow; ++i) {
+                        const std::uint64_t v = benchkit::mix64(seed_ + r * 1009ULL + i * 17ULL);
+                        const std::size_t   k = (r + i) % 5U;
+
+                        auto* note = static_cast<SwarNote96*>(jit_hotbin_alloc(tls, handles[0]));
+                        auto* a64  = static_cast<ManualSlot<64>*>(jit_hotbin_alloc(tls, handles[1]));
+                        auto* t48  = static_cast<ManualSlot<48>*>(jit_hotbin_alloc(tls, handles[2]));
+                        void* ext  = jit_hotbin_alloc(tls, handles[3U + k]);
+
+                        a64->words[0] = v + 2ULL;
+                        a64->words[7] = v ^ 0x64ULL;
+                        t48->words[0] = v + 3ULL;
+                        t48->words[5] = v ^ 0x48ULL;
+                        auto*             ext_w = static_cast<std::uint64_t*>(ext);
+                        const std::size_t lastw = (kExtraSizes[k] / sizeof(std::uint64_t)) - 1U;
+                        ext_w[0]                = v + 4ULL + k;
+                        ext_w[lastw]            = v ^ (0x10ULL * (k + 1ULL));
+
+                        note->header     = v;
+                        note->tags       = v ^ 0xA5A5ULL;
+                        note->aux64      = a64;
+                        note->tag48      = t48;
+                        note->extra      = ext;
+                        note->extra_kind = k;
+                        note->payload[0] = v + 1ULL;
+                        note->payload[5] = v + 5ULL;
+                        notes[i]         = note;
+                    }
+                    benchkit::clobber_memory();
+                    for (std::size_t i = 0; i < kWindow; ++i) {
+                        SwarNote96*       n     = notes[i];
+                        auto*             a64   = static_cast<ManualSlot<64>*>(n->aux64);
+                        auto*             t48   = static_cast<ManualSlot<48>*>(n->tag48);
+                        auto*             ext_w = static_cast<std::uint64_t*>(n->extra);
+                        const std::size_t k     = static_cast<std::size_t>(n->extra_kind);
+                        const std::size_t lastw = (kExtraSizes[k] / sizeof(std::uint64_t)) - 1U;
+                        const std::uint64_t bundle_sum =
+                            n->header + n->payload[0] + n->payload[5] + a64->words[0]
+                            + a64->words[7] + t48->words[0] + t48->words[5] + ext_w[0]
+                            + ext_w[lastw];
+                        acc ^= bundle_sum;
+                        acc ^= static_cast<std::uint64_t>(::dct8_in_managed_pool_hot(tls, n));
+                        ::dct8_manual_free(n->extra);
+                        ::dct8_manual_free(n->tag48);
+                        ::dct8_manual_free(n->aux64);
+                        ::dct8_manual_free(n);
+                    }
+                    acc ^= (static_cast<std::uint64_t>(
+                                ::dct8_in_managed_pool_hot(tls, &stack_sentinel))
+                            << 1U);
+                }
+                last_ = acc;
+                benchkit::do_not_optimize(last_);
+            }
+
+            ::dct8_thread_detach(tok);
+            dct8_heap_stats st{};
+            ::dct8_heap_stats_read(heap, &st);
+            leaked_bytes_ = st.manual_live_bytes;
+            ::dct8_heap_destroy(heap);
+            return;
+        }
+
+        if (eng_ == Engine::kDct8Make) {
+            dct8_heap_t* heap = ::dct8_heap_create(nullptr);
+            if (!heap) return;
+
+            ManualHotBin<SwarNote96>      bin96(heap);
+            ManualHotBin<ManualSlot<64>>  bin64(heap);
+            ManualHotBin<ManualSlot<48>>  bin48(heap);
+            ManualHotBin<ManualSlot<32>>  bin32(heap);
+            ManualHotBin<ManualSlot<80>>  bin80(heap);
+            ManualHotBin<ManualSlot<112>> bin112(heap);
+            ManualHotBin<ManualSlot<128>> bin128(heap);
+            ManualHotBin<ManualSlot<16>>  bin16(heap);
+
+            dct8_thread_hot* const tls = ::dct8_tls_hot();
+            const std::uint64_t    tok = ::dct8_thread_attach(heap, 0);
+
+            SwarNote96* notes[kWindow];
+            for (std::size_t b = 0; b < batch; ++b) {
+                std::uint64_t acc = 0;
+                for (std::size_t r = 0; r < kRounds; ++r) {
+                    for (std::size_t i = 0; i < kWindow; ++i) {
+                        const std::uint64_t v = benchkit::mix64(seed_ + r * 1009ULL + i * 17ULL);
+                        const std::size_t   k = (r + i) % 5U;
+
+                        auto* a64 = bin64.make(tls);
+                        auto* t48 = bin48.make(tls);
+                        void* ext = nullptr;
+                        switch (k) {
+                            case 0: ext = bin32.make(tls); break;
+                            case 1: ext = bin80.make(tls); break;
+                            case 2: ext = bin112.make(tls); break;
+                            case 3: ext = bin128.make(tls); break;
+                            default: ext = bin16.make(tls); break;
+                        }
+                        a64->words[0] = v + 2ULL;
+                        a64->words[7] = v ^ 0x64ULL;
+                        t48->words[0] = v + 3ULL;
+                        t48->words[5] = v ^ 0x48ULL;
+                        auto*             ext_w = static_cast<std::uint64_t*>(ext);
+                        const std::size_t lastw = (kExtraSizes[k] / sizeof(std::uint64_t)) - 1U;
+                        ext_w[0]                = v + 4ULL + k;
+                        ext_w[lastw]            = v ^ (0x10ULL * (k + 1ULL));
+
+                        auto* note       = bin96.make(tls);
+                        note->header     = v;
+                        note->tags       = v ^ 0xA5A5ULL;
+                        note->aux64      = a64;
+                        note->tag48      = t48;
+                        note->extra      = ext;
+                        note->extra_kind = k;
+                        note->payload[0] = v + 1ULL;
+                        note->payload[5] = v + 5ULL;
+                        notes[i]         = note;
+                    }
+                    benchkit::clobber_memory();
+                    for (std::size_t i = 0; i < kWindow; ++i) {
+                        SwarNote96*       n     = notes[i];
+                        auto*             a64   = static_cast<ManualSlot<64>*>(n->aux64);
+                        auto*             t48   = static_cast<ManualSlot<48>*>(n->tag48);
+                        auto*             ext_w = static_cast<std::uint64_t*>(n->extra);
+                        const std::size_t k     = static_cast<std::size_t>(n->extra_kind);
+                        const std::size_t lastw = (kExtraSizes[k] / sizeof(std::uint64_t)) - 1U;
+                        const std::uint64_t bundle_sum =
+                            n->header + n->payload[0] + n->payload[5] + a64->words[0]
+                            + a64->words[7] + t48->words[0] + t48->words[5] + ext_w[0]
+                            + ext_w[lastw];
+                        acc ^= bundle_sum;
+                        acc ^= static_cast<std::uint64_t>(::dct8_in_managed_pool_hot(tls, n));
+                        switch (k) {
+                            case 0: ManualHotBin<ManualSlot<32>>::destroy(static_cast<ManualSlot<32>*>(n->extra)); break;
+                            case 1: ManualHotBin<ManualSlot<80>>::destroy(static_cast<ManualSlot<80>*>(n->extra)); break;
+                            case 2: ManualHotBin<ManualSlot<112>>::destroy(static_cast<ManualSlot<112>*>(n->extra)); break;
+                            case 3: ManualHotBin<ManualSlot<128>>::destroy(static_cast<ManualSlot<128>*>(n->extra)); break;
+                            default: ManualHotBin<ManualSlot<16>>::destroy(static_cast<ManualSlot<16>*>(n->extra)); break;
+                        }
+                        ManualHotBin<ManualSlot<48>>::destroy(t48);
+                        ManualHotBin<ManualSlot<64>>::destroy(a64);
+                        ManualHotBin<SwarNote96>::destroy(n);
+                    }
+                    acc ^= (static_cast<std::uint64_t>(
+                                ::dct8_in_managed_pool_hot(tls, &stack_sentinel))
+                            << 1U);
+                }
+                last_ = acc;
+                benchkit::do_not_optimize(last_);
+            }
+
+            ::dct8_thread_detach(tok);
+            dct8_heap_stats st{};
+            ::dct8_heap_stats_read(heap, &st);
+            leaked_bytes_ = st.manual_live_bytes;
+            ::dct8_heap_destroy(heap);
+            return;
+        }
+
+        SwarNote96* notes[kWindow];
+        for (std::size_t b = 0; b < batch; ++b) {
+            std::uint64_t acc = 0;
+            for (std::size_t r = 0; r < kRounds; ++r) {
+                for (std::size_t i = 0; i < kWindow; ++i) {
+                    const std::uint64_t v  = benchkit::mix64(seed_ + r * 1009ULL + i * 17ULL);
+                    const std::size_t   k  = (r + i) % 5U;
+                    const std::size_t   es = kExtraSizes[k];
+
+                    SwarNote96*     note = nullptr;
+                    ManualSlot<64>* a64  = nullptr;
+                    ManualSlot<48>* t48  = nullptr;
+                    void*           ext  = nullptr;
+                    if (eng_ == Engine::kMimalloc) {
+                        note = static_cast<SwarNote96*>(mi_fast_alloc<96>());
+                        a64  = static_cast<ManualSlot<64>*>(mi_fast_alloc<64>());
+                        t48  = static_cast<ManualSlot<48>*>(mi_fast_alloc<48>());
+                        ext  = ::mi_malloc_small(es);
+                    } else {
+                        note = static_cast<SwarNote96*>(std::malloc(96));
+                        a64  = static_cast<ManualSlot<64>*>(std::malloc(64));
+                        t48  = static_cast<ManualSlot<48>*>(std::malloc(48));
+                        ext  = std::malloc(es);
+                    }
+
+                    a64->words[0]           = v + 2ULL;
+                    a64->words[7]           = v ^ 0x64ULL;
+                    t48->words[0]           = v + 3ULL;
+                    t48->words[5]           = v ^ 0x48ULL;
+                    auto*             ext_w = static_cast<std::uint64_t*>(ext);
+                    const std::size_t lastw = (es / sizeof(std::uint64_t)) - 1U;
+                    ext_w[0]                = v + 4ULL + k;
+                    ext_w[lastw]            = v ^ (0x10ULL * (k + 1ULL));
+
+                    note->header     = v;
+                    note->tags       = v ^ 0xA5A5ULL;
+                    note->aux64      = a64;
+                    note->tag48      = t48;
+                    note->extra      = ext;
+                    note->extra_kind = k;
+                    note->payload[0] = v + 1ULL;
+                    note->payload[5] = v + 5ULL;
+                    notes[i]         = note;
+                }
+                benchkit::clobber_memory();
+                for (std::size_t i = 0; i < kWindow; ++i) {
+                    SwarNote96*       n     = notes[i];
+                    auto*             a64   = static_cast<ManualSlot<64>*>(n->aux64);
+                    auto*             t48   = static_cast<ManualSlot<48>*>(n->tag48);
+                    auto*             ext_w = static_cast<std::uint64_t*>(n->extra);
+                    const std::size_t k     = static_cast<std::size_t>(n->extra_kind);
+                    const std::size_t es    = kExtraSizes[k];
+                    const std::size_t lastw = (es / sizeof(std::uint64_t)) - 1U;
+                    const std::uint64_t bundle_sum =
+                        n->header + n->payload[0] + n->payload[5] + a64->words[0] + a64->words[7]
+                        + t48->words[0] + t48->words[5] + ext_w[0] + ext_w[lastw];
+                    acc ^= bundle_sum;
+                    acc ^= 1ULL;
+                    if (eng_ == Engine::kMimalloc) {
+                        ::mi_free_size(n->extra, es);
+                        mi_fast_free<48>(t48);
+                        mi_fast_free<64>(a64);
+                        mi_fast_free<96>(n);
+                    } else {
+                        std::free(n->extra);
+                        std::free(t48);
+                        std::free(a64);
+                        std::free(n);
+                    }
+                }
+            }
+            last_ = acc;
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (leaked_bytes_ != 0) {
+            return {.ok = false, .error = "JitManualHotbin serial leaked manual bytes"};
+        }
+        if (last_ != expected_) {
+            return {.ok = false, .error = "JitManualHotbin serial digest mismatch"};
+        }
+        return {.ok = true, .digest = benchkit::mix64(last_)};
+    }
+
+private:
+    Engine        eng_;
+    std::uint64_t seed_;
+    std::uint64_t expected_     = 0;
+    std::uint64_t last_         = 0;
+    std::uint64_t leaked_bytes_ = 0;
+};
+
+// 9b. Cross-Thread 96B Manual Hot-Bin Producer -> Consumer Remote Free & Orphan Reclamation (t4)
+struct ManualNote96 {
+    std::uint64_t seq;
+    std::uint64_t tag;
+    std::uint64_t data[10];
+};
+static_assert(sizeof(ManualNote96) == 96);
+
+struct alignas(64) ManualSpscRing {
+    static constexpr std::size_t kCap   = 64;
+    static constexpr std::size_t kBatch = 32;
+    ManualNote96*                buf[kCap * kBatch]{};
+    alignas(64) std::atomic<std::size_t> head{0};
+    alignas(64) std::atomic<std::size_t> tail{0};
+    alignas(64) std::atomic<bool>        producer_done{false};
+};
+
+class JitManualXThreadKernel final : public benchkit::Kernel {
+public:
+    static constexpr std::size_t   kPairs     = 2;
+    static constexpr std::size_t   kBatches   = 96;
+    static constexpr std::size_t   kBatchLen  = 32;
+    static constexpr std::uint64_t kWorkUnits = kPairs * kBatches * kBatchLen;
+
+    JitManualXThreadKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_((seed % 4093ULL) + 1ULL) {
+        std::uint64_t exp = 0;
+        for (std::size_t p = 0; p < kPairs; ++p) {
+            for (std::size_t bi = 0; bi < kBatches; ++bi) {
+                for (std::size_t i = 0; i < kBatchLen; ++i) {
+                    const std::uint64_t v =
+                        benchkit::mix64(base_seed_ + p * 10007ULL + bi * 131ULL + i);
+                    exp += v + (v ^ 0x9696ULL) + (v + 3ULL) + (v ^ 0x55AAULL);
+                }
+            }
+        }
+        expected_ = exp;
+    }
+
+    void run_batch(std::size_t batch) override {
+        pool_ok_            = true;
+        orphan_observed_ok_ = true;
+        orphan_delta_       = 0;
+
+        for (std::size_t b = 0; b < batch; ++b) {
+            dct8_heap_stats pre_orph{};
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                ::dct8_heap_stats_read(nullptr, &pre_orph);
+            }
+
+            ManualSpscRing             rings[kPairs];
+            std::atomic<std::uint64_t> total{0};
+            std::atomic<std::size_t>   orphan_observed{0};
+            std::atomic<bool>          all_in_pool{true};
+            std::vector<std::thread>   ts;
+            ts.reserve(kPairs * 2U);
+
+            for (std::size_t p = 0; p < kPairs; ++p) {
+                // Producer allocates 96B MANUAL slots on its own thread-local heap, then destroys
+                // the heap while final batches drain -> exercises remote-free + orphan reclamation!
+                ts.emplace_back([&, p] {
+                    auto&         r = rings[p];
+                    ManualNote96* local_batch[ManualSpscRing::kBatch];
+
+                    if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                        dct8_heap_t* th_heap = ::dct8_heap_create(nullptr);
+                        ManualHotBin<ManualNote96> mbin(th_heap);
+                        const dct8_type_handle     h   = mbin.handle();
+                        dct8_thread_hot* const     tls = ::dct8_tls_hot();
+                        const std::uint64_t        tok = ::dct8_thread_attach(th_heap, 0);
+
+                        for (std::size_t bi = 0; bi < kBatches; ++bi) {
+                            for (std::size_t i = 0; i < kBatchLen; ++i) {
+                                const std::uint64_t v = benchkit::mix64(
+                                    base_seed_ + p * 10007ULL + bi * 131ULL + i);
+                                ManualNote96* obj = nullptr;
+                                if (eng_ == Engine::kDct8Raw) {
+                                    obj          = static_cast<ManualNote96*>(jit_hotbin_alloc(tls, h));
+                                    obj->seq     = v;
+                                    obj->tag     = v ^ 0x9696ULL;
+                                    obj->data[0] = v + 3ULL;
+                                    obj->data[9] = v ^ 0x55AAULL;
+                                } else {
+                                    obj          = mbin.make(tls);
+                                    obj->seq     = v;
+                                    obj->tag     = v ^ 0x9696ULL;
+                                    obj->data[0] = v + 3ULL;
+                                    obj->data[9] = v ^ 0x55AAULL;
+                                }
+                                local_batch[i] = obj;
+                            }
+                            if (::dct8_in_managed_pool_hot(tls, local_batch[0]) == 0U) {
+                                all_in_pool.store(false, std::memory_order_relaxed);
+                            }
+                            const std::size_t hd = r.head.load(std::memory_order_relaxed);
+                            while (hd - r.tail.load(std::memory_order_acquire)
+                                   >= ManualSpscRing::kCap - 1U) {
+                                std::this_thread::yield();
+                            }
+                            ManualNote96** dst =
+                                r.buf + ((hd & (ManualSpscRing::kCap - 1U)) * ManualSpscRing::kBatch);
+                            std::copy_n(local_batch, ManualSpscRing::kBatch, dst);
+                            r.head.store(hd + 1U, std::memory_order_release);
+                        }
+                        ::dct8_thread_detach(tok);
+                        ::dct8_heap_destroy(th_heap);
+                        // Consumer holds the final batch until producer_done => deterministically
+                        // verify orphaned MANUAL blocks exist before releasing consumer to free them.
+                        dct8_heap_stats mid_orph{};
+                        ::dct8_heap_stats_read(nullptr, &mid_orph);
+                        if (mid_orph.manual_live_bytes
+                            >= pre_orph.manual_live_bytes + kBatchLen * sizeof(ManualNote96)) {
+                            orphan_observed.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        r.producer_done.store(true, std::memory_order_release);
+                    } else {
+                        for (std::size_t bi = 0; bi < kBatches; ++bi) {
+                            for (std::size_t i = 0; i < kBatchLen; ++i) {
+                                const std::uint64_t v = benchkit::mix64(
+                                    base_seed_ + p * 10007ULL + bi * 131ULL + i);
+                                auto* obj = static_cast<ManualNote96*>(
+                                    (eng_ == Engine::kMimalloc) ? mi_fast_alloc<sizeof(ManualNote96)>()
+                                                                : std::malloc(sizeof(ManualNote96)));
+                                obj->seq       = v;
+                                obj->tag       = v ^ 0x9696ULL;
+                                obj->data[0]   = v + 3ULL;
+                                obj->data[9]   = v ^ 0x55AAULL;
+                                local_batch[i] = obj;
+                            }
+                            const std::size_t hd = r.head.load(std::memory_order_relaxed);
+                            while (hd - r.tail.load(std::memory_order_acquire)
+                                   >= ManualSpscRing::kCap - 1U) {
+                                std::this_thread::yield();
+                            }
+                            ManualNote96** dst =
+                                r.buf + ((hd & (ManualSpscRing::kCap - 1U)) * ManualSpscRing::kBatch);
+                            std::copy_n(local_batch, ManualSpscRing::kBatch, dst);
+                            r.head.store(hd + 1U, std::memory_order_release);
+                        }
+                        r.producer_done.store(true, std::memory_order_release);
+                    }
+                });
+
+                // Consumer reads batches and calls cross-thread free (lock-free remote + orphan).
+                ts.emplace_back([&, p] {
+                    auto&         r    = rings[p];
+                    std::uint64_t csum = 0;
+                    ManualNote96* local_batch[ManualSpscRing::kBatch];
+
+                    for (std::size_t bi = 0; bi < kBatches; ++bi) {
+                        if (bi + 1U == kBatches) {
+                            while (!r.producer_done.load(std::memory_order_acquire)) {
+                                std::this_thread::yield();
+                            }
+                        }
+                        const std::size_t tl = r.tail.load(std::memory_order_relaxed);
+                        while (r.head.load(std::memory_order_acquire) == tl) {
+                            std::this_thread::yield();
+                        }
+                        ManualNote96** src =
+                            r.buf + ((tl & (ManualSpscRing::kCap - 1U)) * ManualSpscRing::kBatch);
+                        std::copy_n(src, ManualSpscRing::kBatch, local_batch);
+                        r.tail.store(tl + 1U, std::memory_order_release);
+
+                        for (std::size_t i = 0; i < kBatchLen; ++i) {
+                            ManualNote96* m = local_batch[i];
+                            csum += m->seq + m->tag + m->data[0] + m->data[9];
+                            if (eng_ == Engine::kDct8Raw) {
+                                ::dct8_manual_free(m);
+                            } else if (eng_ == Engine::kDct8Make) {
+                                ManualHotBin<ManualNote96>::destroy(m);
+                            } else if (eng_ == Engine::kMimalloc) {
+                                mi_fast_free<sizeof(ManualNote96)>(m);
+                            } else {
+                                std::free(m);
+                            }
+                        }
+                    }
+                    total.fetch_add(csum, std::memory_order_relaxed);
+                });
+            }
+
+            for (auto& t : ts) t.join();
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                if (orphan_observed.load(std::memory_order_relaxed) != kPairs) {
+                    orphan_observed_ok_ = false;
+                }
+                dct8_heap_stats post_orph{};
+                ::dct8_heap_stats_read(nullptr, &post_orph);
+                if (post_orph.manual_live_bytes > pre_orph.manual_live_bytes) {
+                    orphan_delta_ += (post_orph.manual_live_bytes - pre_orph.manual_live_bytes);
+                }
+            }
+            pool_ok_ = pool_ok_ && all_in_pool.load(std::memory_order_relaxed);
+            last_    = total.load(std::memory_order_relaxed);
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (!pool_ok_) return {.ok = false, .error = "JitManualXThread in_managed_pool_hot failed"};
+        if (!orphan_observed_ok_) {
+            return {.ok = false, .error = "JitManualXThread did not observe orphaned manual blocks"};
+        }
+        if (orphan_delta_ != 0) {
+            return {.ok = false, .error = "JitManualXThread orphaned manual bytes leaked"};
+        }
+        if (last_ != expected_) {
+            return {.ok = false, .error = "JitManualXThread digest mismatch"};
+        }
+        return {.ok = true, .digest = benchkit::mix64(last_)};
+    }
+
+private:
+    Engine        eng_;
+    std::uint64_t base_seed_;
+    std::uint64_t expected_           = 0;
+    std::uint64_t last_               = 0;
+    std::uint64_t orphan_delta_       = 0;
+    bool          pool_ok_            = true;
+    bool          orphan_observed_ok_ = true;
+};
+
+// 10. Layer-1 Card-Table Barrier + 2-Bit TAGGED_SLOTS + O(0) TRACED_LAZY_FIN Sweep
+struct LazyLeaf {
+    std::uint64_t key;
+    std::uint64_t val;
+    double        score;
+    std::uint64_t salt;
+};
+static_assert(sizeof(LazyLeaf) == 32);
+
+struct TaggedFrame {
+    std::uint64_t header;
+    std::uint64_t tags;     // 2 bits/slot: 1=int64, 2=double, 3=managed ptr
+    std::uint64_t slots[6]; // [0]=int64, [1]=double, [2]=ptrA, [3]=decoy int64, [4]=ptrB, [5]=double
+};
+static_assert(sizeof(TaggedFrame) == 64);
+
+struct TypedFrame {
+    std::uint64_t      header;
+    std::uint64_t      tags;
+    std::uint64_t      s0_int;
+    double             s1_dbl;
+    dct8::gc<LazyLeaf> s2_ptr;
+    std::uint64_t      s3_decoy_int;
+    dct8::gc<LazyLeaf> s4_ptr;
+    double             s5_dbl;
+};
+static_assert(sizeof(TypedFrame) == 64);
+
+struct TypedFrameRing {
+    static constexpr std::size_t kOldFrames = 128;
+    dct8::gc<TypedFrame>         frames[kOldFrames]{};
+};
+
+std::atomic<std::uint64_t> g_bench_lazy_fin_calls{0};
+
+void bench_lazy_leaf_finalize(void*) {
+    g_bench_lazy_fin_calls.fetch_add(1U, std::memory_order_relaxed);
+}
+
+struct TaggedRingWalkerCtx {
+    TaggedFrame** frames;
+    std::size_t   count;
+};
+
+void walk_tagged_ring_roots(void* ctx, dct8_mark_fn mark, void* mark_ctx) {
+    const auto* w = static_cast<const TaggedRingWalkerCtx*>(ctx);
+    for (std::size_t i = 0; i < w->count; ++i) {
+        if (w->frames[i]) mark(mark_ctx, w->frames[i]);
+    }
+}
+
+class JitCardBarrierKernel final : public benchkit::Kernel {
+public:
+    static constexpr std::size_t   kOldFrames   = 128;
+    static constexpr std::size_t   kMutations   = 384;
+    static constexpr std::size_t   kChurnLeaves = 24;
+    static constexpr std::size_t   kChurnFrames = 4;
+    static constexpr std::uint64_t kFrameTags =
+        (1ULL << 0U) | (2ULL << 2U) | (3ULL << 4U) | (1ULL << 6U) | (3ULL << 8U) | (2ULL << 10U);
+
+    static constexpr std::uint64_t eval_leaf_oracle(std::uint64_t s) noexcept {
+        const std::uint64_t key   = benchkit::mix64(s);
+        const std::uint64_t val   = key ^ 0x5A5A5A5AULL;
+        const double        score = static_cast<double>(s & 255ULL) * 0.25;
+        const std::uint64_t salt  = s * 131ULL;
+        return key ^ val ^ static_cast<std::uint64_t>(score * 4.0) ^ salt;
+    }
+
+    static std::uint64_t eval_leaf(const LazyLeaf* l) noexcept {
+        return l->key ^ l->val ^ static_cast<std::uint64_t>(l->score * 4.0) ^ l->salt;
+    }
+
+    static void init_leaf(LazyLeaf* l, std::uint64_t s) noexcept {
+        const std::uint64_t key = benchkit::mix64(s);
+        l->key                  = key;
+        l->val                  = key ^ 0x5A5A5A5AULL;
+        l->score                = static_cast<double>(s & 255ULL) * 0.25;
+        l->salt                 = s * 131ULL;
+    }
+
+    JitCardBarrierKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_((seed % 4093ULL) + 17ULL) {
+        struct SimFrame {
+            std::uint64_t header;
+            std::uint64_t s0;
+            std::uint64_t s1_bits;
+            std::uint64_t a_sum;
+            std::uint64_t b_sum;
+            std::uint64_t s5_bits;
+        };
+        std::array<SimFrame, kOldFrames> sim{};
+        for (std::size_t i = 0; i < kOldFrames; ++i) {
+            sim[i].header  = base_seed_ + i;
+            sim[i].s0      = benchkit::mix64(base_seed_ + i);
+            sim[i].s1_bits = std::bit_cast<std::uint64_t>(static_cast<double>(i) * 0.5);
+            sim[i].a_sum   = eval_leaf_oracle(base_seed_ + i * 19ULL + 1ULL);
+            sim[i].b_sum   = eval_leaf_oracle(base_seed_ + i * 19ULL + 2ULL);
+            sim[i].s5_bits = std::bit_cast<std::uint64_t>(static_cast<double>(i + 1U) * 0.25);
+        }
+        for (std::size_t m = 0; m < kMutations; ++m) {
+            std::uint64_t step_acc = 0;
+            std::array<std::uint64_t, kChurnLeaves> churn_sums{};
+            for (std::size_t j = 0; j < kChurnLeaves; ++j) {
+                churn_sums[j] = eval_leaf_oracle(base_seed_ + 10000ULL + m * 64ULL + j);
+                step_acc ^= churn_sums[j];
+            }
+            for (std::size_t f = 0; f < kChurnFrames; ++f) {
+                const std::uint64_t hdr = base_seed_ + m * 13ULL + f;
+                const std::uint64_t d1b =
+                    std::bit_cast<std::uint64_t>(static_cast<double>(f + 1U) * 0.5);
+                const std::uint64_t d5b =
+                    std::bit_cast<std::uint64_t>(static_cast<double>(f + 2U) * 0.25);
+                step_acc ^= hdr ^ kFrameTags ^ (m + f) ^ d1b ^ churn_sums[f * 2U]
+                            ^ churn_sums[f * 2U + 1U] ^ d5b;
+            }
+            const std::size_t idx = (m * 7U) & (kOldFrames - 1U);
+            sim[idx].s0           = step_acc;
+            sim[idx].s1_bits =
+                std::bit_cast<std::uint64_t>(static_cast<double>(m & 127U) * 0.5);
+            sim[idx].a_sum   = eval_leaf_oracle(base_seed_ + 50000ULL + m * 2ULL);
+            sim[idx].b_sum   = eval_leaf_oracle(base_seed_ + 50000ULL + m * 2ULL + 1ULL);
+            sim[idx].s5_bits =
+                std::bit_cast<std::uint64_t>(static_cast<double>((m + 3U) & 127U) * 0.25);
+        }
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < kOldFrames; ++i) {
+            acc ^= sim[i].header ^ kFrameTags ^ sim[i].s0 ^ sim[i].s1_bits ^ sim[i].a_sum
+                   ^ sim[i].b_sum ^ sim[i].s5_bits;
+        }
+        expected_ = acc;
+    }
+
+    void run_batch(std::size_t batch) override {
+        minor_gc_seen_  = true;
+        lazy_fin_delta_ = 0;
+
+        for (std::size_t b = 0; b < batch; ++b) {
+            std::uint64_t acc = 0;
+
+            if (eng_ == Engine::kDct8Raw) {
+                const std::uint64_t fin_before =
+                    g_bench_lazy_fin_calls.load(std::memory_order_relaxed);
+
+                dct8_heap_config cfg{};
+                cfg.collect_bytes = 128ULL << 10;
+                cfg.eden_bytes    = 64ULL << 10;
+                cfg.barrier_mode  = DCT8_BARRIER_CARD_TABLE;
+                dct8_heap_t* heap = ::dct8_heap_create(&cfg);
+
+                dct8_type_meta tm_frame{};
+                tm_frame.byte_size                 = sizeof(TaggedFrame);
+                tm_frame.align                     = 8;
+                tm_frame.reclaim_mode              = DCT8_RECLAIM_TRACED;
+                tm_frame.scan_kind                 = DCT8_SCAN_TAGGED_SLOTS;
+                tm_frame.flags                     = DCT8_TYPE_HOT_BIN;
+                tm_frame.scan.tagged.tag_offset    = offsetof(TaggedFrame, tags);
+                tm_frame.scan.tagged.slots_offset  = offsetof(TaggedFrame, slots);
+                tm_frame.scan.tagged.bits_per_slot = 2;
+                tm_frame.scan.tagged.ptr_tag       = 3;
+                tm_frame.scan.tagged.max_slots     = 6;
+                const dct8_type_handle h_frame     = ::dct8_register_type(heap, &tm_frame);
+
+                dct8_type_meta tm_leaf{};
+                tm_leaf.byte_size          = sizeof(LazyLeaf);
+                tm_leaf.align              = 8;
+                tm_leaf.reclaim_mode       = DCT8_RECLAIM_TRACED_LAZY_FIN;
+                tm_leaf.scan_kind          = DCT8_SCAN_POINTER_FREE;
+                tm_leaf.flags              = DCT8_TYPE_HOT_BIN;
+                tm_leaf.finalize_fn        = &bench_lazy_leaf_finalize;
+                const dct8_type_handle h_leaf = ::dct8_register_type(heap, &tm_leaf);
+
+                std::array<TaggedFrame*, kOldFrames> old_frames{};
+                TaggedRingWalkerCtx                  wctx{old_frames.data(), kOldFrames};
+                const std::uint32_t                  wid =
+                    ::dct8_add_root_walker(heap, &walk_tagged_ring_roots, &wctx);
+
+                dct8_thread_hot* const tls = ::dct8_tls_hot();
+                std::uint64_t          tok = ::dct8_thread_attach(heap, 0);
+                for (std::size_t i = 0; i < kOldFrames; ++i) {
+                    auto* f  = static_cast<TaggedFrame*>(jit_hotbin_alloc(tls, h_frame));
+                    auto* la = static_cast<LazyLeaf*>(jit_hotbin_alloc(tls, h_leaf));
+                    auto* lb = static_cast<LazyLeaf*>(jit_hotbin_alloc(tls, h_leaf));
+                    init_leaf(la, base_seed_ + i * 19ULL + 1ULL);
+                    init_leaf(lb, base_seed_ + i * 19ULL + 2ULL);
+                    f->header   = base_seed_ + i;
+                    f->tags     = kFrameTags;
+                    f->slots[0] = benchkit::mix64(base_seed_ + i);
+                    f->slots[1] = std::bit_cast<std::uint64_t>(static_cast<double>(i) * 0.5);
+                    f->slots[2] = reinterpret_cast<std::uintptr_t>(la);
+                    f->slots[3] = 0ULL;
+                    f->slots[4] = reinterpret_cast<std::uintptr_t>(lb);
+                    f->slots[5] = std::bit_cast<std::uint64_t>(static_cast<double>(i + 1U) * 0.25);
+                    old_frames[i] = f;
+                }
+                ::dct8_thread_detach(tok);
+                ::dct8_heap_collect(heap); // Promote old_frames to kWpMatureClean + zero cards!
+
+                tok = ::dct8_thread_attach(heap, 0);
+                LazyLeaf*    churn_leaves[kChurnLeaves];
+                TaggedFrame* churn_frames[kChurnFrames];
+                for (std::size_t m = 0; m < kMutations; ++m) {
+                    std::uint64_t step_acc = 0;
+                    for (std::size_t j = 0; j < kChurnLeaves; ++j) {
+                        auto* l = static_cast<LazyLeaf*>(jit_hotbin_alloc(tls, h_leaf));
+                        init_leaf(l, base_seed_ + 10000ULL + m * 64ULL + j);
+                        churn_leaves[j] = l;
+                        step_acc ^= eval_leaf(l);
+                    }
+                    const std::uint64_t decoy = reinterpret_cast<std::uintptr_t>(churn_leaves[0]);
+                    for (std::size_t f = 0; f < kChurnFrames; ++f) {
+                        auto* tf     = static_cast<TaggedFrame*>(jit_hotbin_alloc(tls, h_frame));
+                        tf->header   = base_seed_ + m * 13ULL + f;
+                        tf->tags     = kFrameTags;
+                        tf->slots[0] = m + f;
+                        tf->slots[1] =
+                            std::bit_cast<std::uint64_t>(static_cast<double>(f + 1U) * 0.5);
+                        tf->slots[2] = reinterpret_cast<std::uintptr_t>(churn_leaves[f * 2U]);
+                        tf->slots[3] = decoy; // tag=1 (int64): must NOT falsely retain!
+                        tf->slots[4] = reinterpret_cast<std::uintptr_t>(churn_leaves[f * 2U + 1U]);
+                        tf->slots[5] =
+                            std::bit_cast<std::uint64_t>(static_cast<double>(f + 2U) * 0.25);
+                        churn_frames[f] = tf;
+                        const auto* pa = reinterpret_cast<const LazyLeaf*>(tf->slots[2]);
+                        const auto* pb = reinterpret_cast<const LazyLeaf*>(tf->slots[4]);
+                        step_acc ^= tf->header ^ tf->tags ^ tf->slots[0] ^ tf->slots[1]
+                                    ^ eval_leaf(pa) ^ eval_leaf(pb) ^ tf->slots[5];
+                    }
+                    benchkit::do_not_optimize(churn_frames);
+
+                    auto* la = static_cast<LazyLeaf*>(jit_hotbin_alloc(tls, h_leaf));
+                    auto* lb = static_cast<LazyLeaf*>(jit_hotbin_alloc(tls, h_leaf));
+                    init_leaf(la, base_seed_ + 50000ULL + m * 2ULL);
+                    init_leaf(lb, base_seed_ + 50000ULL + m * 2ULL + 1ULL);
+
+                    TaggedFrame* dst = old_frames[(m * 7U) & (kOldFrames - 1U)];
+                    dst->slots[0]    = step_acc;
+                    dst->slots[1] =
+                        std::bit_cast<std::uint64_t>(static_cast<double>(m & 127U) * 0.5);
+                    dst->slots[2] = reinterpret_cast<std::uintptr_t>(la);
+                    dst->slots[3] = decoy;
+                    dst->slots[4] = reinterpret_cast<std::uintptr_t>(lb);
+                    dst->slots[5] =
+                        std::bit_cast<std::uint64_t>(static_cast<double>((m + 3U) & 127U) * 0.25);
+                    // 3-instruction zero-TLS card mark (plus checked barrier path every 8th step)
+                    if ((m & 7U) == 0U) {
+                        ::dct8_write_barrier(tls, dst);
+                    } else {
+                        ::dct8_write_barrier_unchecked(dst);
+                    }
+                }
+
+                for (std::size_t i = 0; i < kOldFrames; ++i) {
+                    const TaggedFrame* f  = old_frames[i];
+                    const auto*        pa = reinterpret_cast<const LazyLeaf*>(f->slots[2]);
+                    const auto*        pb = reinterpret_cast<const LazyLeaf*>(f->slots[4]);
+                    acc ^= f->header ^ f->tags ^ f->slots[0] ^ f->slots[1] ^ eval_leaf(pa)
+                           ^ eval_leaf(pb) ^ f->slots[5];
+                }
+                ::dct8_thread_detach(tok);
+
+                dct8_heap_stats st{};
+                ::dct8_heap_stats_read(heap, &st);
+                if (st.minor_collections == 0) minor_gc_seen_ = false;
+                ::dct8_remove_root_walker(heap, wid);
+                ::dct8_heap_destroy(heap);
+
+                lazy_fin_delta_ +=
+                    (g_bench_lazy_fin_calls.load(std::memory_order_relaxed) - fin_before);
+            } else if (eng_ == Engine::kDct8Make) {
+                dct8::heap gc({.collect_bytes = 128ULL << 10,
+                               .eden_bytes    = 64ULL << 10,
+                               .mode          = dct8::collection_mode::generational_write_watch});
+                auto ring = gc.run([&](dct8::scope& sc) {
+                    auto tbl = sc.make<TypedFrameRing>();
+                    for (std::size_t i = 0; i < kOldFrames; ++i) {
+                        auto la = sc.make<LazyLeaf>();
+                        auto lb = sc.make<LazyLeaf>();
+                        init_leaf(la.get(), base_seed_ + i * 19ULL + 1ULL);
+                        init_leaf(lb.get(), base_seed_ + i * 19ULL + 2ULL);
+                        tbl->frames[i] = sc.make<TypedFrame>(
+                            base_seed_ + i, kFrameTags, benchkit::mix64(base_seed_ + i),
+                            static_cast<double>(i) * 0.5, la, 0ULL, lb,
+                            static_cast<double>(i + 1U) * 0.25);
+                    }
+                    return tbl;
+                });
+                gc.collect();
+
+                acc = gc.run([&](dct8::scope& sc) {
+                    dct8::gc<LazyLeaf>   churn_leaves[kChurnLeaves];
+                    dct8::gc<TypedFrame> churn_frames[kChurnFrames];
+                    for (std::size_t m = 0; m < kMutations; ++m) {
+                        std::uint64_t step_acc = 0;
+                        for (std::size_t j = 0; j < kChurnLeaves; ++j) {
+                            auto l = sc.make<LazyLeaf>();
+                            init_leaf(l.get(), base_seed_ + 10000ULL + m * 64ULL + j);
+                            churn_leaves[j] = l;
+                            step_acc ^= eval_leaf(l.get());
+                        }
+                        const std::uint64_t decoy =
+                            reinterpret_cast<std::uintptr_t>(churn_leaves[0].get());
+                        for (std::size_t f = 0; f < kChurnFrames; ++f) {
+                            auto tf = sc.make<TypedFrame>(
+                                base_seed_ + m * 13ULL + f, kFrameTags, m + f,
+                                static_cast<double>(f + 1U) * 0.5, churn_leaves[f * 2U], decoy,
+                                churn_leaves[f * 2U + 1U], static_cast<double>(f + 2U) * 0.25);
+                            churn_frames[f] = tf;
+                            step_acc ^= tf->header ^ tf->tags ^ tf->s0_int
+                                        ^ std::bit_cast<std::uint64_t>(tf->s1_dbl)
+                                        ^ eval_leaf(tf->s2_ptr.get()) ^ eval_leaf(tf->s4_ptr.get())
+                                        ^ std::bit_cast<std::uint64_t>(tf->s5_dbl);
+                        }
+                        benchkit::do_not_optimize(churn_frames);
+
+                        auto la = sc.make<LazyLeaf>();
+                        auto lb = sc.make<LazyLeaf>();
+                        init_leaf(la.get(), base_seed_ + 50000ULL + m * 2ULL);
+                        init_leaf(lb.get(), base_seed_ + 50000ULL + m * 2ULL + 1ULL);
+
+                        auto dst          = ring->frames[(m * 7U) & (kOldFrames - 1U)];
+                        dst->s0_int       = step_acc;
+                        dst->s1_dbl       = static_cast<double>(m & 127U) * 0.5;
+                        dst->s2_ptr       = la;
+                        dst->s3_decoy_int = decoy;
+                        dst->s4_ptr       = lb;
+                        dst->s5_dbl       = static_cast<double>((m + 3U) & 127U) * 0.25;
+                    }
+                    std::uint64_t local_acc = 0;
+                    for (std::size_t i = 0; i < kOldFrames; ++i) {
+                        const auto f = ring->frames[i];
+                        local_acc ^= f->header ^ f->tags ^ f->s0_int
+                                     ^ std::bit_cast<std::uint64_t>(f->s1_dbl)
+                                     ^ eval_leaf(f->s2_ptr.get()) ^ eval_leaf(f->s4_ptr.get())
+                                     ^ std::bit_cast<std::uint64_t>(f->s5_dbl);
+                    }
+                    return local_acc;
+                });
+            } else {
+                const bool use_mi = (eng_ == Engine::kMimalloc);
+                auto       alloc_frame = [use_mi]() -> TaggedFrame* {
+                    return static_cast<TaggedFrame*>(
+                        use_mi ? mi_fast_alloc<sizeof(TaggedFrame)>()
+                               : std::malloc(sizeof(TaggedFrame)));
+                };
+                auto free_frame = [use_mi](TaggedFrame* p) {
+                    if (use_mi) mi_fast_free<sizeof(TaggedFrame)>(p);
+                    else std::free(p);
+                };
+                auto alloc_leaf = [use_mi]() -> LazyLeaf* {
+                    return static_cast<LazyLeaf*>(
+                        use_mi ? mi_fast_alloc<sizeof(LazyLeaf)>() : std::malloc(sizeof(LazyLeaf)));
+                };
+                auto free_leaf = [use_mi](LazyLeaf* p) {
+                    if (use_mi) mi_fast_free<sizeof(LazyLeaf)>(p);
+                    else std::free(p);
+                };
+
+                std::array<TaggedFrame*, kOldFrames> old_frames{};
+                for (std::size_t i = 0; i < kOldFrames; ++i) {
+                    TaggedFrame* f  = alloc_frame();
+                    LazyLeaf*    la = alloc_leaf();
+                    LazyLeaf*    lb = alloc_leaf();
+                    init_leaf(la, base_seed_ + i * 19ULL + 1ULL);
+                    init_leaf(lb, base_seed_ + i * 19ULL + 2ULL);
+                    f->header     = base_seed_ + i;
+                    f->tags       = kFrameTags;
+                    f->slots[0]   = benchkit::mix64(base_seed_ + i);
+                    f->slots[1]   = std::bit_cast<std::uint64_t>(static_cast<double>(i) * 0.5);
+                    f->slots[2]   = reinterpret_cast<std::uintptr_t>(la);
+                    f->slots[3]   = 0ULL;
+                    f->slots[4]   = reinterpret_cast<std::uintptr_t>(lb);
+                    f->slots[5]   = std::bit_cast<std::uint64_t>(static_cast<double>(i + 1U) * 0.25);
+                    old_frames[i] = f;
+                }
+
+                LazyLeaf*    churn_leaves[kChurnLeaves];
+                TaggedFrame* churn_frames[kChurnFrames];
+                for (std::size_t m = 0; m < kMutations; ++m) {
+                    std::uint64_t step_acc = 0;
+                    for (std::size_t j = 0; j < kChurnLeaves; ++j) {
+                        LazyLeaf* l = alloc_leaf();
+                        init_leaf(l, base_seed_ + 10000ULL + m * 64ULL + j);
+                        churn_leaves[j] = l;
+                        step_acc ^= eval_leaf(l);
+                    }
+                    const std::uint64_t decoy = reinterpret_cast<std::uintptr_t>(churn_leaves[0]);
+                    for (std::size_t f = 0; f < kChurnFrames; ++f) {
+                        TaggedFrame* tf = alloc_frame();
+                        tf->header      = base_seed_ + m * 13ULL + f;
+                        tf->tags        = kFrameTags;
+                        tf->slots[0]    = m + f;
+                        tf->slots[1] =
+                            std::bit_cast<std::uint64_t>(static_cast<double>(f + 1U) * 0.5);
+                        tf->slots[2]    = reinterpret_cast<std::uintptr_t>(churn_leaves[f * 2U]);
+                        tf->slots[3]    = decoy;
+                        tf->slots[4]    = reinterpret_cast<std::uintptr_t>(churn_leaves[f * 2U + 1U]);
+                        tf->slots[5] =
+                            std::bit_cast<std::uint64_t>(static_cast<double>(f + 2U) * 0.25);
+                        churn_frames[f] = tf;
+                        const auto* pa  = reinterpret_cast<const LazyLeaf*>(tf->slots[2]);
+                        const auto* pb  = reinterpret_cast<const LazyLeaf*>(tf->slots[4]);
+                        step_acc ^= tf->header ^ tf->tags ^ tf->slots[0] ^ tf->slots[1]
+                                    ^ eval_leaf(pa) ^ eval_leaf(pb) ^ tf->slots[5];
+                    }
+                    for (std::size_t f = 0; f < kChurnFrames; ++f) free_frame(churn_frames[f]);
+                    for (std::size_t j = 0; j < kChurnLeaves; ++j) free_leaf(churn_leaves[j]);
+
+                    LazyLeaf* la = alloc_leaf();
+                    LazyLeaf* lb = alloc_leaf();
+                    init_leaf(la, base_seed_ + 50000ULL + m * 2ULL);
+                    init_leaf(lb, base_seed_ + 50000ULL + m * 2ULL + 1ULL);
+
+                    TaggedFrame* dst = old_frames[(m * 7U) & (kOldFrames - 1U)];
+                    free_leaf(reinterpret_cast<LazyLeaf*>(dst->slots[2]));
+                    free_leaf(reinterpret_cast<LazyLeaf*>(dst->slots[4]));
+                    dst->slots[0] = step_acc;
+                    dst->slots[1] =
+                        std::bit_cast<std::uint64_t>(static_cast<double>(m & 127U) * 0.5);
+                    dst->slots[2] = reinterpret_cast<std::uintptr_t>(la);
+                    dst->slots[3] = decoy;
+                    dst->slots[4] = reinterpret_cast<std::uintptr_t>(lb);
+                    dst->slots[5] =
+                        std::bit_cast<std::uint64_t>(static_cast<double>((m + 3U) & 127U) * 0.25);
+                }
+
+                for (std::size_t i = 0; i < kOldFrames; ++i) {
+                    TaggedFrame* f  = old_frames[i];
+                    auto*        pa = reinterpret_cast<LazyLeaf*>(f->slots[2]);
+                    auto*        pb = reinterpret_cast<LazyLeaf*>(f->slots[4]);
+                    acc ^= f->header ^ f->tags ^ f->slots[0] ^ f->slots[1] ^ eval_leaf(pa)
+                           ^ eval_leaf(pb) ^ f->slots[5];
+                    free_leaf(pa);
+                    free_leaf(pb);
+                    free_frame(f);
+                }
+            }
+
+            last_ = acc;
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (!minor_gc_seen_) {
+            return {.ok = false, .error = "JitCardBarrier expected >= 1 Minor GC"};
+        }
+        if (lazy_fin_delta_ != 0) {
+            return {.ok = false, .error = "JitCardBarrier ran finalizer with needs_finalize == 0"};
+        }
+        if (last_ != expected_) {
+            return {.ok = false, .error = "JitCardBarrier tagged-slots digest mismatch"};
+        }
+        return {.ok = true, .digest = benchkit::mix64(last_)};
+    }
+
+private:
+    Engine        eng_;
+    std::uint64_t base_seed_;
+    std::uint64_t expected_       = 0;
+    std::uint64_t last_           = 0;
+    std::uint64_t lazy_fin_delta_ = 0;
+    bool          minor_gc_seen_  = true;
+};
+
+// 11. Tier-2 Geometric Immix (320B-8KiB) + Tier-3 Span + >4MiB kLargeSpan & madvise RSS Return
+class MediumLargeRssKernel final : public benchkit::Kernel {
+public:
+    static constexpr std::array<std::size_t, 10> kTier2Sizes = {
+        320, 448, 640, 896, 1280, 1792, 2560, 3584, 5120, 8192,
+    };
+    static constexpr std::size_t kTier2Count       = 320;
+    static constexpr std::size_t kTier3Bytes       = 128ULL << 10;
+    static constexpr std::size_t kTier3Words       = kTier3Bytes / sizeof(std::uint64_t);
+    static constexpr std::size_t kLargeBytes       = 5ULL << 20; // > 4 MiB => 2-chunk kLargeSpan
+    static constexpr std::size_t kLargeWords       = kLargeBytes / sizeof(std::uint64_t);
+    static constexpr std::size_t kPageWords        = 4096U / sizeof(std::uint64_t); // 512 words
+    static constexpr std::size_t kLargeContWordIdx = (4ULL << 20) / sizeof(std::uint64_t);
+
+    MediumLargeRssKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), seed_(seed), baseline_rss_(process_baseline_rss()) {
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < kTier2Count; ++i) {
+            const std::uint64_t v = benchkit::mix64(seed_ + i * 37ULL);
+            acc ^= v ^ (v + 1ULL) ^ (v + 2ULL);
+        }
+        for (std::size_t w = 0; w < kTier3Words; w += kPageWords) {
+            acc ^= benchkit::mix64(seed_ + 100000ULL + w);
+        }
+        for (std::size_t w = 0; w < kLargeWords; w += kPageWords) {
+            acc ^= benchkit::mix64(seed_ + 500000ULL + w);
+        }
+        acc ^= benchkit::mix64(seed_ + 999999ULL);
+        // Pool queries: head==1, continuation==1, tier2==1, post-sweep continuation==0
+        acc ^= (1ULL << 0U) | (1ULL << 1U) | (1ULL << 2U);
+        expected_ = acc;
+    }
+
+    void run_batch(std::size_t batch) override {
+        std::uint64_t peak_rss  = baseline_rss_;
+        std::uint64_t after_rss = baseline_rss_;
+
+        if (eng_ == Engine::kDct8Raw) {
+            dct8_heap_config cfg{};
+            cfg.collect_bytes = 2ULL << 20;
+            cfg.barrier_mode  = DCT8_BARRIER_NONE;
+            dct8_heap_t* heap = ::dct8_heap_create(&cfg);
+
+            dct8_type_meta tm{};
+            tm.byte_size           = 0; // Variable-size (Tier-2, Tier-3, and >4MiB kLargeSpan)
+            tm.align               = 16;
+            tm.reclaim_mode        = DCT8_RECLAIM_TRACED;
+            tm.scan_kind           = DCT8_SCAN_POINTER_FREE;
+            const auto h_slab      = ::dct8_register_type(heap, &tm);
+            dct8_thread_hot* const tls = ::dct8_tls_hot();
+
+            std::array<std::uint64_t*, kTier2Count> t2_ptrs{};
+            for (std::size_t b = 0; b < batch; ++b) {
+                const bool          measure = (b + 1U == batch);
+                std::uint64_t       acc     = 0;
+                std::uintptr_t      cont_addr = 0;
+                const std::uint64_t tok     = ::dct8_thread_attach(heap, 0);
+
+                for (std::size_t i = 0; i < kTier2Count; ++i) {
+                    const std::size_t sz = kTier2Sizes[i % kTier2Sizes.size()];
+                    const std::size_t nw = sz / sizeof(std::uint64_t);
+                    auto* p = static_cast<std::uint64_t*>(::dct8_alloc_bytes(tls, h_slab.type_id, sz, 16));
+                    const std::uint64_t v = benchkit::mix64(seed_ + i * 37ULL);
+                    p[0]                  = v;
+                    p[nw / 2U]            = v + 1ULL;
+                    p[nw - 1U]            = v + 2ULL;
+                    t2_ptrs[i]            = p;
+                }
+
+                auto* t3 = static_cast<std::uint64_t*>(
+                    ::dct8_alloc_bytes(tls, h_slab.type_id, kTier3Bytes, 16));
+                for (std::size_t w = 0; w < kTier3Words; w += kPageWords) {
+                    t3[w] = benchkit::mix64(seed_ + 100000ULL + w);
+                }
+
+                auto* lg = static_cast<std::uint64_t*>(
+                    ::dct8_alloc_bytes(tls, h_slab.type_id, kLargeBytes, 16));
+                for (std::size_t w = 0; w < kLargeWords; w += kPageWords) {
+                    lg[w] = benchkit::mix64(seed_ + 500000ULL + w);
+                }
+                lg[kLargeWords - 1U] = benchkit::mix64(seed_ + 999999ULL);
+
+                benchkit::clobber_memory();
+                if (measure) peak_rss = std::max(peak_rss, current_rss_bytes());
+
+                for (std::size_t i = 0; i < kTier2Count; ++i) {
+                    const std::size_t nw = kTier2Sizes[i % kTier2Sizes.size()] / sizeof(std::uint64_t);
+                    acc ^= t2_ptrs[i][0] ^ t2_ptrs[i][nw / 2U] ^ t2_ptrs[i][nw - 1U];
+                }
+                for (std::size_t w = 0; w < kTier3Words; w += kPageWords) acc ^= t3[w];
+                for (std::size_t w = 0; w < kLargeWords; w += kPageWords) acc ^= lg[w];
+                acc ^= lg[kLargeWords - 1U];
+
+                const std::uint64_t q_head = ::dct8_in_managed_pool_hot(tls, lg);
+                const std::uint64_t q_cont = ::dct8_in_managed_pool_hot(tls, lg + kLargeContWordIdx);
+                const std::uint64_t q_t2   = ::dct8_in_managed_pool_hot(tls, t2_ptrs[0]);
+                cont_addr                  = reinterpret_cast<std::uintptr_t>(lg + kLargeContWordIdx);
+
+                t2_ptrs.fill(nullptr);
+                t3 = nullptr;
+                lg = nullptr;
+                ::dct8_thread_detach(tok);
+                ::dct8_heap_collect(heap);
+
+                const std::uint64_t q_after =
+                    ::dct8_in_managed_pool_hot(tls, reinterpret_cast<const void*>(cont_addr));
+                acc ^= (q_head << 0U) | (q_cont << 1U) | (q_t2 << 2U) | (q_after << 3U);
+
+                if (measure) after_rss = current_rss_bytes();
+                last_ = acc;
+                benchkit::do_not_optimize(last_);
+            }
+            ::dct8_heap_destroy(heap);
+        } else if (eng_ == Engine::kDct8Make) {
+            dct8::heap gc({.collect_bytes = 2ULL << 20});
+            for (std::size_t b = 0; b < batch; ++b) {
+                const bool     measure   = (b + 1U == batch);
+                std::uintptr_t cont_addr = 0;
+                std::uint64_t  acc       = gc.run([&](dct8::scope& sc) {
+                    dct8::allocator<std::uint64_t>          alloc(sc);
+                    std::array<std::uint64_t*, kTier2Count> t2_ptrs{};
+                    for (std::size_t i = 0; i < kTier2Count; ++i) {
+                        const std::size_t nw = kTier2Sizes[i % kTier2Sizes.size()] / sizeof(std::uint64_t);
+                        std::uint64_t*    p  = alloc.allocate(nw);
+                        const std::uint64_t v = benchkit::mix64(seed_ + i * 37ULL);
+                        p[0]                  = v;
+                        p[nw / 2U]            = v + 1ULL;
+                        p[nw - 1U]            = v + 2ULL;
+                        t2_ptrs[i]            = p;
+                    }
+                    std::uint64_t* t3 = alloc.allocate(kTier3Words);
+                    for (std::size_t w = 0; w < kTier3Words; w += kPageWords) {
+                        t3[w] = benchkit::mix64(seed_ + 100000ULL + w);
+                    }
+                    std::uint64_t* lg = alloc.allocate(kLargeWords);
+                    for (std::size_t w = 0; w < kLargeWords; w += kPageWords) {
+                        lg[w] = benchkit::mix64(seed_ + 500000ULL + w);
+                    }
+                    lg[kLargeWords - 1U] = benchkit::mix64(seed_ + 999999ULL);
+
+                    benchkit::clobber_memory();
+                    if (measure) peak_rss = std::max(peak_rss, current_rss_bytes());
+
+                    std::uint64_t local = 0;
+                    for (std::size_t i = 0; i < kTier2Count; ++i) {
+                        const std::size_t nw =
+                            kTier2Sizes[i % kTier2Sizes.size()] / sizeof(std::uint64_t);
+                        local ^= t2_ptrs[i][0] ^ t2_ptrs[i][nw / 2U] ^ t2_ptrs[i][nw - 1U];
+                    }
+                    for (std::size_t w = 0; w < kTier3Words; w += kPageWords) local ^= t3[w];
+                    for (std::size_t w = 0; w < kLargeWords; w += kPageWords) local ^= lg[w];
+                    local ^= lg[kLargeWords - 1U];
+
+                    const std::uint64_t q_head = ::dct8_in_managed_pool(lg);
+                    const std::uint64_t q_cont = ::dct8_in_managed_pool(lg + kLargeContWordIdx);
+                    const std::uint64_t q_t2   = ::dct8_in_managed_pool(t2_ptrs[0]);
+                    cont_addr = reinterpret_cast<std::uintptr_t>(lg + kLargeContWordIdx);
+                    local ^= (q_head << 0U) | (q_cont << 1U) | (q_t2 << 2U);
+                    return local;
+                });
+                gc.collect();
+                const std::uint64_t q_after =
+                    ::dct8_in_managed_pool(reinterpret_cast<const void*>(cont_addr));
+                acc ^= (q_after << 3U);
+
+                if (measure) after_rss = current_rss_bytes();
+                last_ = acc;
+                benchkit::do_not_optimize(last_);
+            }
+        } else {
+            const bool                              use_mi = (eng_ == Engine::kMimalloc);
+            std::array<std::uint64_t*, kTier2Count> t2_ptrs{};
+            for (std::size_t b = 0; b < batch; ++b) {
+                const bool    measure = (b + 1U == batch);
+                std::uint64_t acc     = 0;
+
+                for (std::size_t i = 0; i < kTier2Count; ++i) {
+                    const std::size_t sz = kTier2Sizes[i % kTier2Sizes.size()];
+                    const std::size_t nw = sz / sizeof(std::uint64_t);
+                    auto* p = static_cast<std::uint64_t*>(
+                        use_mi ? ((sz <= MI_SMALL_SIZE_MAX) ? ::mi_malloc_small(sz) : ::mi_malloc(sz))
+                               : std::malloc(sz));
+                    const std::uint64_t v = benchkit::mix64(seed_ + i * 37ULL);
+                    p[0]                  = v;
+                    p[nw / 2U]            = v + 1ULL;
+                    p[nw - 1U]            = v + 2ULL;
+                    t2_ptrs[i]            = p;
+                }
+
+                auto* t3 = static_cast<std::uint64_t*>(
+                    use_mi ? ::mi_malloc(kTier3Bytes) : std::malloc(kTier3Bytes));
+                for (std::size_t w = 0; w < kTier3Words; w += kPageWords) {
+                    t3[w] = benchkit::mix64(seed_ + 100000ULL + w);
+                }
+
+                auto* lg = static_cast<std::uint64_t*>(
+                    use_mi ? ::mi_malloc(kLargeBytes) : std::malloc(kLargeBytes));
+                for (std::size_t w = 0; w < kLargeWords; w += kPageWords) {
+                    lg[w] = benchkit::mix64(seed_ + 500000ULL + w);
+                }
+                lg[kLargeWords - 1U] = benchkit::mix64(seed_ + 999999ULL);
+
+                benchkit::clobber_memory();
+                if (measure) peak_rss = std::max(peak_rss, current_rss_bytes());
+
+                for (std::size_t i = 0; i < kTier2Count; ++i) {
+                    const std::size_t nw = kTier2Sizes[i % kTier2Sizes.size()] / sizeof(std::uint64_t);
+                    acc ^= t2_ptrs[i][0] ^ t2_ptrs[i][nw / 2U] ^ t2_ptrs[i][nw - 1U];
+                }
+                for (std::size_t w = 0; w < kTier3Words; w += kPageWords) acc ^= t3[w];
+                for (std::size_t w = 0; w < kLargeWords; w += kPageWords) acc ^= lg[w];
+                acc ^= lg[kLargeWords - 1U];
+                acc ^= (1ULL << 0U) | (1ULL << 1U) | (1ULL << 2U);
+
+                if (use_mi) {
+                    ::mi_free_size(lg, kLargeBytes);
+                    ::mi_free_size(t3, kTier3Bytes);
+                    for (std::size_t i = 0; i < kTier2Count; ++i) {
+                        ::mi_free_size(t2_ptrs[i], kTier2Sizes[i % kTier2Sizes.size()]);
+                    }
+                } else {
+                    std::free(lg);
+                    std::free(t3);
+                    for (std::size_t i = 0; i < kTier2Count; ++i) std::free(t2_ptrs[i]);
+                }
+
+                if (measure) after_rss = current_rss_bytes();
+                last_ = acc;
+                benchkit::do_not_optimize(last_);
+            }
+        }
+
+        peak_rss_bytes_ = static_cast<double>(peak_rss);
+        rss_delta_bytes_ =
+            (after_rss > baseline_rss_) ? static_cast<double>(after_rss - baseline_rss_) : 0.0;
+        last_rss_bytes_ = static_cast<std::int64_t>(after_rss);
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (last_ != expected_) {
+            return {.ok = false, .error = "MediumLargeRss digest mismatch"};
+        }
+        return {
+            .ok        = true,
+            .digest    = benchkit::mix64(last_),
+            .aux       = {{"rss_delta_bytes", rss_delta_bytes_}, {"peak_rss_bytes", peak_rss_bytes_}},
+            .rss_bytes = last_rss_bytes_,
+        };
+    }
+
+private:
+    static std::uint64_t process_baseline_rss() noexcept {
+        static const std::uint64_t kBaseline = current_rss_bytes();
+        return kBaseline;
+    }
+
+    Engine        eng_;
+    std::uint64_t seed_;
+    std::uint64_t baseline_rss_    = 0;
+    std::uint64_t expected_        = 0;
+    std::uint64_t last_            = 0;
+    double        rss_delta_bytes_ = 0.0;
+    double        peak_rss_bytes_  = 0.0;
+    std::int64_t  last_rss_bytes_  = -1;
+};
+
+#endif // DCT8_BENCH_V1
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1336,6 +2720,52 @@ int main(int argc, char** argv) {
             return std::make_unique<RealtimeIsolationKernel>(parse_engine(col), seed);
         },
     });
+#if DCT8_BENCH_V1
+    reg.add_case({
+        .id         = "jit_manual_hotbin/hotbin_96b_manual@serial",
+        .operation  = "jit_manual_hotbin",
+        .axes       = {{"profile", "hotbin_96b_manual"}},
+        .work_units = JitManualHotbinSerialKernel::kWorkUnits,
+        .unit       = "items",
+        .columns    = serial_cols,
+        .prepare    = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<JitManualHotbinSerialKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id         = "jit_manual_hotbin/hotbin_xthread_manual_free@t4",
+        .operation  = "jit_manual_hotbin",
+        .axes       = {{"profile", "hotbin_xthread_manual_free"}},
+        .work_units = JitManualXThreadKernel::kWorkUnits,
+        .unit       = "items",
+        .columns    = t4_cols,
+        .prepare    = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<JitManualXThreadKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id         = "jit_card_barrier/card_tagged_lazy_fin@serial",
+        .operation  = "jit_card_barrier",
+        .axes       = {{"profile", "card_tagged_lazy_fin"}},
+        .work_units = 1,
+        .unit       = "calls",
+        .columns    = serial_cols,
+        .prepare    = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<JitCardBarrierKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id         = "medium_large_rss/tier2_large_madvise@serial",
+        .operation  = "medium_large_rss",
+        .axes       = {{"profile", "tier2_large_madvise"}},
+        .work_units = 1,
+        .unit       = "calls",
+        .columns    = serial_cols,
+        .prepare    = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<MediumLargeRssKernel>(parse_engine(col), seed);
+        },
+    });
+#endif
 
     return reg.run_cli(argc, argv);
 }
