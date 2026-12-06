@@ -422,10 +422,10 @@ consteval bool is_exact_word_aligned_aggregate() {
         } else {
             return decltype([](T* p) {
                 return visit_aggregate_n<N>(*p, [](auto&... fs) {
-                    constexpr bool all_ok = (field_supports_consteval_mask<decltype(fs)>() && ...);
-                    constexpr std::size_t sum_sz =
+                    constexpr bool ALL_OK = (field_supports_consteval_mask<decltype(fs)>() && ...);
+                    constexpr std::size_t SUM_SZ =
                         (sizeof(std::remove_cvref_t<decltype(fs)>) + ...);
-                    return std::bool_constant<all_ok && (sum_sz == sizeof(T))>{};
+                    return std::bool_constant<ALL_OK && (SUM_SZ == sizeof(T))>{};
                 });
             }(nullptr))::value;
         }
@@ -433,7 +433,7 @@ consteval bool is_exact_word_aligned_aggregate() {
 }
 
 template <typename T>
-inline constexpr bool kHasConstevalPtrMask =
+inline constexpr bool HAS_CONSTEVAL_PTR_MASK =
     !type_has_any_ptr<T>() || (sizeof(T) > 512U) || std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>
     || is_exact_word_aligned_aggregate<T>();
 
@@ -446,19 +446,19 @@ consteval std::uint64_t consteval_fields_mask() noexcept {
     std::size_t   w0   = 0U;
     auto          step = [&]<typename F>() {
         using U = std::remove_cvref_t<F>;
-        constexpr std::size_t wn = sizeof(U) / sizeof(void*);
+        constexpr std::size_t WORD_COUNT = sizeof(U) / sizeof(void*);
         if constexpr (type_has_any_ptr<U>()) {
             if constexpr (std::is_pointer_v<U> || is_gc_v<U> || is_vec_v<U>) {
                 if (w0 < 64U) mask |= (1ULL << w0);
             } else if constexpr (!std::is_array_v<U> && is_exact_word_aligned_aggregate<U>()) {
                 if (w0 < 64U) mask |= (consteval_type_ptr_mask<U>() << w0);
             } else {
-                for (std::size_t k = 0; k < wn && (w0 + k) < 64U; ++k) {
+                for (std::size_t k = 0; k < WORD_COUNT && (w0 + k) < 64U; ++k) {
                     mask |= (1ULL << (w0 + k));
                 }
             }
         }
-        w0 += wn;
+        w0 += WORD_COUNT;
     };
     (step.template operator()<Fs>(), ...);
     return mask;
@@ -486,12 +486,12 @@ consteval std::uint64_t consteval_type_ptr_mask() noexcept {
 
 template <typename T>
 inline const std::uint64_t kTypePtrMask =
-    kHasConstevalPtrMask<T> ? consteval_type_ptr_mask<T>()
-                            : (type_has_any_ptr<T>() ? compute_type_ptr_mask<T>() : 0ULL);
+    HAS_CONSTEVAL_PTR_MASK<T> ? consteval_type_ptr_mask<T>()
+                              : (type_has_any_ptr<T>() ? compute_type_ptr_mask<T>() : 0ULL);
 
 template <typename T>
 [[gnu::always_inline]] inline std::uint64_t get_type_ptr_mask() noexcept {
-    if constexpr (kHasConstevalPtrMask<T>) {
+    if constexpr (HAS_CONSTEVAL_PTR_MASK<T>) {
         return consteval_type_ptr_mask<T>();
     } else {
         return kTypePtrMask<T>;
