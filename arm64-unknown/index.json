@@ -1,0 +1,86 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "dct8",
+    "title": "DCT8",
+    "repo": "Yikai-Liao/dct8",
+    "primary": "dct8"
+  },
+  "uarch": "arm64-unknown",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "lexical_arena/lifo_frame_64b@serial",
+      "operation": "lexical_arena",
+      "axes": {
+        "profile": "lifo_frame_64b"
+      }
+    },
+    {
+      "id": "ephemeral_ast/zero_escape@serial",
+      "operation": "ephemeral_ast",
+      "axes": {
+        "profile": "zero_escape"
+      }
+    },
+    {
+      "id": "ephemeral_ast/zero_escape@t4",
+      "operation": "ephemeral_ast",
+      "axes": {
+        "profile": "zero_escape"
+      }
+    },
+    {
+      "id": "gcbench/generational_trees@serial",
+      "operation": "gcbench",
+      "axes": {
+        "profile": "generational_trees"
+      }
+    },
+    {
+      "id": "gcbench/generational_trees@t4",
+      "operation": "gcbench",
+      "axes": {
+        "profile": "generational_trees"
+      }
+    },
+    {
+      "id": "write_barrier/old_to_young_ring@serial",
+      "operation": "write_barrier",
+      "axes": {
+        "profile": "old_to_young_ring"
+      }
+    },
+    {
+      "id": "sliding_window/cyclic_lru_dag@t4",
+      "operation": "sliding_window",
+      "axes": {
+        "profile": "cyclic_lru_dag"
+      }
+    },
+    {
+      "id": "hetero_noscan/mixed_embed_raii@t4",
+      "operation": "hetero_noscan",
+      "axes": {
+        "profile": "mixed_embed_raii"
+      }
+    },
+    {
+      "id": "xthread_pipe/producer_consumer@t4",
+      "operation": "xthread_pipe",
+      "axes": {
+        "profile": "producer_consumer"
+      }
+    },
+    {
+      "id": "realtime_isolation/tail_pause@t4",
+      "operation": "realtime_isolation",
+      "axes": {
+        "profile": "tail_pause"
+      }
+    }
+  ],
+  "updated_at": "2026-12-06T14:26:17.477Z"
+}
