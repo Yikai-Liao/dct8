@@ -37,6 +37,25 @@ Keep raw outputs in `target/` or `bench/results/` (both gitignored); never commi
 2. **Full-strength peer anchor:** `mimalloc` links upstream `microsoft/mimalloc` (`v3.7.1` by default) compiled with `-O3`, native microarchitecture flags, and LTO, calling `mi_malloc_small` + sized `mi_free_size` (and `mi_stl_allocator` for `shared_ptr` DAGs).
 3. **Trusted-file separation:** optimization PRs must not modify `policy.toml`, `bench/catalog.toml`, `bench/plans/*`, `conformance/**`, or `.github/workflows/*`.
 
+## Local-only extended peer comparison matrix
+
+Hosted CI/CD (`pr-benchmarks` and `main-benchmarks`) runs only the lightweight, deterministic peer set (`dct8`, `dct8-make`, `mimalloc`, and `sys-malloc`). The extended allocator and GC peers below are strictly **local-only** for milestone evaluations and are **never run in CI/CD**; raw measurements stay outside Git.
+
+| Peer | Category | Execution scope | What it tests against DCT8 |
+|---|---|---|---|
+| `microsoft/mimalloc` (`v3.7.1`) | Manual / slab C allocator | CI + Local | Primary full-strength baseline anchor (`mi_malloc_small`, sized `mi_free_size`, `mi_stl_allocator` for cyclic `shared_ptr` DAGs) |
+| `jemalloc` | Production C/C++ general allocator | **Local-only** | Multi-threaded arena contention, cross-thread producer-consumer handoff (`xthread_pipe`), heterogeneous size-class scaling, and steady-state RSS |
+| Boehm `bdwgc` | Conservative C/C++ tracing GC | **Local-only** | Pause latency, Highway SIMD mark/sweep throughput, and memory retention vs classic conservative C/C++ GC (`gcbench`, `ephemeral_ast`, `realtime_isolation`) |
+| Go 1.27 Green Tea GC | Modern SIMD / span-aware tracing GC | **Local-only** | Throughput, pause tail latency, and span-oriented marking efficiency on allocation-heavy tree/graph regimes |
+
+## Honest Wave-1 Cloud baseline caveats (Wave-2 targets)
+
+Wave-1 (`8ba5448`, DCT8 1.0 compiled core) improved all 10 scenarios over pre-Wave-1 `main` on Cloud `ubuntu-24.04-arm` (`main-benchmarks` run `47670086332`), while leaving three concrete shortfalls tracked as Wave-2 optimization targets:
+
+1. **`hetero_noscan/mixed_embed_raii@t4` trails `sys-malloc`:** DCT8 beats `mimalloc` (`149.6 us` raw / `148.8 us` `make<T>` vs `188.7 us`, `1.26x`), but loses to system `malloc`/`free` (`111.4 us`, `0.74x`; also reproduced locally on macOS ARM64 at `44.8`/`35.0 us` vs `27.5 us`). Wave-2 target: isolate and reduce heterogeneous `NOSCAN` + RAII finalizer dispatch overhead.
+2. **`write_barrier/old_to_young_ring@serial` (`make<T>`) slightly trails `mimalloc`:** Raw DCT8 matches `mimalloc` (`76.09 us` vs `78.63 us`, `1.03x`), while `dct8-make` (`81.86 us`, `0.96x`) is ~4% slower. Wave-2 target: tighten `make<T>` allocation and generational write-watch barrier overhead.
+3. **`realtime_isolation/tail_pause@t4` worst-case `rt_max_us` spike:** Throughput (`170.8`/`166.0 us` vs `454.3 us` `mimalloc`, `2.28x`–`2.55x`) and `rt_p99_us` (`0.05 us` vs `0.04 us` `mimalloc`) are strong, but Cloud worst-case `rt_max_us` spiked to `45.37 us` (raw) and `77.09 us` (`make<T>`) versus `6.19 us` (`mimalloc`) and `9.01 us` (`sys-malloc`). Wave-2 target: audit unmanaged RT thread scheduling, page-fault, and signal-jitter outliers alongside cold-start 4 MiB chunk first-touch overhead observed in un-warmed single-shot runs.
+
 ## Core engine code size
 
-`bun run --silent tools code HEAD --text` reports AST Production SLOC for `[code.languages.cpp]` defined in [`policy.toml`](../../policy.toml): handwritten headers under `cpp/include/dct8/**/*.hpp` split into `lexical_arena` (`cpp/include/dct8/lexical_arena.hpp`) and `tracing_gc` (`cpp/include/dct8/dct8.hpp`). Compatibility headers under `cpp/include/pulse/`, tests, and benchmark workers are excluded from Core Engine SLOC.
+`bun run --silent tools code HEAD --text` reports AST Production SLOC for `[code.languages.cpp]` defined in [`policy.toml`](../../policy.toml): handwritten headers and compiled sources under `cpp/include/dct8/**/*.{h,hpp}` and `cpp/src/**/*.{hpp,cpp}` split into `lexical_arena`, `tracing_gc`, and `interpose`. Tests and benchmark workers are excluded from Core Engine SLOC.
