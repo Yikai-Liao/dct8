@@ -9,8 +9,8 @@ on:
 
 permissions:
   contents: write
+  checks: write
   pull-requests: write
-  issues: write
 
 jobs:
   governance:
@@ -45,6 +45,19 @@ jobs:
           cmake --build build -j 4
           ctest --test-dir build --output-on-failure -V
           ./build/dct8_bench_worker
+
+  ci-ok:
+    if: always()
+    needs: [governance, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required CI lanes succeeded
+        env:
+          GOV_RESULT: ${{ needs.governance.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "governance=$GOV_RESULT test=$TEST_RESULT"
+          test "$GOV_RESULT" = "success" && test "$TEST_RESULT" = "success"
 
   pr-benchmarks:
     if: github.event_name == 'pull_request'
