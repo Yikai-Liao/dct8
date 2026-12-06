@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -96,13 +97,12 @@ std::int64_t walk_tree(const TreeNode* n) noexcept {
     return n->item + walk_tree(n->left) - walk_tree(n->right);
 }
 
-// Pure mathematical oracle without heap allocation: exact recurrence of walk_tree(build_*(d, x)).
 std::int64_t oracle_tree(int depth, std::int64_t item) noexcept {
     if (depth == 0) return item;
     return item + oracle_tree(depth - 1, item * 2 - 1) - oracle_tree(depth - 1, item * 2);
 }
 
-// 1. 4 GiB Virtual-Cage Lexical Arena Burst vs mimalloc & malloc
+// 1. 4 GiB Virtual-Cage Lexical Arena LIFO Frame Burst
 class LexicalArenaKernel final : public benchkit::Kernel {
 public:
     static constexpr std::size_t kFrames = 64;
@@ -113,8 +113,7 @@ public:
         std::uint64_t acc = 0;
         for (std::size_t f = 0; f < kFrames; ++f) {
             for (std::size_t i = 0; i < kSlotsPerFrame; ++i) {
-                const std::uint64_t v = benchkit::mix64(seed_ + f * 131ULL + i);
-                acc ^= v;
+                acc ^= benchkit::mix64(seed_ + f * 131ULL + i);
             }
             acc ^= 1ULL;
         }
@@ -134,9 +133,7 @@ public:
                         ptrs[i] = p;
                     }
                     benchkit::clobber_memory();
-                    for (std::size_t i = 0; i < kSlotsPerFrame; ++i) {
-                        acc ^= ptrs[i][0];
-                    }
+                    for (std::size_t i = 0; i < kSlotsPerFrame; ++i) acc ^= ptrs[i][0];
                     acc ^= static_cast<std::uint64_t>(dct8::lexical_arena::in_cage(ptrs[0]));
                     dct8::lexical_arena::leave(mark);
                 } else if (eng_ == Engine::kMimalloc) {
@@ -171,9 +168,7 @@ public:
     }
 
     benchkit::VerifyResult verify(std::size_t) override {
-        if (last_ != expected_) {
-            return {.ok = false, .error = "LexicalArena digest mismatch"};
-        }
+        if (last_ != expected_) return {.ok = false, .error = "LexicalArena digest mismatch"};
         return {.ok = true, .digest = benchkit::mix64(last_)};
     }
 
@@ -184,10 +179,10 @@ private:
     std::uint64_t last_ = 0;
 };
 
-// 2. Ephemeral Request AST (W1: serial & 4-thread parallel)
+// 2. Ephemeral Request AST (0% survival, serial & 4T)
 class EphemeralAstKernel final : public benchkit::Kernel {
 public:
-    static constexpr int kDepth = 9; // 1023 nodes per tree
+    static constexpr int kDepth = 9;
     static constexpr int kTreesPerWorker = 8;
     static constexpr std::uint64_t kNodesPerTree = (1ULL << (kDepth + 1)) - 1ULL;
 
@@ -212,7 +207,7 @@ public:
         if (workers_ == 1) {
             dct8::space local_gc({.arena_bytes = 64ULL << 20});
             for (std::size_t b = 0; b < batch; ++b) {
-                last_ = run_worker_slice(0, local_gc);
+                last_ = run_slice(0, local_gc);
                 benchkit::do_not_optimize(last_);
             }
             return;
@@ -224,7 +219,7 @@ public:
             for (int w = 0; w < workers_; ++w) {
                 ts.emplace_back([&, w] {
                     dct8::space local_gc({.arena_bytes = 64ULL << 20});
-                    total.fetch_add(run_worker_slice(w, local_gc), std::memory_order_relaxed);
+                    total.fetch_add(run_slice(w, local_gc), std::memory_order_relaxed);
                 });
             }
             for (auto& t : ts) t.join();
@@ -234,31 +229,27 @@ public:
     }
 
     benchkit::VerifyResult verify(std::size_t) override {
-        if (last_ != expected_) {
-            return {.ok = false, .error = "EphemeralAst tree checksum mismatch"};
-        }
+        if (last_ != expected_) return {.ok = false, .error = "EphemeralAst mismatch"};
         return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
     }
 
 private:
-    std::int64_t run_worker_slice(int w, dct8::space& local_gc) const {
+    std::int64_t run_slice(int w, dct8::space& local_gc) const {
         std::int64_t sum = 0;
         for (int r = 0; r < kTreesPerWorker; ++r) {
-            const std::int64_t root_val = base_seed_ + w * 31 + r;
+            const std::int64_t rv = base_seed_ + w * 31 + r;
             if (eng_ == Engine::kDct8Raw) {
                 dct8::guard _(local_gc);
-                TreeNode* root = build_raw(kDepth, root_val);
-                sum += walk_tree(root);
+                sum += walk_tree(build_raw(kDepth, rv));
             } else if (eng_ == Engine::kDct8Make) {
                 dct8::guard _(local_gc);
-                TreeNode* root = build_make(kDepth, root_val);
-                sum += walk_tree(root);
+                sum += walk_tree(build_make(kDepth, rv));
             } else if (eng_ == Engine::kMimalloc) {
-                TreeNode* root = build_mi(kDepth, root_val);
+                TreeNode* root = build_mi(kDepth, rv);
                 sum += walk_tree(root);
                 free_mi(root);
             } else {
-                TreeNode* root = build_sys(kDepth, root_val);
+                TreeNode* root = build_sys(kDepth, rv);
                 sum += walk_tree(root);
                 free_sys(root);
             }
@@ -273,92 +264,621 @@ private:
     std::int64_t last_ = 0;
 };
 
-// 3. Generational BinaryTrees (W2: persistent long-lived tree + nursery churn)
-class BinaryTreesKernel final : public benchkit::Kernel {
+// 3. Boehm GCBench / CLBG BinaryTrees (stretch + resident + tiered depths 4, 6, 8)
+class GCBenchTreesKernel final : public benchkit::Kernel {
 public:
+    static constexpr int kStretchDepth = 11;
     static constexpr int kLongDepth = 10;
-    static constexpr int kChurnDepth = 8;
-    static constexpr int kChurnPairs = 12;
-    static constexpr std::uint64_t kWorkUnits =
-        ((1ULL << (kLongDepth + 1)) - 1ULL) +
-        2ULL * kChurnPairs * ((1ULL << (kChurnDepth + 1)) - 1ULL);
 
-    BinaryTreesKernel(Engine eng, std::uint64_t seed)
+    static std::uint64_t single_worker_units() {
+        std::uint64_t u = ((1ULL << (kStretchDepth + 1)) - 1ULL) + ((1ULL << (kLongDepth + 1)) - 1ULL);
+        for (int d = 4; d <= 8; d += 2) {
+            const int iters = 1 << (10 - d);
+            u += 2ULL * static_cast<std::uint64_t>(iters) * ((1ULL << (d + 1)) - 1ULL);
+        }
+        return u;
+    }
+
+    GCBenchTreesKernel(Engine eng, int workers, std::uint64_t seed)
         : eng_(eng),
-          base_seed_(static_cast<std::int64_t>((seed % 8191ULL) + 3ULL)),
-          gc_({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20}) {
-        std::int64_t exp = oracle_tree(kLongDepth, base_seed_);
-        for (int i = 1; i <= kChurnPairs; ++i) {
-            exp += oracle_tree(kChurnDepth, base_seed_ + i) +
-                   oracle_tree(kChurnDepth, -(base_seed_ + i));
+          workers_(workers),
+          base_seed_(static_cast<std::int64_t>((seed % 8191ULL) + 3ULL)) {
+        std::int64_t exp = 0;
+        for (int w = 0; w < workers_; ++w) {
+            const std::int64_t s = base_seed_ + w * 19;
+            exp += oracle_tree(kStretchDepth, s) + oracle_tree(kLongDepth, s + 1);
+            for (int d = 4; d <= 8; d += 2) {
+                const int iters = 1 << (10 - d);
+                for (int i = 1; i <= iters; ++i) {
+                    exp += oracle_tree(d, s + i) + oracle_tree(d, -(s + i));
+                }
+            }
         }
         expected_ = exp;
     }
 
     void run_batch(std::size_t batch) override {
-        for (std::size_t b = 0; b < batch; ++b) {
-            std::int64_t acc = 0;
-            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
-                dct8::var<TreeNode> long_lived(gc_);
-                {
-                    dct8::guard _(gc_);
-                    long_lived = (eng_ == Engine::kDct8Make) ? build_make(kLongDepth, base_seed_)
-                                                             : build_raw(kLongDepth, base_seed_);
-                    for (int i = 1; i <= kChurnPairs; ++i) {
-                        TreeNode* pos = (eng_ == Engine::kDct8Make)
-                                            ? build_make(kChurnDepth, base_seed_ + i)
-                                            : build_raw(kChurnDepth, base_seed_ + i);
-                        TreeNode* neg = (eng_ == Engine::kDct8Make)
-                                            ? build_make(kChurnDepth, -(base_seed_ + i))
-                                            : build_raw(kChurnDepth, -(base_seed_ + i));
-                        acc += walk_tree(pos) + walk_tree(neg);
-                    }
-                    acc += walk_tree(long_lived);
-                }
-            } else if (eng_ == Engine::kMimalloc) {
-                TreeNode* long_lived = build_mi(kLongDepth, base_seed_);
-                for (int i = 1; i <= kChurnPairs; ++i) {
-                    TreeNode* pos = build_mi(kChurnDepth, base_seed_ + i);
-                    TreeNode* neg = build_mi(kChurnDepth, -(base_seed_ + i));
-                    acc += walk_tree(pos) + walk_tree(neg);
-                    free_mi(pos);
-                    free_mi(neg);
-                }
-                acc += walk_tree(long_lived);
-                free_mi(long_lived);
-            } else {
-                TreeNode* long_lived = build_sys(kLongDepth, base_seed_);
-                for (int i = 1; i <= kChurnPairs; ++i) {
-                    TreeNode* pos = build_sys(kChurnDepth, base_seed_ + i);
-                    TreeNode* neg = build_sys(kChurnDepth, -(base_seed_ + i));
-                    acc += walk_tree(pos) + walk_tree(neg);
-                    free_sys(pos);
-                    free_sys(neg);
-                }
-                acc += walk_tree(long_lived);
-                free_sys(long_lived);
+        if (workers_ == 1) {
+            dct8::space gc({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20});
+            for (std::size_t b = 0; b < batch; ++b) {
+                last_ = run_one(0, gc);
+                benchkit::do_not_optimize(last_);
             }
-            last_ = acc;
+            return;
+        }
+        for (std::size_t b = 0; b < batch; ++b) {
+            dct8::space shared_gc({.arena_bytes = 256ULL << 20, .collect_bytes = 6ULL << 20});
+            std::atomic<std::int64_t> total{0};
+            std::vector<std::thread> ts;
+            ts.reserve(static_cast<std::size_t>(workers_));
+            for (int w = 0; w < workers_; ++w) {
+                ts.emplace_back([&, w] {
+                    total.fetch_add(run_one(w, shared_gc), std::memory_order_relaxed);
+                });
+            }
+            for (auto& t : ts) t.join();
+            last_ = total.load(std::memory_order_relaxed);
             benchkit::do_not_optimize(last_);
         }
     }
 
     benchkit::VerifyResult verify(std::size_t) override {
-        if (last_ != expected_) {
-            return {.ok = false, .error = "BinaryTrees live/churn checksum mismatch"};
+        if (last_ != expected_) return {.ok = false, .error = "GCBench checksum mismatch"};
+        return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
+    }
+
+private:
+    std::int64_t run_one(int w, dct8::space& gc) const {
+        const std::int64_t s = base_seed_ + w * 19;
+        std::int64_t acc = 0;
+        if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+            dct8::var<TreeNode> resident(gc);
+            {
+                dct8::guard _(gc);
+                TreeNode* stretch = (eng_ == Engine::kDct8Make) ? build_make(kStretchDepth, s)
+                                                                : build_raw(kStretchDepth, s);
+                acc += walk_tree(stretch);
+                resident = (eng_ == Engine::kDct8Make) ? build_make(kLongDepth, s + 1)
+                                                       : build_raw(kLongDepth, s + 1);
+                for (int d = 4; d <= 8; d += 2) {
+                    const int iters = 1 << (10 - d);
+                    for (int i = 1; i <= iters; ++i) {
+                        TreeNode* a = (eng_ == Engine::kDct8Make) ? build_make(d, s + i)
+                                                                  : build_raw(d, s + i);
+                        TreeNode* b = (eng_ == Engine::kDct8Make) ? build_make(d, -(s + i))
+                                                                  : build_raw(d, -(s + i));
+                        acc += walk_tree(a) + walk_tree(b);
+                    }
+                }
+                acc += walk_tree(resident);
+            }
+        } else if (eng_ == Engine::kMimalloc) {
+            TreeNode* stretch = build_mi(kStretchDepth, s);
+            acc += walk_tree(stretch);
+            free_mi(stretch);
+            TreeNode* resident = build_mi(kLongDepth, s + 1);
+            for (int d = 4; d <= 8; d += 2) {
+                const int iters = 1 << (10 - d);
+                for (int i = 1; i <= iters; ++i) {
+                    TreeNode* a = build_mi(d, s + i);
+                    TreeNode* b = build_mi(d, -(s + i));
+                    acc += walk_tree(a) + walk_tree(b);
+                    free_mi(a);
+                    free_mi(b);
+                }
+            }
+            acc += walk_tree(resident);
+            free_mi(resident);
+        } else {
+            TreeNode* stretch = build_sys(kStretchDepth, s);
+            acc += walk_tree(stretch);
+            free_sys(stretch);
+            TreeNode* resident = build_sys(kLongDepth, s + 1);
+            for (int d = 4; d <= 8; d += 2) {
+                const int iters = 1 << (10 - d);
+                for (int i = 1; i <= iters; ++i) {
+                    TreeNode* a = build_sys(d, s + i);
+                    TreeNode* b = build_sys(d, -(s + i));
+                    acc += walk_tree(a) + walk_tree(b);
+                    free_sys(a);
+                    free_sys(b);
+                }
+            }
+            acc += walk_tree(resident);
+            free_sys(resident);
         }
+        return acc;
+    }
+
+    Engine eng_;
+    int workers_;
+    std::int64_t base_seed_;
+    std::int64_t expected_ = 0;
+    std::int64_t last_ = 0;
+};
+
+// 4. Old-to-Young Write-Watch Barrier Stress (mature ring continuously mutated with young trees)
+struct RingContainer {
+    TreeNode* slots[64]{};
+};
+
+class WriteBarrierKernel final : public benchkit::Kernel {
+public:
+    static constexpr int kMutations = 384;
+    static constexpr int kSubDepth = 4; // 31 nodes per mutation
+    static constexpr std::uint64_t kWorkUnits = 64ULL + kMutations * ((1ULL << (kSubDepth + 1)) - 1ULL);
+
+    WriteBarrierKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 4093ULL) + 11ULL)) {
+        std::int64_t final_vals[64];
+        for (int i = 0; i < 64; ++i) final_vals[i] = oracle_tree(2, base_seed_ + i);
+        for (int m = 0; m < kMutations; ++m) {
+            final_vals[m & 63] = oracle_tree(kSubDepth, base_seed_ + 100 + m);
+        }
+        std::int64_t sum = 0;
+        for (int i = 0; i < 64; ++i) sum += final_vals[i];
+        expected_ = sum;
+    }
+
+    void run_batch(std::size_t batch) override {
+        for (std::size_t b = 0; b < batch; ++b) {
+            std::int64_t sum = 0;
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                dct8::space gc({.arena_bytes = 64ULL << 20, .collect_bytes = 256ULL << 10, .eden_bytes = 128ULL << 10});
+                dct8::var<RingContainer> ring(gc);
+                {
+                    dct8::guard _(gc);
+                    ring = (eng_ == Engine::kDct8Make) ? dct8::make<RingContainer>() : new RingContainer{};
+                    for (int i = 0; i < 64; ++i) {
+                        ring->slots[i] = (eng_ == Engine::kDct8Make) ? build_make(2, base_seed_ + i)
+                                                                     : build_raw(2, base_seed_ + i);
+                    }
+                }
+                gc.collect(); // Promote RingContainer into Mature write-watched generation!
+                {
+                    dct8::guard _(gc);
+                    for (int m = 0; m < kMutations; ++m) {
+                        ring->slots[m & 63] = (eng_ == Engine::kDct8Make)
+                                                  ? build_make(kSubDepth, base_seed_ + 100 + m)
+                                                  : build_raw(kSubDepth, base_seed_ + 100 + m);
+                    }
+                    for (int i = 0; i < 64; ++i) sum += walk_tree(ring->slots[i]);
+                }
+            } else if (eng_ == Engine::kMimalloc) {
+                auto* ring = static_cast<RingContainer*>(mi_fast_alloc<sizeof(RingContainer)>());
+                ::new (ring) RingContainer{};
+                for (int i = 0; i < 64; ++i) ring->slots[i] = build_mi(2, base_seed_ + i);
+                for (int m = 0; m < kMutations; ++m) {
+                    free_mi(ring->slots[m & 63]);
+                    ring->slots[m & 63] = build_mi(kSubDepth, base_seed_ + 100 + m);
+                }
+                for (int i = 0; i < 64; ++i) {
+                    sum += walk_tree(ring->slots[i]);
+                    free_mi(ring->slots[i]);
+                }
+                mi_fast_free<sizeof(RingContainer)>(ring);
+            } else {
+                auto* ring = static_cast<RingContainer*>(std::malloc(sizeof(RingContainer)));
+                ::new (ring) RingContainer{};
+                for (int i = 0; i < 64; ++i) ring->slots[i] = build_sys(2, base_seed_ + i);
+                for (int m = 0; m < kMutations; ++m) {
+                    free_sys(ring->slots[m & 63]);
+                    ring->slots[m & 63] = build_sys(kSubDepth, base_seed_ + 100 + m);
+                }
+                for (int i = 0; i < 64; ++i) {
+                    sum += walk_tree(ring->slots[i]);
+                    free_sys(ring->slots[i]);
+                }
+                std::free(ring);
+            }
+            last_ = sum;
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (last_ != expected_) return {.ok = false, .error = "WriteBarrier mature->young mismatch"};
         return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
     }
 
 private:
     Engine eng_;
     std::int64_t base_seed_;
-    dct8::space gc_;
     std::int64_t expected_ = 0;
     std::int64_t last_ = 0;
 };
 
-// 4. Hard Real-Time Thread Isolation (W7: 3 GC churn threads + 1 unmanaged RT thread)
+// 5. Sliding-Window Cyclic Ring + Multi-Parent Diamond DAG (4 threads)
+struct DagNode {
+    std::int64_t val;
+    DagNode* p0;
+    DagNode* p1;
+    DagNode* self_cycle;
+};
+static_assert(sizeof(DagNode) == 32);
+
+struct SharedDagNode {
+    std::int64_t val;
+    std::shared_ptr<SharedDagNode> p0;
+    std::shared_ptr<SharedDagNode> p1;
+};
+
+class SlidingWindowDagKernel final : public benchkit::Kernel {
+public:
+    static constexpr int kWorkers = 4;
+    static constexpr int kWindow = 256;
+    static constexpr int kSteps = 1024;
+    static constexpr std::uint64_t kWorkUnits = kWorkers * kSteps * 3ULL;
+
+    SlidingWindowDagKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 2039ULL) + 7ULL)) {
+        std::int64_t exp = 0;
+        for (int w = 0; w < kWorkers; ++w) {
+            std::int64_t ring_vals[kWindow]{};
+            for (int s = 0; s < kSteps; ++s) {
+                const std::int64_t base = base_seed_ + w * 97 + s;
+                // Diamond: root -> (left, right) -> leaf(base)
+                ring_vals[s & (kWindow - 1)] = (base + 3) + (base + 1 + base) + (base + 2 + base);
+            }
+            for (int i = 0; i < kWindow; ++i) exp += ring_vals[i];
+        }
+        expected_ = exp;
+    }
+
+    void run_batch(std::size_t batch) override {
+        for (std::size_t b = 0; b < batch; ++b) {
+            dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20});
+            std::atomic<std::int64_t> total{0};
+            std::vector<std::thread> ts;
+            ts.reserve(kWorkers);
+            for (int w = 0; w < kWorkers; ++w) {
+                ts.emplace_back([&, w] {
+                    std::int64_t local_sum = 0;
+                    if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                        dct8::guard _(shared_gc);
+                        std::vector<DagNode*> window(kWindow, nullptr);
+                        for (int s = 0; s < kSteps; ++s) {
+                            const std::int64_t base = base_seed_ + w * 97 + s;
+                            DagNode* leaf = (eng_ == Engine::kDct8Make)
+                                                ? dct8::make<DagNode>(base, nullptr, nullptr, nullptr)
+                                                : new DagNode{base, nullptr, nullptr, nullptr};
+                            DagNode* l = (eng_ == Engine::kDct8Make)
+                                             ? dct8::make<DagNode>(base + 1, leaf, nullptr, nullptr)
+                                             : new DagNode{base + 1, leaf, nullptr, nullptr};
+                            DagNode* r = (eng_ == Engine::kDct8Make)
+                                             ? dct8::make<DagNode>(base + 2, leaf, nullptr, nullptr)
+                                             : new DagNode{base + 2, leaf, nullptr, nullptr};
+                            DagNode* top = (eng_ == Engine::kDct8Make)
+                                               ? dct8::make<DagNode>(base + 3, l, r, nullptr)
+                                               : new DagNode{base + 3, l, r, nullptr};
+                            top->self_cycle = top; // Cyclic self-edge reclaimed automatically!
+                            window[s & (kWindow - 1)] = top;
+                        }
+                        for (DagNode* d : window) {
+                            local_sum += d->val + (d->p0->val + d->p0->p0->val) + (d->p1->val + d->p1->p0->val);
+                        }
+                    } else if (eng_ == Engine::kMimalloc) {
+                        mi_stl_allocator<SharedDagNode> alloc;
+                        std::vector<std::shared_ptr<SharedDagNode>> window(kWindow);
+                        for (int s = 0; s < kSteps; ++s) {
+                            const std::int64_t base = base_seed_ + w * 97 + s;
+                            auto leaf = std::allocate_shared<SharedDagNode>(alloc, SharedDagNode{base, nullptr, nullptr});
+                            auto l = std::allocate_shared<SharedDagNode>(alloc, SharedDagNode{base + 1, leaf, nullptr});
+                            auto r = std::allocate_shared<SharedDagNode>(alloc, SharedDagNode{base + 2, leaf, nullptr});
+                            window[s & (kWindow - 1)] = std::allocate_shared<SharedDagNode>(alloc, SharedDagNode{base + 3, l, r});
+                        }
+                        for (const auto& d : window) {
+                            local_sum += d->val + (d->p0->val + d->p0->p0->val) + (d->p1->val + d->p1->p0->val);
+                        }
+                    } else {
+                        std::vector<std::shared_ptr<SharedDagNode>> window(kWindow);
+                        for (int s = 0; s < kSteps; ++s) {
+                            const std::int64_t base = base_seed_ + w * 97 + s;
+                            auto leaf = std::make_shared<SharedDagNode>(SharedDagNode{base, nullptr, nullptr});
+                            auto l = std::make_shared<SharedDagNode>(SharedDagNode{base + 1, leaf, nullptr});
+                            auto r = std::make_shared<SharedDagNode>(SharedDagNode{base + 2, leaf, nullptr});
+                            window[s & (kWindow - 1)] = std::make_shared<SharedDagNode>(SharedDagNode{base + 3, l, r});
+                        }
+                        for (const auto& d : window) {
+                            local_sum += d->val + (d->p0->val + d->p0->p0->val) + (d->p1->val + d->p1->p0->val);
+                        }
+                    }
+                    total.fetch_add(local_sum, std::memory_order_relaxed);
+                });
+            }
+            for (auto& t : ts) t.join();
+            last_ = total.load(std::memory_order_relaxed);
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (last_ != expected_) return {.ok = false, .error = "SlidingWindow DAG mismatch"};
+        return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
+    }
+
+private:
+    Engine eng_;
+    std::int64_t base_seed_;
+    std::int64_t expected_ = 0;
+    std::int64_t last_ = 0;
+};
+
+// 6. Heterogeneous Sizes + 128B NOSCAN Embeddings + RAII ~T() Destructor Verification
+struct Embedding128 {
+    float v[32];
+};
+static_assert(sizeof(Embedding128) == 128);
+
+struct TermNode {
+    std::int64_t id;
+    TermNode* next;
+    std::int64_t tf;
+};
+
+struct DocRecord {
+    std::int64_t doc_id;
+    TermNode* terms;
+    Embedding128* emb;
+    std::atomic<std::int64_t>* dtor_sink;
+    ~DocRecord() {
+        if (dtor_sink) dtor_sink->fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+class HeteroNoscanRaiiKernel final : public benchkit::Kernel {
+public:
+    static constexpr int kWorkers = 4;
+    static constexpr int kDocsPerWorker = 512;
+    static constexpr std::uint64_t kWorkUnits = kWorkers * kDocsPerWorker * 4ULL;
+
+    HeteroNoscanRaiiKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 1021ULL) + 1ULL)) {
+        std::int64_t exp = 0;
+        for (int w = 0; w < kWorkers; ++w) {
+            for (int d = 0; d < kDocsPerWorker; ++d) {
+                const std::int64_t v = base_seed_ + w * 29 + d;
+                exp += v + (v + 1) + (v + 2) + static_cast<std::int64_t>(v & 15);
+            }
+        }
+        expected_ = exp + static_cast<std::int64_t>(kWorkers * kDocsPerWorker);
+    }
+
+    void run_batch(std::size_t batch) override {
+        for (std::size_t b = 0; b < batch; ++b) {
+            std::atomic<std::int64_t> dtors{0};
+            std::atomic<std::int64_t> sum{0};
+            {
+                dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20});
+                std::vector<std::thread> ts;
+                ts.reserve(kWorkers);
+                for (int w = 0; w < kWorkers; ++w) {
+                    ts.emplace_back([&, w] {
+                        std::int64_t local = 0;
+                        if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                            dct8::guard _(shared_gc);
+                            for (int d = 0; d < kDocsPerWorker; ++d) {
+                                const std::int64_t v = base_seed_ + w * 29 + d;
+                                auto* t0 = dct8::make<TermNode>(v + 1, nullptr, 1);
+                                auto* t1 = dct8::make<TermNode>(v + 2, t0, 2);
+                                auto* emb = dct8::make<Embedding128>();
+                                emb->v[0] = static_cast<float>(v & 15);
+                                auto* doc = dct8::make<DocRecord>(v, t1, emb, &dtors);
+                                local += doc->doc_id + doc->terms->id + doc->terms->next->id +
+                                         static_cast<std::int64_t>(doc->emb->v[0]);
+                            }
+                        } else if (eng_ == Engine::kMimalloc) {
+                            for (int d = 0; d < kDocsPerWorker; ++d) {
+                                const std::int64_t v = base_seed_ + w * 29 + d;
+                                auto* t0 = ::new (mi_fast_alloc<sizeof(TermNode)>()) TermNode{v + 1, nullptr, 1};
+                                auto* t1 = ::new (mi_fast_alloc<sizeof(TermNode)>()) TermNode{v + 2, t0, 2};
+                                auto* emb = ::new (mi_fast_alloc<sizeof(Embedding128)>()) Embedding128{};
+                                emb->v[0] = static_cast<float>(v & 15);
+                                auto* doc = ::new (mi_fast_alloc<sizeof(DocRecord)>()) DocRecord{v, t1, emb, &dtors};
+                                local += doc->doc_id + doc->terms->id + doc->terms->next->id +
+                                         static_cast<std::int64_t>(doc->emb->v[0]);
+                                doc->~DocRecord();
+                                mi_fast_free<sizeof(DocRecord)>(doc);
+                                mi_fast_free<sizeof(Embedding128)>(emb);
+                                mi_fast_free<sizeof(TermNode)>(t1);
+                                mi_fast_free<sizeof(TermNode)>(t0);
+                            }
+                        } else {
+                            for (int d = 0; d < kDocsPerWorker; ++d) {
+                                const std::int64_t v = base_seed_ + w * 29 + d;
+                                auto* t0 = ::new (std::malloc(sizeof(TermNode))) TermNode{v + 1, nullptr, 1};
+                                auto* t1 = ::new (std::malloc(sizeof(TermNode))) TermNode{v + 2, t0, 2};
+                                auto* emb = ::new (std::malloc(sizeof(Embedding128))) Embedding128{};
+                                emb->v[0] = static_cast<float>(v & 15);
+                                auto* doc = ::new (std::malloc(sizeof(DocRecord))) DocRecord{v, t1, emb, &dtors};
+                                local += doc->doc_id + doc->terms->id + doc->terms->next->id +
+                                         static_cast<std::int64_t>(doc->emb->v[0]);
+                                doc->~DocRecord();
+                                std::free(doc);
+                                std::free(emb);
+                                std::free(t1);
+                                std::free(t0);
+                            }
+                        }
+                        sum.fetch_add(local, std::memory_order_relaxed);
+                    });
+                }
+                for (auto& t : ts) t.join();
+            } // ~space() runs remaining finalizers deterministically!
+            last_ = sum.load(std::memory_order_relaxed) + dtors.load(std::memory_order_relaxed);
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (last_ != expected_) return {.ok = false, .error = "Hetero/NOSCAN/RAII dtor mismatch"};
+        return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
+    }
+
+private:
+    Engine eng_;
+    std::int64_t base_seed_;
+    std::int64_t expected_ = 0;
+    std::int64_t last_ = 0;
+};
+
+// 7. Cross-Thread Producer -> Consumer Handoff (`mimalloc-bench` xmalloc analog)
+struct MsgPacket {
+    std::int64_t seq;
+    MsgPacket* sub;
+    std::int64_t tag;
+};
+
+struct alignas(64) SpscRing {
+    static constexpr std::size_t kCap = 64;
+    static constexpr std::size_t kBatch = 32;
+    MsgPacket** buf = nullptr;
+    alignas(64) std::atomic<std::size_t> head{0};
+    alignas(64) std::atomic<std::size_t> tail{0};
+};
+
+class CrossThreadPipeKernel final : public benchkit::Kernel {
+public:
+    static constexpr int kPairs = 2;
+    static constexpr int kBatches = 64;
+    static constexpr int kBatchLen = 32;
+    static constexpr std::uint64_t kWorkUnits = kPairs * kBatches * kBatchLen * 2ULL;
+
+    CrossThreadPipeKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_(static_cast<std::int64_t>((seed % 4093ULL) + 1ULL)) {
+        std::int64_t exp = 0;
+        for (int p = 0; p < kPairs; ++p) {
+            for (int b = 0; b < kBatches; ++b) {
+                for (int i = 0; i < kBatchLen; ++i) {
+                    const std::int64_t v = base_seed_ + p * 53 + b * 7 + i;
+                    exp += v + (v ^ 0x55);
+                }
+            }
+        }
+        expected_ = exp;
+    }
+
+    void run_batch(std::size_t batch) override {
+        for (std::size_t b = 0; b < batch; ++b) {
+            dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 4ULL << 20});
+            std::vector<dct8::var<MsgPacket*>> ring_roots;
+            SpscRing rings[kPairs];
+            std::vector<MsgPacket*> raw_backing[kPairs];
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                ring_roots.reserve(kPairs);
+                shared_gc.run([&] {
+                    for (int p = 0; p < kPairs; ++p) {
+                        rings[p].buf = new MsgPacket*[SpscRing::kCap * SpscRing::kBatch]();
+                        ring_roots.emplace_back(shared_gc, rings[p].buf);
+                    }
+                });
+            } else {
+                for (int p = 0; p < kPairs; ++p) {
+                    raw_backing[p].assign(SpscRing::kCap * SpscRing::kBatch, nullptr);
+                    rings[p].buf = raw_backing[p].data();
+                }
+            }
+
+            std::atomic<std::int64_t> total{0};
+            std::vector<std::thread> ts;
+            ts.reserve(kPairs * 2);
+
+            for (int p = 0; p < kPairs; ++p) {
+                ts.emplace_back([&, p] {
+                    auto& r = rings[p];
+                    MsgPacket* local_batch[SpscRing::kBatch];
+                    auto produce_all = [&] {
+                        for (int bi = 0; bi < kBatches; ++bi) {
+                            for (int i = 0; i < kBatchLen; ++i) {
+                                const std::int64_t v = base_seed_ + p * 53 + bi * 7 + i;
+                                if (eng_ == Engine::kDct8Raw) {
+                                    auto* sub = new MsgPacket{v ^ 0x55, nullptr, 0};
+                                    local_batch[i] = new MsgPacket{v, sub, 1};
+                                } else if (eng_ == Engine::kDct8Make) {
+                                    auto* sub = dct8::make<MsgPacket>(v ^ 0x55, nullptr, 0);
+                                    local_batch[i] = dct8::make<MsgPacket>(v, sub, 1);
+                                } else if (eng_ == Engine::kMimalloc) {
+                                    auto* sub = ::new (mi_fast_alloc<sizeof(MsgPacket)>()) MsgPacket{v ^ 0x55, nullptr, 0};
+                                    local_batch[i] = ::new (mi_fast_alloc<sizeof(MsgPacket)>()) MsgPacket{v, sub, 1};
+                                } else {
+                                    auto* sub = ::new (std::malloc(sizeof(MsgPacket))) MsgPacket{v ^ 0x55, nullptr, 0};
+                                    local_batch[i] = ::new (std::malloc(sizeof(MsgPacket))) MsgPacket{v, sub, 1};
+                                }
+                            }
+                            const std::size_t h = r.head.load(std::memory_order_relaxed);
+                            while (h - r.tail.load(std::memory_order_acquire) >= SpscRing::kCap - 1) {
+                                if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) dct8::poll();
+                                std::this_thread::yield();
+                            }
+                            MsgPacket** dst = r.buf + ((h & (SpscRing::kCap - 1)) * SpscRing::kBatch);
+                            std::copy_n(local_batch, SpscRing::kBatch, dst);
+                            r.head.store(h + 1, std::memory_order_release);
+                        }
+                    };
+                    if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                        dct8::guard _(shared_gc);
+                        produce_all();
+                    } else {
+                        produce_all();
+                    }
+                });
+
+                ts.emplace_back([&, p] {
+                    auto& r = rings[p];
+                    std::int64_t csum = 0;
+                    MsgPacket* local_batch[SpscRing::kBatch];
+                    auto consume_all = [&] {
+                        for (int bi = 0; bi < kBatches; ++bi) {
+                            const std::size_t t = r.tail.load(std::memory_order_relaxed);
+                            while (r.head.load(std::memory_order_acquire) == t) {
+                                if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) dct8::poll();
+                                std::this_thread::yield();
+                            }
+                            MsgPacket** src = r.buf + ((t & (SpscRing::kCap - 1)) * SpscRing::kBatch);
+                            std::copy_n(src, SpscRing::kBatch, local_batch);
+                            std::fill_n(src, SpscRing::kBatch, nullptr);
+                            r.tail.store(t + 1, std::memory_order_release);
+                            for (int i = 0; i < kBatchLen; ++i) {
+                                MsgPacket* m = local_batch[i];
+                                csum += m->seq + m->sub->seq;
+                                if (eng_ == Engine::kMimalloc) {
+                                    mi_fast_free<sizeof(MsgPacket)>(m->sub);
+                                    mi_fast_free<sizeof(MsgPacket)>(m);
+                                } else if (eng_ == Engine::kSysMalloc) {
+                                    std::free(m->sub);
+                                    std::free(m);
+                                }
+                            }
+                        }
+                    };
+                    if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                        dct8::guard _(shared_gc);
+                        consume_all();
+                    } else {
+                        consume_all();
+                    }
+                    total.fetch_add(csum, std::memory_order_relaxed);
+                });
+            }
+            for (auto& t : ts) t.join();
+            last_ = total.load(std::memory_order_relaxed);
+            benchkit::do_not_optimize(last_);
+        }
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (last_ != expected_) return {.ok = false, .error = "CrossThreadPipe mismatch"};
+        return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
+    }
+
+private:
+    Engine eng_;
+    std::int64_t base_seed_;
+    std::int64_t expected_ = 0;
+    std::int64_t last_ = 0;
+};
+
+// 8. Hard Real-Time Unmanaged Thread Isolation (W7)
 class RealtimeIsolationKernel final : public benchkit::Kernel {
 public:
     static constexpr int kGcWorkers = 3;
@@ -393,10 +913,8 @@ public:
                         dsp = dsp * 6364136223846793005ULL + 1442695040888963407ULL;
                     }
                     benchkit::do_not_optimize(dsp);
-                    const double us = std::chrono::duration<double, std::micro>(
-                                          std::chrono::steady_clock::now() - t0)
-                                          .count();
-                    ticks_us_.push_back(us);
+                    ticks_us_.push_back(
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
                 }
             });
 
@@ -436,9 +954,7 @@ public:
     }
 
     benchkit::VerifyResult verify(std::size_t) override {
-        if (last_ != expected_) {
-            return {.ok = false, .error = "RealtimeIsolation checksum mismatch"};
-        }
+        if (last_ != expected_) return {.ok = false, .error = "RealtimeIsolation mismatch"};
         double p99 = 0.0;
         double max_us = 0.0;
         if (!ticks_us_.empty()) {
@@ -471,7 +987,7 @@ int main(int argc, char** argv) {
         "mimalloc/serial",
         "sys-malloc/serial",
     };
-    const std::vector<std::string> parallel_cols = {
+    const std::vector<std::string> t4_cols = {
         "dct8/t4",
         "dct8-make/t4",
         "mimalloc/t4",
@@ -479,9 +995,9 @@ int main(int argc, char** argv) {
     };
 
     reg.add_case({
-        .id = "lexical_arena/burst_64b@serial",
+        .id = "lexical_arena/lifo_frame_64b@serial",
         .operation = "lexical_arena",
-        .axes = {{"profile", "burst_64b"}},
+        .axes = {{"profile", "lifo_frame_64b"}},
         .work_units = LexicalArenaKernel::kWorkUnits,
         .unit = "ops",
         .columns = serial_cols,
@@ -489,11 +1005,10 @@ int main(int argc, char** argv) {
             return std::make_unique<LexicalArenaKernel>(parse_engine(col), seed);
         },
     });
-
     reg.add_case({
-        .id = "ephemeral_ast/depth9@serial",
+        .id = "ephemeral_ast/zero_escape@serial",
         .operation = "ephemeral_ast",
-        .axes = {{"profile", "depth9"}},
+        .axes = {{"profile", "zero_escape"}},
         .work_units = EphemeralAstKernel::work_units_for(1),
         .unit = "ops",
         .columns = serial_cols,
@@ -501,38 +1016,90 @@ int main(int argc, char** argv) {
             return std::make_unique<EphemeralAstKernel>(parse_engine(col), 1, seed);
         },
     });
-
     reg.add_case({
-        .id = "ephemeral_ast/depth9@t4",
+        .id = "ephemeral_ast/zero_escape@t4",
         .operation = "ephemeral_ast",
-        .axes = {{"profile", "depth9"}},
+        .axes = {{"profile", "zero_escape"}},
         .work_units = EphemeralAstKernel::work_units_for(4),
         .unit = "ops",
-        .columns = parallel_cols,
+        .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<EphemeralAstKernel>(parse_engine(col), 4, seed);
         },
     });
-
     reg.add_case({
-        .id = "binary_trees/depth10@serial",
-        .operation = "binary_trees",
-        .axes = {{"profile", "depth10"}},
-        .work_units = BinaryTreesKernel::kWorkUnits,
+        .id = "gcbench/generational_trees@serial",
+        .operation = "gcbench",
+        .axes = {{"profile", "generational_trees"}},
+        .work_units = GCBenchTreesKernel::single_worker_units(),
         .unit = "ops",
         .columns = serial_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
-            return std::make_unique<BinaryTreesKernel>(parse_engine(col), seed);
+            return std::make_unique<GCBenchTreesKernel>(parse_engine(col), 1, seed);
         },
     });
-
     reg.add_case({
-        .id = "realtime_isolation/mixed_pause@t4",
+        .id = "gcbench/generational_trees@t4",
+        .operation = "gcbench",
+        .axes = {{"profile", "generational_trees"}},
+        .work_units = GCBenchTreesKernel::single_worker_units() * 4ULL,
+        .unit = "ops",
+        .columns = t4_cols,
+        .prepare = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<GCBenchTreesKernel>(parse_engine(col), 4, seed);
+        },
+    });
+    reg.add_case({
+        .id = "write_barrier/old_to_young_ring@serial",
+        .operation = "write_barrier",
+        .axes = {{"profile", "old_to_young_ring"}},
+        .work_units = WriteBarrierKernel::kWorkUnits,
+        .unit = "ops",
+        .columns = serial_cols,
+        .prepare = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<WriteBarrierKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id = "sliding_window/cyclic_lru_dag@t4",
+        .operation = "sliding_window",
+        .axes = {{"profile", "cyclic_lru_dag"}},
+        .work_units = SlidingWindowDagKernel::kWorkUnits,
+        .unit = "ops",
+        .columns = t4_cols,
+        .prepare = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<SlidingWindowDagKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id = "hetero_noscan/mixed_embed_raii@t4",
+        .operation = "hetero_noscan",
+        .axes = {{"profile", "mixed_embed_raii"}},
+        .work_units = HeteroNoscanRaiiKernel::kWorkUnits,
+        .unit = "ops",
+        .columns = t4_cols,
+        .prepare = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<HeteroNoscanRaiiKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id = "xthread_pipe/producer_consumer@t4",
+        .operation = "xthread_pipe",
+        .axes = {{"profile", "producer_consumer"}},
+        .work_units = CrossThreadPipeKernel::kWorkUnits,
+        .unit = "ops",
+        .columns = t4_cols,
+        .prepare = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<CrossThreadPipeKernel>(parse_engine(col), seed);
+        },
+    });
+    reg.add_case({
+        .id = "realtime_isolation/tail_pause@t4",
         .operation = "realtime_isolation",
-        .axes = {{"profile", "mixed_pause"}},
+        .axes = {{"profile", "tail_pause"}},
         .work_units = RealtimeIsolationKernel::kWorkUnits,
         .unit = "ops",
-        .columns = parallel_cols,
+        .columns = t4_cols,
         .prepare = [](std::string_view col, std::uint64_t seed) {
             return std::make_unique<RealtimeIsolationKernel>(parse_engine(col), seed);
         },

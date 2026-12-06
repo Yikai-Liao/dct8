@@ -45,28 +45,56 @@ language = "cpp"
 
 [[operations]]
 id = "lexical_arena"
-label = "4 GiB Lexical Arena Burst"
+label = "4 GiB Lexical Arena (LIFO Frame)"
 reference = "mimalloc"
 unit = "ops"
 primary_display = "throughput"
 
 [[operations]]
 id = "ephemeral_ast"
-label = "Ephemeral Request AST (W1)"
+label = "Ephemeral Request AST (0% Escape)"
 reference = "mimalloc"
 unit = "ops"
 primary_display = "throughput"
 
 [[operations]]
-id = "binary_trees"
-label = "Generational BinaryTrees (W2)"
+id = "gcbench"
+label = "Boehm GCBench / CLBG BinaryTrees"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "write_barrier"
+label = "Old-to-Young Write-Watch Barrier"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "sliding_window"
+label = "Cyclic LRU Window & Multi-Parent DAG"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "hetero_noscan"
+label = "Hetero Graph + 128B NOSCAN + RAII ~T()"
+reference = "mimalloc"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "xthread_pipe"
+label = "Cross-Thread Producer-Consumer (xmalloc)"
 reference = "mimalloc"
 unit = "ops"
 primary_display = "throughput"
 
 [[operations]]
 id = "realtime_isolation"
-label = "Parallel Churn + Unmanaged RT Thread (W7)"
+label = "Parallel Churn + Unmanaged RT Thread"
 reference = "mimalloc"
 unit = "ops"
 primary_display = "throughput"

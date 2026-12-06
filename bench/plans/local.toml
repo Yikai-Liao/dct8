@@ -2,10 +2,10 @@
 schema = 1
 name = "local"
 executions = ["serial", "t4"]
-pairs = 12
-blocks = 4
-warm_ms = 30
-window_ms = 120
-sample_ms = 12
+pairs = 10
+blocks = 3
+warm_ms = 20
+window_ms = 75
+sample_ms = 10
 
 [[include]]
