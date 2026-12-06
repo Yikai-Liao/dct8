@@ -4,8 +4,11 @@ schema = 1
 [license]
 spdx = "MIT"
 include = [
+  "cpp/include/dct8/*.h",
   "cpp/include/dct8/*.hpp",
-  "cpp/include/pulse/*.hpp",
+  "cpp/src/*.hpp",
+  "cpp/src/*.cpp",
+  "cpp/tests/*.c",
   "cpp/tests/*.cpp",
   "cpp/CMakeLists.txt",
   "bench/cpp/*.cpp",
@@ -25,39 +28,117 @@ exclude = ["bench/cpp/benchkit.hpp"]
 bun_package_manager = true
 
 [code]
-core = ["cpp/include/dct8/**/*.hpp"]
+core = [
+  "cpp/include/dct8/**/*.h",
+  "cpp/include/dct8/**/*.hpp",
+  "cpp/src/**/*.hpp",
+  "cpp/src/**/*.cpp",
+]
 
 [code.subsystems]
-lexical_arena = ["cpp/include/dct8/lexical_arena.hpp"]
-tracing_gc = ["cpp/include/dct8/dct8.hpp"]
+lexical_arena = ["cpp/include/dct8/lexical_arena.hpp", "cpp/src/lexical_arena.cpp"]
+tracing_gc = [
+  "cpp/include/dct8/jit_abi.h",
+  "cpp/include/dct8/gc.hpp",
+  "cpp/include/dct8/dct8.hpp",
+  "cpp/src/internal.hpp",
+  "cpp/src/os_vm.cpp",
+  "cpp/src/va_pool.cpp",
+  "cpp/src/mark_sweep_simd.cpp",
+  "cpp/src/heap.cpp",
+  "cpp/src/jit_abi.cpp",
+]
+interpose = ["cpp/src/interpose.cpp"]
 
 [code.languages.cpp]
-core = ["cpp/include/dct8/**/*.hpp"]
+core = [
+  "cpp/include/dct8/**/*.h",
+  "cpp/include/dct8/**/*.hpp",
+  "cpp/src/**/*.hpp",
+  "cpp/src/**/*.cpp",
+]
 
 [code.languages.cpp.subsystems]
-lexical_arena = ["cpp/include/dct8/lexical_arena.hpp"]
-tracing_gc = ["cpp/include/dct8/dct8.hpp"]
+lexical_arena = ["cpp/include/dct8/lexical_arena.hpp", "cpp/src/lexical_arena.cpp"]
+tracing_gc = [
+  "cpp/include/dct8/jit_abi.h",
+  "cpp/include/dct8/gc.hpp",
+  "cpp/include/dct8/dct8.hpp",
+  "cpp/src/internal.hpp",
+  "cpp/src/os_vm.cpp",
+  "cpp/src/va_pool.cpp",
+  "cpp/src/mark_sweep_simd.cpp",
+  "cpp/src/heap.cpp",
+  "cpp/src/jit_abi.cpp",
+]
+interpose = ["cpp/src/interpose.cpp"]
+
+[[boundaries]]
+name = "public-headers-hygiene"
+files = ["cpp/include/dct8/**/*.h", "cpp/include/dct8/**/*.hpp"]
+forbid_imports = [
+  "^hwy/",
+  "^sys/mman\\.h$",
+  "^csignal$",
+  "^signal\\.h$",
+  "^pthread\\.h$",
+  "^setjmp\\.h$",
+  "^csetjmp$",
+  "^sys/sysctl\\.h$",
+  "^Python\\.h$",
+]
+reason = "DCT8 1.0 public headers must remain thin and free of Highway, OS VM/signal/thread/setjmp, and Python headers."
 
 [[boundaries]]
 name = "lexical-arena-zero-deps"
 files = ["cpp/include/dct8/lexical_arena.hpp"]
-forbid_imports = ["^hwy/", "dct8\\.hpp", "pulse_gc\\.hpp"]
-reason = "dct8::lexical_arena must stay a pure 4 GiB virtual-cage bump substrate with zero Highway, signal, or tracing-GC dependencies so JIT runtimes (v16) link it cleanly."
+forbid_imports = ["^hwy/", "dct8\\.hpp", "gc\\.hpp", "jit_abi\\.h", "^sys/mman\\.h$"]
+reason = "dct8::lexical_arena must stay a pure demand-paged scratch substrate with zero Highway, OS VM, or tracing-GC dependencies."
+
+[[boundaries]]
+name = "highway-isolated-to-simd-tu"
+files = [
+  "cpp/src/internal.hpp",
+  "cpp/src/os_vm.cpp",
+  "cpp/src/lexical_arena.cpp",
+  "cpp/src/va_pool.cpp",
+  "cpp/src/heap.cpp",
+  "cpp/src/jit_abi.cpp",
+  "cpp/src/interpose.cpp",
+]
+forbid_imports = ["^hwy/"]
+reason = "Google Highway dynamic-dispatch SIMD must stay isolated inside cpp/src/mark_sweep_simd.cpp."
 
 [[boundaries]]
 name = "portable-build-paths"
-files = ["CMakeLists.txt", "cpp/CMakeLists.txt", "cpp/include/**/*.hpp", "bench/cpp/*.cpp", "cpp/tests/*.cpp"]
+files = [
+  "CMakeLists.txt",
+  "cpp/CMakeLists.txt",
+  "cpp/include/**/*.h",
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "bench/cpp/*.cpp",
+  "cpp/tests/*.c",
+  "cpp/tests/*.cpp",
+]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
 reason = "Use CMake config packages, PkgConfig, or FetchContent rather than machine-specific filesystem paths."
 
 [[max_loc]]
-name = "lexical-arena-concise"
+name = "lexical-arena-header-concise"
 files = ["cpp/include/dct8/lexical_arena.hpp"]
-max_lines = 220
-reason = "Keep the 4 GiB zero-scan lexical_arena substrate minimal and auditable."
+max_lines = 180
+reason = "Keep the Layer 0 public header thin; compiled implementation lives in cpp/src/lexical_arena.cpp."
 
 [[max_loc]]
-name = "tracing-gc-budget"
+name = "jit-abi-header-concise"
+files = ["cpp/include/dct8/jit_abi.h"]
+max_lines = 260
+reason = "Keep the Layer 1 C11/C++20 ABI header compact and byte-locked."
+
+[[max_loc]]
+name = "umbrella-header-concise"
 files = ["cpp/include/dct8/dct8.hpp"]
-max_lines = 4600
-reason = "Prevent unbounded header bloat; new optimizations must simplify or replace existing paths."
+max_lines = 25
+reason = "Keep <dct8/dct8.hpp> as a minimal umbrella header including only lexical_arena.hpp and gc.hpp."

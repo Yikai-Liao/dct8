@@ -1,304 +1,1162 @@
 // SPDX-License-Identifier: MIT
+// Comprehensive DCT8 1.0 Layer 0, Layer 1 (C ABI), and Layer 2 (C++20) Test Suite.
+// Links `dct8::dct8` ONLY (never `dct8::interpose`).
 #include "dct8/dct8.hpp"
 
 #include <atomic>
 #include <cassert>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
-// 100% Unmodified Plain C++20 Structs & Private Classes!
+// Plain C++20 structs & classes for Layer 2 testing
 struct GraphNode {
-    int64_t weight;
-    GraphNode* left;
-    GraphNode* right;
+    std::int64_t       weight;
+    dct8::gc<GraphNode> left;
+    dct8::gc<GraphNode> right;
 };
+static_assert(sizeof(GraphNode) == 24);
 
-class PrivateOrder {
-public:
-    PrivateOrder(int64_t id, GraphNode* attached) : id_(id), attached_(attached) {}
-    int64_t check() const { return id_ + (attached_ ? attached_->weight : 0); }
-private:
-    int64_t id_;
-    GraphNode* attached_;
+struct RawGraphNode {
+    std::int64_t  weight;
+    RawGraphNode* left;
+    RawGraphNode* right;
 };
 
 struct ArrayScalar128 {
     float v[32];
 };
 
-// Unmodified Legacy C++ Recursive Function: uses raw `new`, zero GC awareness!
-GraphNode* legacy_make_tree(int depth, int64_t seed) {
-    if (depth == 0) return new GraphNode{seed, nullptr, nullptr};
-    GraphNode* l = legacy_make_tree(depth - 1, seed + 1);
-    GraphNode* r = legacy_make_tree(depth - 1, seed + 2);
-    return new GraphNode{seed, l, r};
-}
-
-int64_t legacy_sum_tree(const GraphNode* n) {
-    if (!n) return 0;
-    return n->weight + legacy_sum_tree(n->left) + legacy_sum_tree(n->right);
-}
-
-struct TrackedResource {
-    static inline std::atomic<int64_t> live_count{0};
-    int64_t tag;
-    GraphNode* child;
-    TrackedResource(int64_t t, GraphNode* c) : tag(t), child(c) {
-        live_count.fetch_add(1, std::memory_order_relaxed);
-    }
-    ~TrackedResource() {
-        live_count.fetch_sub(1, std::memory_order_relaxed);
-    }
+struct PureScalar20 {
+    std::int64_t f0, f1, f2, f3, f4, f5, f6, f7, f8, f9;
+    std::int64_t f10, f11, f12, f13, f14, f15, f16, f17, f18, f19;
 };
 
+struct PtrAt19 {
+    std::int64_t f0, f1, f2, f3, f4, f5, f6, f7, f8, f9;
+    std::int64_t f10, f11, f12, f13, f14, f15, f16, f17, f18;
+    int*         ptr19;
+};
+
+class PrivateOrder {
+public:
+    PrivateOrder(std::int64_t id, dct8::gc<GraphNode> attached) : id_(id), attached_(attached) {}
+    std::int64_t check() const { return id_ + (attached_ ? attached_->weight : 0); }
+
+private:
+    std::int64_t        id_;
+    dct8::gc<GraphNode> attached_;
+};
+
+struct alignas(64) OverAligned64 {
+    std::uint64_t vals[8];
+};
+
+struct alignas(128) OverAligned128 {
+    std::uint64_t vals[16];
+};
+
+struct alignas(512) OverAligned512 {
+    std::uint64_t vals[64];
+};
+
+struct TrackedResource {
+    static inline std::atomic<std::int64_t> live_count{0};
+    std::int64_t                            tag;
+    dct8::gc<GraphNode>                     child;
+
+    TrackedResource(std::int64_t t, dct8::gc<GraphNode> c) : tag(t), child(c) {
+        live_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~TrackedResource() { live_count.fetch_sub(1, std::memory_order_relaxed); }
+};
+
+struct ThrowingResource {
+    static inline std::atomic<int> dtor_count{0};
+    int                            id;
+    explicit ThrowingResource(int i, bool should_throw) : id(i) {
+        if (should_throw) throw std::runtime_error("intentional ctor failure");
+    }
+    ~ThrowingResource() { dtor_count.fetch_add(1, std::memory_order_relaxed); }
+};
+
+struct CompositePair {
+    std::int64_t        key;
+    dct8::gc<GraphNode> val;
+};
+
+struct TrivialEdge {
+    dct8::gc<GraphNode> target;
+    double              weight;
+};
+static_assert(std::is_trivially_copyable_v<TrivialEdge>);
+static_assert(std::is_trivially_destructible_v<TrivialEdge>);
+static_assert(dct8::detail::type_has_any_ptr<TrivialEdge>() == true);
+
+static dct8::gc<GraphNode> make_tree(dct8::scope& s, int depth, std::int64_t seed) {
+    if (depth == 0) return s.make<GraphNode>(seed, nullptr, nullptr);
+    auto l = make_tree(s, depth - 1, seed + 1);
+    auto r = make_tree(s, depth - 1, seed + 2);
+    return s.make<GraphNode>(seed, l, r);
+}
+
+static std::int64_t sum_tree(dct8::gc<GraphNode> n) {
+    if (!n) return 0;
+    return n->weight + sum_tree(n->left) + sum_tree(n->right);
+}
+
+// Layer 1 SWAR-like tagged-slots struct for DCT8_SCAN_TAGGED_SLOTS
+struct TaggedBox {
+    std::uint64_t header;
+    std::uint64_t tags;     // 2 bits per slot: 1=int, 2=double, 3=ptr
+    std::uint64_t slots[6]; // +16..+63
+};
+static_assert(sizeof(TaggedBox) == 64);
+
+// Layer 1 contiguous-range array struct for DCT8_SCAN_CONTIGUOUS_RANGE
+struct RangeBox {
+    std::uint32_t count;
+    std::uint32_t pad;
+    void*         items[6];
+};
+static_assert(sizeof(RangeBox) == 56);
+
+struct CallbackBox {
+    std::int64_t tag;
+    void*        a;
+    void*        b;
+};
+
+static void callback_box_trace(const void* slot_base, dct8_mark_fn mark, void* mark_ctx) {
+    const auto* b = static_cast<const CallbackBox*>(slot_base);
+    if (b->a) mark(mark_ctx, b->a);
+    if (b->b) mark(mark_ctx, b->b);
+}
+
+static std::atomic<int> g_lazy_fin_count{0};
+static void lazy_fin_cb(void*) {
+    g_lazy_fin_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void root_walker_cb(void* ctx, dct8_mark_fn mark, void* mark_ctx) {
+    void* p = *static_cast<void**>(ctx);
+    if (p) mark(mark_ctx, p);
+}
+
 int main() {
-    std::printf("[1/7] Testing compile-time non-intrusive consteval layout projection...\n");
-    static_assert(sizeof(GraphNode) == 24);
-    static_assert(pulse::detail::type_has_any_ptr<GraphNode>() == true);
-    static_assert(pulse::detail::type_has_any_ptr<ArrayScalar128>() == false);
-    assert(pulse::detail::kTypePtrMask<GraphNode> == 0b110U);
-    struct PureScalar { double x, y, z, w; };
-    static_assert(pulse::detail::type_has_any_ptr<PureScalar>() == false);
-    assert(pulse::detail::kTypePtrMask<PureScalar> == 0U);
-    assert(pulse::detail::kTypePtrMask<ArrayScalar128> == 0U);
+    // ------------------------------------------------------------------------
+    // [1/10] Compile-time ABI layout, arity-32 pointer projection, & heap::run safety
+    // ------------------------------------------------------------------------
+    std::printf("[1/10] Testing ABI layout, arity-32 pointer projection, & is_heap_independent...\n");
+    static_assert(sizeof(dct8_bump_bin) == 16);
+    static_assert(sizeof(dct8_thread_hot) == 320);
+    static_assert(offsetof(dct8_thread_hot, safepoint_flag) == 0);
+    static_assert(offsetof(dct8_thread_hot, chunk_bitmap) == 8);
+    static_assert(offsetof(dct8_thread_hot, host_tls_ctx) == 16);
+    static_assert(offsetof(dct8_thread_hot, bins) == 64);
+    static_assert(offsetof(dct8_thread_hot, bins) + 3 * sizeof(dct8_bump_bin) + 8 <= 127);
+    static_assert(offsetof(dct8_thread_hot, bins) + 15 * sizeof(dct8_bump_bin) == 304);
 
-    std::printf("[2/7] Testing unmodified `new`, `std::vector<T*>`, cyclic graphs, and bounded RSS...\n");
+    static_assert(dct8::detail::type_has_any_ptr<GraphNode>() == true);
+    static_assert(dct8::detail::type_has_any_ptr<RawGraphNode>() == true);
+    static_assert(dct8::detail::type_has_any_ptr<ArrayScalar128>() == false);
+    static_assert(dct8::detail::type_has_any_ptr<PureScalar20>() == false);
+    static_assert(dct8::detail::type_has_any_ptr<PtrAt19>() == true);
+    static_assert(dct8::detail::type_has_any_ptr<PrivateOrder>() == true);
+    assert(dct8::detail::kTypePtrMask<GraphNode> == 0b110ULL);
+    assert(dct8::detail::kTypePtrMask<ArrayScalar128> == 0ULL);
+    assert(dct8::detail::kTypePtrMask<PureScalar20> == 0ULL);
+    assert(dct8::detail::kTypePtrMask<PtrAt19> == (1ULL << 19));
+
+    static_assert(dct8::is_heap_independent_v<void>);
+    static_assert(dct8::is_heap_independent_v<std::int64_t>);
+    static_assert(dct8::is_heap_independent_v<PureScalar20>);
+    static_assert(dct8::is_heap_independent_v<dct8::root<GraphNode>>);
+    static_assert(dct8::is_heap_independent_v<std::pair<dct8::root<GraphNode>, std::int64_t>>);
+    static_assert(!dct8::is_heap_independent_v<std::pair<dct8::gc<GraphNode>, dct8::gc<GraphNode>>>);
+    static_assert(!dct8::is_heap_independent_v<GraphNode*>);
+    static_assert(!dct8::is_heap_independent_v<dct8::vec<int>>);
+
+    // ------------------------------------------------------------------------
+    // [2/10] Verify signal-free default (`collection_mode::full`) & ZERO operator new override
+    // ------------------------------------------------------------------------
+    std::printf("[2/10] Testing signal-free default & non-interposed ::operator new in dct8::dct8...\n");
     {
-        pulse::space gc({.arena_bytes = 512ULL << 20, .collect_bytes = 512ULL << 10});
-        pulse::var<GraphNode> persistent(gc);
+        struct sigaction before_segv{};
+        ::sigaction(SIGSEGV, nullptr, &before_segv);
 
-        {
-            pulse::guard _(gc);
-            persistent = legacy_make_tree(10, 7);
-            const int64_t expected_sum = legacy_sum_tree(persistent); (void)expected_sum;
+        dct8::heap h({.collect_bytes = 512ULL << 10});
+        auto pinned = h.run([&](dct8::scope& s) {
+            auto* raw = new std::int64_t{42};
+            assert(dct8_in_managed_pool(raw) == 0);
+            delete raw;
 
-            std::vector<PrivateOrder*> live_orders;
-            for (int i = 0; i < 200; ++i) {
-                live_orders.push_back(new PrivateOrder(i * 10, new GraphNode{i, nullptr, nullptr}));
-            }
-
-            for (int i = 0; i < 250'000; ++i) {
-                auto* a = new GraphNode{i, nullptr, nullptr};
-                auto* b = new GraphNode{i + 1, a, nullptr};
+            auto root_node = make_tree(s, 9, 7);
+            assert(dct8_in_managed_pool(root_node.get()) == 1);
+            for (int i = 0; i < 60'000; ++i) {
+                auto a   = s.make<GraphNode>(i, nullptr, nullptr);
+                auto b   = s.make<GraphNode>(i + 1, a, nullptr);
                 a->right = b;
-                if ((i & 15) == 0) delete a;
             }
+            return root_node; // Auto-pinned to dct8::root<GraphNode>!
+        });
 
-            assert(legacy_sum_tree(persistent) == expected_sum);
-            for (int i = 0; i < 200; ++i) {
-                assert(live_orders[i]->check() == i * 10 + i);
-            }
-            auto st = gc.get_stats();
-            std::printf("      Collections: %zu (Minor: %zu, Major: %zu) | Committed RSS: %.2f MiB\n",
-                        st.collections, st.minor_collections, st.major_collections,
-                        st.committed_bytes / (1024.0 * 1024.0));
-            assert(st.collections >= 10);
-            assert(st.committed_bytes <= (16ULL << 20));
-        }
+        struct sigaction after_segv{};
+        ::sigaction(SIGSEGV, nullptr, &after_segv);
+        assert(before_segv.sa_sigaction == after_segv.sa_sigaction);
+        assert(before_segv.sa_handler == after_segv.sa_handler);
+
+        assert(pinned && pinned->weight == 7);
+        auto cloned = pinned.clone();
+        assert(cloned.get() == pinned.get());
+        h.collect();
+        assert(sum_tree(pinned.as_gc()) == sum_tree(cloned.as_gc()));
     }
 
-    std::printf("[3/7] Testing MMU PROT_READ Write-Watch (Mature -> Young raw T* mutation)...\n");
+    // ------------------------------------------------------------------------
+    // [3/10] Over-alignment preservation & ctor-throw rollback
+    // ------------------------------------------------------------------------
+    std::printf("[3/10] Testing over-aligned make<T> (64/128/512 B) & ctor-throw rollback...\n");
     {
-        pulse::space gc({.arena_bytes = 256ULL << 20, .collect_bytes = 512ULL << 10});
-        pulse::var<GraphNode> mature_root(gc);
-        {
-            pulse::guard _(gc);
-            mature_root = legacy_make_tree(11, 5); // ~4095 nodes -> multiple dense 32 KiB blocks
-            // Churn 8 MiB to drive mature_root past survive_age >= 2 AND arm PROT_READ (kWpMatureClean)
-            for (int i = 0; i < 200'000; ++i) {
-                (void)new GraphNode{i, nullptr, nullptr};
+        dct8::heap h({.collect_bytes = 256ULL << 10});
+        ThrowingResource::dtor_count.store(0);
+        h.run([&](dct8::scope& s) {
+            for (int i = 0; i < 32; ++i) {
+                auto a64  = s.make<OverAligned64>();
+                auto a128 = s.make<OverAligned128>();
+                auto a512 = s.make<OverAligned512>();
+                assert((reinterpret_cast<std::uintptr_t>(a64.get()) & 63U) == 0);
+                assert((reinterpret_cast<std::uintptr_t>(a128.get()) & 127U) == 0);
+                assert((reinterpret_cast<std::uintptr_t>(a512.get()) & 511U) == 0);
+                a64->vals[0]  = static_cast<std::uint64_t>(i);
+                a128->vals[0] = static_cast<std::uint64_t>(i);
+                a512->vals[0] = static_cast<std::uint64_t>(i);
             }
-            // Now mutate a deep PROT_READ Mature node using a raw C++ `T*` assignment (0 software barrier!)
-            auto* young_leaf = new GraphNode{7777777, new GraphNode{8888888, nullptr, nullptr}, nullptr};
-            mature_root->left->right->left = young_leaf;
 
-            // Churn another 12 MiB to trigger multiple Minor GCs!
-            for (int i = 0; i < 300'000; ++i) {
-                auto* p = new GraphNode{i, nullptr, nullptr};
-                asm volatile("" : : "r"(p) : "memory");
+            auto good = s.make<ThrowingResource>(1, false);
+            assert(good->id == 1);
+            bool caught = false;
+            try {
+                (void)s.make<ThrowingResource>(2, true);
+            } catch (const std::runtime_error&) {
+                caught = true;
             }
-            assert(mature_root->left->right->left != nullptr);
-            assert(mature_root->left->right->left->weight == 7777777);
-            assert(mature_root->left->right->left->left->weight == 8888888);
-            auto st = gc.get_stats();
-            std::printf("      Verified Mature->Young survival across %zu Minor GCs!\n", st.minor_collections);
-            assert(st.minor_collections >= 3);
-        }
+            assert(caught);
+            (void)good;
+        });
+        h.collect();
+        // Only the 1 successfully constructed object should be finalized (NEVER the throwing slot!).
+        assert(ThrowingResource::dtor_count.load() == 1);
     }
 
-    std::printf("[4/7] Testing RAII non-trivial destructor (~T()) exactness...\n");
+    // ------------------------------------------------------------------------
+    // [4/10] Layer 0 lexical_scope: 64 B alignment, overflow, & >64-thread recycling/concurrency
+    // ------------------------------------------------------------------------
+    std::printf("[4/10] Testing Layer 0 lexical_scope (64 B align, overflow, 128-thread recycle, 96 concurrent)...\n");
+    {
+        {
+            dct8::lexical_scope outer;
+            auto                arr = outer.alloc_array<double>(1024);
+            assert(arr.size() == 1024);
+            assert((reinterpret_cast<std::uintptr_t>(arr.data()) & 63U) == 0);
+            assert(dct8::lexical_arena::in_cage(arr.data()));
+            arr[0] = 3.14159;
+
+            auto* big_outer = static_cast<std::uint64_t*>(outer.alloc(6ULL << 20)); // > 4 MiB overflow
+            assert(big_outer != nullptr);
+            assert(!dct8::lexical_arena::in_cage(big_outer));
+            big_outer[0] = 0x1122334455667788ULL;
+
+            {
+                dct8::lexical_scope inner;
+                auto*               big_inner = static_cast<std::uint64_t*>(inner.alloc(5ULL << 20));
+                assert(big_inner != nullptr);
+                big_inner[0] = 0x99AABBCCDDEEFF00ULL;
+            }
+            assert(arr[0] == 3.14159);
+            assert(big_outer[0] == 0x1122334455667788ULL);
+        }
+
+        // Sequential 128 threads (> 64): verifies thread-exit slice recycling (zero slice leak!)
+        for (int t = 0; t < 128; ++t) {
+            std::thread th([&] {
+                dct8::lexical_scope ls;
+                void*               p = ls.alloc(128);
+                assert(p != nullptr);
+                assert((reinterpret_cast<std::uintptr_t>(p) & 63U) == 0);
+                assert(dct8::lexical_arena::in_cage(p));
+            });
+            th.join();
+        }
+
+        // 96 concurrent threads (> 64 Xeon cliff test): ALL fit in 4 GiB / 4 MiB = 1,024 slices!
+        std::atomic<int>         arrived{0};
+        std::atomic<bool>        release{false};
+        std::atomic<int>         in_cage_cnt{0};
+        std::vector<std::thread> swarm;
+        swarm.reserve(96);
+        for (int t = 0; t < 96; ++t) {
+            swarm.emplace_back([&] {
+                dct8::lexical_scope ls;
+                void*               p = ls.alloc(256);
+                if (p && dct8::lexical_arena::in_cage(p)) in_cage_cnt.fetch_add(1, std::memory_order_relaxed);
+                arrived.fetch_add(1, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+            });
+        }
+        while (arrived.load(std::memory_order_acquire) < 96) std::this_thread::yield();
+        release.store(true, std::memory_order_release);
+        for (auto& th : swarm) th.join();
+        assert(in_cage_cnt.load() == 96);
+    }
+
+    // ------------------------------------------------------------------------
+    // [5/10] Layer 1 C-ABI: validation, deterministic bins, scan kinds, lazy fin, card barrier, <160 KiB header guard
+    // ------------------------------------------------------------------------
+    std::printf("[5/10] Testing Layer 1 C-ABI (validation, TAGGED_SLOTS, CONTIGUOUS_RANGE, LAZY_FIN, CARD_TABLE, <160 KiB)...\n");
+    {
+        dct8_heap_config cfg{};
+        cfg.collect_bytes = 256ULL << 10;
+        cfg.barrier_mode  = DCT8_BARRIER_CARD_TABLE;
+        dct8_heap_t* h1   = dct8_heap_create(&cfg);
+        dct8_heap_t* h2   = dct8_heap_create(&cfg);
+        assert(h1 && h2);
+
+        // Reject invalid configs
+        dct8_type_meta bad{};
+        bad.byte_size    = 64;
+        bad.reclaim_mode = DCT8_RECLAIM_MANUAL;
+        bad.finalize_fn  = &lazy_fin_cb;
+        assert(dct8_register_type(h1, &bad).type_id == DCT8_INVALID_TYPE);
+
+        bad              = {};
+        bad.byte_size    = 64;
+        bad.reclaim_mode = DCT8_RECLAIM_TRACED_LAZY_FIN;
+        bad.finalize_fn  = nullptr;
+        assert(dct8_register_type(h1, &bad).type_id == DCT8_INVALID_TYPE);
+
+        bad              = {};
+        bad.byte_size    = 64;
+        bad.reclaim_mode = DCT8_RECLAIM_TRACED;
+        bad.scan_kind    = DCT8_SCAN_CALLBACK;
+        bad.trace_fn     = nullptr;
+        assert(dct8_register_type(h1, &bad).type_id == DCT8_INVALID_TYPE);
+
+        // Register identical sequence on h1 and h2 -> deterministic type_id & hot_bin!
+        dct8_type_meta m_tagged{};
+        m_tagged.byte_size                  = sizeof(TaggedBox);
+        m_tagged.align                      = 8;
+        m_tagged.reclaim_mode               = DCT8_RECLAIM_TRACED;
+        m_tagged.scan_kind                  = DCT8_SCAN_TAGGED_SLOTS;
+        m_tagged.flags                      = DCT8_TYPE_HOT_BIN;
+        m_tagged.scan.tagged.tag_offset     = offsetof(TaggedBox, tags);
+        m_tagged.scan.tagged.slots_offset   = offsetof(TaggedBox, slots);
+        m_tagged.scan.tagged.bits_per_slot  = 2;
+        m_tagged.scan.tagged.ptr_tag        = 3;
+        m_tagged.scan.tagged.max_slots      = 6;
+
+        dct8_type_meta m_range{};
+        m_range.byte_size                   = sizeof(RangeBox);
+        m_range.reclaim_mode                = DCT8_RECLAIM_TRACED;
+        m_range.scan_kind                   = DCT8_SCAN_CONTIGUOUS_RANGE;
+        m_range.flags                       = DCT8_TYPE_HOT_BIN;
+        m_range.scan.range.start_offset     = offsetof(RangeBox, items);
+        m_range.scan.range.count_offset     = offsetof(RangeBox, count);
+        m_range.scan.range.count_bytes      = 4;
+
+        dct8_type_meta m_cb{};
+        m_cb.byte_size                      = sizeof(CallbackBox);
+        m_cb.reclaim_mode                   = DCT8_RECLAIM_TRACED;
+        m_cb.scan_kind                      = DCT8_SCAN_CALLBACK;
+        m_cb.trace_fn                       = &callback_box_trace;
+
+        dct8_type_meta m_lazy{};
+        m_lazy.byte_size                    = 32;
+        m_lazy.reclaim_mode                 = DCT8_RECLAIM_TRACED_LAZY_FIN;
+        m_lazy.scan_kind                    = DCT8_SCAN_POINTER_FREE;
+        m_lazy.finalize_fn                  = &lazy_fin_cb;
+
+        auto t1a = dct8_register_type(h1, &m_tagged);
+        auto t2a = dct8_register_type(h2, &m_tagged);
+        assert(t1a.type_id == 1 && t2a.type_id == 1);
+        assert(t1a.hot_bin == 0 && t2a.hot_bin == 0);
+
+        auto t1b = dct8_register_type(h1, &m_range);
+        auto t2b = dct8_register_type(h2, &m_range);
+        assert(t1b.type_id == 2 && t2b.type_id == 2);
+        assert(t1b.hot_bin == 1 && t2b.hot_bin == 1);
+
+        auto t1c = dct8_register_type(h1, &m_cb);
+        auto t1d = dct8_register_type(h1, &m_lazy);
+        assert(t1c.type_id == 3 && t1d.type_id == 4);
+
+        // Test TAGGED_SLOTS, CONTIGUOUS_RANGE, CALLBACK, custom root walker, and <160 KiB header guard
+        dct8_thread_hot* tls = dct8_tls_hot();
+        std::uint64_t    tok = dct8_thread_attach(h1, 0);
+
+        auto* child_cb = static_cast<CallbackBox*>(dct8_alloc_slow(tls, t1c.type_id));
+        child_cb->tag  = 0x7777;
+        child_cb->a    = nullptr;
+        child_cb->b    = nullptr;
+
+        auto* rbox     = static_cast<RangeBox*>(dct8_alloc_slow(tls, t1b.type_id));
+        rbox->count    = 1;
+        rbox->items[0] = child_cb;
+        rbox->items[1] = reinterpret_cast<void*>(0xDEADBEEF); // beyond count, must NOT be traced!
+
+        auto* tbox     = static_cast<TaggedBox*>(dct8_alloc_slow(tls, t1a.type_id));
+        tbox->header   = 12345;
+        tbox->tags     = (1ULL << 0) | (3ULL << 2); // slot 0 = INT64, slot 1 = PTR
+        tbox->slots[0] = 0x123456789ULL;
+        tbox->slots[1] = reinterpret_cast<std::uintptr_t>(rbox);
+
+        // Test <160 KiB chunk header rejection: put chunk +0, +8192, +32768 on stack & call APIs!
+        const std::uintptr_t chunk_base = reinterpret_cast<std::uintptr_t>(tbox) & ~(DCT8_CHUNK_SIZE - 1ULL);
+        void* volatile hdr_p0           = reinterpret_cast<void*>(chunk_base + 0);
+        void* volatile hdr_p1           = reinterpret_cast<void*>(chunk_base + 8192);
+        void* volatile hdr_p2           = reinterpret_cast<void*>(chunk_base + 32768);
+        dct8_manual_free(hdr_p0);
+        dct8_manual_free(hdr_p1);
+        dct8_manual_free(hdr_p2);
+        dct8_mark_block_finalizable(hdr_p0);
+        dct8_mark_block_finalizable(hdr_p2);
+        (void)hdr_p0;
+        (void)hdr_p1;
+        (void)hdr_p2;
+
+        // Custom root walker keeps `tbox` alive even after we clear local pointers!
+        void*         walker_root = tbox;
+        std::uint32_t wid         = dct8_add_root_walker(h1, &root_walker_cb, &walker_root);
+
+        // Test TRACED_LAZY_FIN: 100 objects WITHOUT latch -> 0 finalizers!
+        g_lazy_fin_count.store(0);
+        for (int i = 0; i < 100; ++i) {
+            (void)dct8_alloc_slow(tls, t1d.type_id);
+        }
+        dct8_thread_detach(tok);
+        dct8_heap_collect(h1);
+        assert(g_lazy_fin_count.load() == 0);
+        assert(static_cast<TaggedBox*>(walker_root)->header == 12345);
+        assert(static_cast<CallbackBox*>(static_cast<RangeBox*>(
+                                             reinterpret_cast<void*>(static_cast<TaggedBox*>(walker_root)->slots[1]))
+                                             ->items[0])
+                   ->tag
+               == 0x7777);
+
+        // Now allocate 10 TRACED_LAZY_FIN objects AND latch the block -> all 10 finalized!
+        tok = dct8_thread_attach(h1, 0);
+        void* latched_obj = nullptr;
+        for (int i = 0; i < 10; ++i) {
+            latched_obj = dct8_alloc_slow(tls, t1d.type_id);
+        }
+        dct8_mark_block_finalizable(latched_obj);
+        latched_obj = nullptr;
+        dct8_thread_detach(tok);
+        dct8_heap_collect(h1);
+        assert(g_lazy_fin_count.load() == 10);
+
+        // Test CARD_TABLE generational write barrier: write young child into mature parent!
+        tok = dct8_thread_attach(h1, 0);
+        auto* young_cb = static_cast<CallbackBox*>(dct8_alloc_slow(tls, t1c.type_id));
+        young_cb->tag  = 0x9999;
+        young_cb->a    = nullptr;
+        young_cb->b    = nullptr;
+        auto* mature_r = static_cast<RangeBox*>(
+            reinterpret_cast<void*>(static_cast<TaggedBox*>(walker_root)->slots[1]));
+        mature_r->items[0] = young_cb;
+        dct8_write_barrier(tls, mature_r);
+        young_cb = nullptr;
+        // Churn to force collections
+        for (int i = 0; i < 15'000; ++i) {
+            auto* tmp  = static_cast<TaggedBox*>(dct8_alloc_slow(tls, t1a.type_id));
+            tmp->tags  = 0;
+            tmp->header = static_cast<std::uint64_t>(i);
+        }
+        assert(static_cast<CallbackBox*>(mature_r->items[0])->tag == 0x9999);
+        dct8_thread_detach(tok);
+
+        dct8_remove_root_walker(h1, wid);
+        dct8_heap_destroy(h1);
+        dct8_heap_destroy(h2);
+    }
+
+    // ------------------------------------------------------------------------
+    // [6/10] Lock-Free MANUAL + Thread-Exit Orphan Reclamation + dct8_heap_stats_read(NULL)
+    // ------------------------------------------------------------------------
+    std::printf("[6/10] Testing lock-free MANUAL reclamation across thread exit & heap destroy...\n");
+    {
+        dct8_heap_stats pre_orph{};
+        dct8_heap_stats_read(nullptr, &pre_orph);
+
+        std::vector<void*> leaked_to_main;
+        std::uint32_t      stride_used = 0;
+
+        std::thread producer([&] {
+            dct8_heap_t*   th_heap = dct8_heap_create(nullptr);
+            dct8_type_meta mm{};
+            mm.byte_size    = 80;
+            mm.align        = 8;
+            mm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+            mm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+            mm.flags        = DCT8_TYPE_HOT_BIN;
+            auto h          = dct8_register_type(th_heap, &mm);
+            assert(h.type_id == 1 && h.hot_bin == 0 && h.stride_bytes == 80);
+            stride_used = h.stride_bytes;
+
+            dct8_thread_hot* tls = dct8_tls_hot();
+            std::uint64_t    tok = dct8_thread_attach(th_heap, 0);
+            leaked_to_main.reserve(600);
+            for (int i = 0; i < 600; ++i) {
+                // Exercise inline 4-insn hot-bin bump + dct8_alloc_slow!
+                dct8_bump_bin* bin  = &tls->bins[h.hot_bin];
+                std::uintptr_t p    = bin->cursor;
+                std::uintptr_t next = p + h.stride_bytes;
+                void*          obj  = nullptr;
+                if (next <= bin->limit) {
+                    bin->cursor = next;
+                    obj         = reinterpret_cast<void*>(p);
+                } else {
+                    obj = dct8_alloc_slow(tls, h.type_id);
+                }
+                assert(obj != nullptr);
+                assert(dct8_in_managed_pool_hot(tls, obj) == 1);
+                std::memset(obj, i & 0xFF, 80);
+                leaked_to_main.push_back(obj);
+            }
+            dct8_heap_stats live_st{};
+            dct8_heap_stats_read(th_heap, &live_st);
+            assert(live_st.manual_live_bytes == 600ULL * stride_used);
+
+            dct8_thread_detach(tok);
+            // Destroy heap WHILE all 600 MANUAL objects are still alive & held by main thread!
+            dct8_heap_destroy(th_heap);
+        });
+        producer.join();
+
+        dct8_heap_stats mid_orph{};
+        dct8_heap_stats_read(nullptr, &mid_orph);
+        assert(mid_orph.manual_live_bytes >= pre_orph.manual_live_bytes + 600ULL * stride_used);
+
+        // Free all 600 orphaned MANUAL objects concurrently from 4 threads (zero owner_heap deref!)
+        std::vector<std::thread> freers;
+        for (int t = 0; t < 4; ++t) {
+            freers.emplace_back([&, t] {
+                for (std::size_t i = static_cast<std::size_t>(t); i < leaked_to_main.size(); i += 4U) {
+                    dct8_manual_free(leaked_to_main[i]);
+                }
+            });
+        }
+        for (auto& f : freers) f.join();
+
+        dct8_heap_stats post_orph{};
+        dct8_heap_stats_read(nullptr, &post_orph);
+        assert(post_orph.manual_live_bytes == pre_orph.manual_live_bytes);
+    }
+
+    // ------------------------------------------------------------------------
+    // [7/10] `vec<T>` across Tier 1, Tier 2, Tier 3, & >4 MiB kLargeSpan
+    // ------------------------------------------------------------------------
+    std::printf("[7/10] Testing vec<T> (Tier 1/2/3 + >4 MiB kLargeSpan, 16 B SIMD align, GC tracing)...\n");
+    {
+        dct8::heap h({.collect_bytes = 2ULL << 20});
+        h.run([&](dct8::scope& s) {
+            // Tier 1 -> Tier 2 -> Tier 3 growth (double, pointer-free)
+            auto vd = dct8::vec<double>::with_capacity(s, 4);
+            assert((reinterpret_cast<std::uintptr_t>(vd.data()) & 15U) == 0);
+            for (int i = 0; i < 4000; ++i) vd.push_back(s, static_cast<double>(i) * 1.5);
+            assert(vd.size() == 4000);
+            assert((reinterpret_cast<std::uintptr_t>(vd.data()) & 15U) == 0);
+            auto vd_copy = vd.clone(s);
+            assert(vd_copy.size() == 4000 && vd_copy[3999] == 3999 * 1.5);
+
+            // >4 MiB kLargeSpan (600,000 doubles = 4.8 MiB!)
+            auto vbig = dct8::vec<double>::filled(s, 600'000, 42.25);
+            assert(vbig.size() == 600'000);
+            assert(vbig[0] == 42.25 && vbig[599'999] == 42.25);
+            assert(dct8_in_managed_pool(vbig.data()) == 1);
+            assert(dct8_in_managed_pool(&vbig[550'000]) == 1); // Multi-chunk interior pointer!
+
+            // vec<gc<GraphNode>> (CONTIGUOUS_RANGE) across Tier 1 -> Tier 2 -> Tier 3
+            auto vg = dct8::vec<dct8::gc<GraphNode>>::with_capacity(s, 8);
+            for (int i = 0; i < 1500; ++i) {
+                vg.push_back(s, s.make<GraphNode>(i * 3, nullptr, nullptr));
+            }
+            // Composite pointer-bearing vec<CompositePair> (CALLBACK)
+            auto vc = dct8::vec<CompositePair>::with_capacity(s, 4);
+            for (int i = 0; i < 200; ++i) {
+                vc.push_back(s, CompositePair{i, s.make<GraphNode>(i + 1000, nullptr, nullptr)});
+            }
+            // Move-only nested vec<vec<int>>
+            auto vn = dct8::vec<dct8::vec<int>>::with_capacity(s, 4);
+            for (int i = 0; i < 8; ++i) {
+                auto inner = dct8::vec<int>::filled(s, 10, i);
+                vn.emplace_back(s, std::move(inner));
+            }
+
+            // Mine #5a regression: trivially-copyable pointer-bearing struct Edge { gc<GraphNode> target; double weight; }
+            auto vedges = dct8::vec<TrivialEdge>::with_capacity(s, 8);
+            for (int i = 0; i < 300; ++i) {
+                vedges.push_back(s, TrivialEdge{s.make<GraphNode>(i + 5000, nullptr, nullptr), static_cast<double>(i) * 0.5});
+            }
+            // Mine #1 regression: >8 MiB vec<gc<GraphNode>> with ONLY an interior pointer past B + 4 MiB
+            // (specifically inside the first 160 KiB of continuation chunk B + 4 MiB AND B + 8 MiB!) across GC!
+            {
+                constexpr std::size_t kBigCount = 1'200'000; // 9.6 MiB > 8 MiB (spans 3 x 4 MiB chunks!)
+                auto                  vhuge     = dct8::vec<dct8::gc<GraphNode>>::with_size(s, kBigCount);
+                const std::uintptr_t  base_addr = reinterpret_cast<std::uintptr_t>(vhuge.data());
+                const std::uintptr_t  chunk0    = base_addr & ~(DCT8_CHUNK_SIZE - 1ULL);
+                // Pick an element inside the first 160 KiB of continuation chunk 1 (B + 4 MiB + 8 KiB)
+                // and continuation chunk 2 (B + 8 MiB + 8 KiB)!
+                const std::size_t idx_c1 = ((chunk0 + DCT8_CHUNK_SIZE + 8192ULL) - base_addr) / sizeof(dct8::gc<GraphNode>);
+                const std::size_t idx_c2 = ((chunk0 + 2ULL * DCT8_CHUNK_SIZE + 8192ULL) - base_addr) / sizeof(dct8::gc<GraphNode>);
+                assert(idx_c1 < kBigCount && idx_c2 < kBigCount);
+                vhuge[idx_c1] = s.make<GraphNode>(444444, nullptr, nullptr);
+                vhuge[idx_c2] = s.make<GraphNode>(888888, nullptr, nullptr);
+
+                // Drop the vec head handle; keep ONLY an interior pointer inside chunk1's first 160 KiB on stack!
+                dct8::gc<GraphNode>* volatile interior_c1 = &vhuge[idx_c1];
+                dct8::gc<GraphNode>* volatile interior_c2 = &vhuge[idx_c2];
+                assert(dct8_in_managed_pool(interior_c1) == 1);
+                assert(dct8_in_managed_pool(interior_c2) == 1);
+                vhuge = dct8::vec<dct8::gc<GraphNode>>{}; // clear head pointer!
+
+                // Churn and trigger GC while ONLY interior pointers in continuation chunks root the 9.6 MiB vec!
+                for (int i = 0; i < 40'000; ++i) (void)s.make<GraphNode>(i, nullptr, nullptr);
+                s.collect();
+
+                assert((*interior_c1)->weight == 444444);
+                assert((*interior_c2)->weight == 888888);
+            }
+
+            s.collect();
+            for (int i = 0; i < 1500; ++i) assert(vg[static_cast<std::size_t>(i)]->weight == i * 3);
+            for (int i = 0; i < 200; ++i) assert(vc[static_cast<std::size_t>(i)].val->weight == i + 1000);
+            for (int i = 0; i < 300; ++i) assert(vedges[static_cast<std::size_t>(i)].target->weight == i + 5000);
+            assert(vn.size() == 8 && vn[7][9] == 7);
+        });
+        h.collect();
+    }
+
+    // ------------------------------------------------------------------------
+    // [8/10] RAII `~T()`, `allocator<T>(scope&)` heap-binding & abort trap, nested heaps
+    // ------------------------------------------------------------------------
+    std::printf("[8/10] Testing RAII ~T(), heap-bound allocator<T>, & wrong-heap trap...\n");
     {
         assert(TrackedResource::live_count.load() == 0);
         {
-            pulse::space gc({.arena_bytes = 256ULL << 20, .collect_bytes = 256ULL << 10});
-            pulse::var<TrackedResource> kept(gc);
-            {
-                pulse::guard _(gc);
-                kept = pulse::make<TrackedResource>(999, new GraphNode{123, nullptr, nullptr});
-                for (int i = 0; i < 20'000; ++i) {
-                    (void)pulse::make<TrackedResource>(i, nullptr);
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            auto kept = h.run([&](dct8::scope& s) {
+                auto k = s.make<TrackedResource>(999, s.make<GraphNode>(123, nullptr, nullptr));
+                for (int i = 0; i < 15'000; ++i) {
+                    (void)s.make<TrackedResource>(i, nullptr);
                 }
-            }
-            gc.collect();
+                std::vector<std::int64_t, dct8::allocator<std::int64_t>> sv{dct8::allocator<std::int64_t>(s)};
+                for (std::int64_t i = 0; i < 2000; ++i) sv.push_back(i * 7);
+                assert(sv[1999] == 1999 * 7);
+
+                dct8::heap h2;
+                h2.run([&](dct8::scope& s2) {
+                    dct8::allocator<int> a1(s);
+                    dct8::allocator<int> a2(s2);
+                    assert(!(a1 == a2));
+                    assert(a2 == dct8::allocator<double>(s2));
+                    auto n2 = s2.make<GraphNode>(55, nullptr, nullptr);
+                    assert(n2->weight == 55);
+                });
+                return k;
+            });
+            h.collect();
             assert(kept->tag == 999 && kept->child->weight == 123);
             assert(TrackedResource::live_count.load() == 1);
         }
         assert(TrackedResource::live_count.load() == 0);
+
+        // Fork-isolated death test: allocator<T> used on wrong/unattached heap calls std::abort()!
+        std::fflush(stdout);
+        pid_t pid = ::fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            dct8::heap h1;
+            dct8::heap h2;
+            h1.run([&](dct8::scope& s1) {
+                dct8::allocator<int> a1(s1);
+                h2.run([&](dct8::scope&) {
+                    (void)a1.allocate(4); // Must std::abort()!
+                });
+            });
+            ::_exit(0);
+        }
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     }
 
-    std::printf("[5/7] Testing 8-thread concurrent allocation + spin-park safepoint + unmanaged isolation...\n");
+    // ------------------------------------------------------------------------
+    // [9/10] 8-Thread Concurrent GC, Dekker `scope::unmanaged(fn)`, & POSIX `fork()` Safety
+    // ------------------------------------------------------------------------
+    std::printf("[9/10] Testing 8-thread parallel GC, scope::unmanaged(fn), & POSIX fork() safety...\n");
     {
-        pulse::space gc({.arena_bytes = 1ULL << 30, .collect_bytes = 2ULL << 20});
-        std::vector<pulse::var<GraphNode>> thread_roots;
-        thread_roots.reserve(8);
-        for (int t = 0; t < 8; ++t) thread_roots.emplace_back(gc);
-
-        std::atomic<bool> stop_rt{false};
-        std::atomic<uint64_t> max_rt_tick_ns{0};
-
-        std::thread rt_probe([&] {
-            while (!stop_rt.load(std::memory_order_relaxed)) {
-                auto t0 = std::chrono::steady_clock::now();
-                auto* raw = new int64_t[16];
-                raw[0] = 42;
-                delete[] raw;
-                auto dt = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - t0).count());
-                uint64_t prev = max_rt_tick_ns.load(std::memory_order_relaxed);
-                while (dt > prev && !max_rt_tick_ns.compare_exchange_weak(prev, dt)) {}
-            }
-        });
+        dct8::heap                     h({.collect_bytes = 2ULL << 20});
+        std::vector<dct8::root<GraphNode>> thread_roots(8);
+        std::vector<std::int64_t>      expected_sums(8, 0);
 
         std::vector<std::thread> workers;
-        std::vector<int64_t> expected_sums(8, 0);
         for (int t = 0; t < 8; ++t) {
             workers.emplace_back([&, t] {
-                pulse::guard _(gc);
-                thread_roots[t] = legacy_make_tree(9, t + 1);
-                expected_sums[t] = legacy_sum_tree(thread_roots[t]);
-                for (int iter = 0; iter < 400; ++iter) {
-                    GraphNode* tmp = legacy_make_tree(7, iter);
-                    if (legacy_sum_tree(tmp) < 0) std::abort();
-                    if (iter == 200) {
-                        pulse::unmanaged_guard u;
-                        auto* ext = new GraphNode{777, nullptr, nullptr};
-                        assert(!pulse::detail::in_any_pulse_arena(ext));
-                        delete ext;
+                h.run([&](dct8::scope& s) {
+                    auto tr          = make_tree(s, 9, t + 1);
+                    thread_roots[t]  = s.pin(tr);
+                    expected_sums[t] = sum_tree(tr);
+                    for (int iter = 0; iter < 300; ++iter) {
+                        auto tmp = make_tree(s, 7, iter);
+                        if (sum_tree(tmp) < 0) std::abort();
+                        if (iter == 150) {
+                            int v = s.unmanaged([&] {
+                                std::this_thread::yield();
+                                return t + 100;
+                            });
+                            assert(v == t + 100);
+                        }
                     }
-                }
+                });
             });
         }
         for (auto& w : workers) w.join();
-        stop_rt.store(true);
-        rt_probe.join();
-
         for (int t = 0; t < 8; ++t) {
-            assert(legacy_sum_tree(thread_roots[t]) == expected_sums[t]);
+            assert(sum_tree(thread_roots[t].as_gc()) == expected_sums[t]);
         }
-        auto st = gc.get_stats();
-        std::printf("      8-Thread Collections: %zu (Minor: %zu) | Avg GC Pause: %.1f us | RT Max Op: %.2f us\n",
-                    st.collections, st.minor_collections,
-                    st.collections ? (st.total_pause_ns / 1000.0 / st.collections) : 0.0,
-                    max_rt_tick_ns.load() / 1000.0);
-    }
 
-    std::printf("[6/7] Testing runtime CPU cache topology detection & heterogeneous per-core L2 adaptation...\n");
-    {
-        const auto& topo = pulse::detected_cache_topology();
-        std::printf("      Detected CPU: %zuP/%zuL cores (%zu perf levels, hetero=%s) | line=%zu B | L1D=%zu KiB | L2=[%zu..%zu] KiB | total L2=%.2f MiB | total L3=%.2f MiB\n",
-                    topo.physical_cores, topo.logical_cores, topo.perf_levels,
-                    topo.is_heterogeneous ? "yes" : "no",
-                    topo.cache_line_bytes, topo.l1d_bytes >> 10,
-                    topo.min_l2_cluster_bytes >> 10, topo.l2_per_cluster_bytes >> 10,
-                    topo.total_l2_bytes / (1024.0 * 1024.0),
-                    topo.total_l3_bytes / (1024.0 * 1024.0));
-        std::printf("      Auto Per-Core Eden: min=%.2f MiB (E-core) .. max=%.2f MiB (P-core) | 1T Nursery=%.2f MiB | Shared=%.2f MiB | Highway=%s\n",
-                    topo.min_core_eden_bytes / (1024.0 * 1024.0),
-                    topo.max_core_eden_bytes / (1024.0 * 1024.0),
-                    topo.single_thread_nursery_bytes / (1024.0 * 1024.0),
-                    topo.default_collect_bytes / (1024.0 * 1024.0),
-                    hwy::TargetName(HWY_TARGET));
-        std::printf("      Per-Logical-CPU Eden Map (KiB):");
-        for (size_t c = 0; c < topo.logical_cores && c < 32; ++c) {
-            std::printf(" cpu%zu=%u", c, topo.cpu_eden_bytes[c] >> 10);
+        // POSIX fork() safety: parent has live traced roots & active MANUAL blocks!
+        dct8_heap_t*   fh = dct8_heap_create(nullptr);
+        dct8_type_meta fm{};
+        fm.byte_size    = 64;
+        fm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+        fm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+        fm.flags        = DCT8_TYPE_HOT_BIN;
+        auto fhandle    = dct8_register_type(fh, &fm);
+
+        dct8_thread_hot* tls = dct8_tls_hot();
+        std::uint64_t    tok = dct8_thread_attach(fh, 0);
+        void*            mp0 = dct8_alloc_slow(tls, fhandle.type_id);
+        assert(mp0 != nullptr);
+        std::memset(mp0, 0x5A, 64);
+
+        std::fflush(stdout);
+        pid_t fpid = ::fork();
+        assert(fpid >= 0);
+        if (fpid == 0) {
+            // Child frees parent's MANUAL object & allocates + collects in traced heap!
+            dct8_manual_free(mp0);
+            h.collect();
+            auto r = h.run([&](dct8::scope& s) { return make_tree(s, 6, 3); });
+            if (sum_tree(r.as_gc()) <= 0) ::_exit(2);
+            ::_exit(0);
         }
-        std::printf("\n");
+        int fstatus = 0;
+        ::waitpid(fpid, &fstatus, 0);
+        assert(WIFEXITED(fstatus) && WEXITSTATUS(fstatus) == 0);
 
-        assert(topo.physical_cores >= 1 && topo.logical_cores >= topo.physical_cores);
-        assert(topo.cache_line_bytes >= 32 && topo.cache_line_bytes <= 256);
-        assert(topo.l1d_bytes >= (16ULL << 10));
-        assert(topo.min_l2_cluster_bytes >= (128ULL << 10));
-        assert(topo.l2_per_cluster_bytes >= topo.min_l2_cluster_bytes);
-        assert(topo.total_l2_bytes >= topo.l2_per_cluster_bytes);
-        assert(topo.min_core_eden_bytes <= topo.max_core_eden_bytes);
-        assert((topo.min_core_eden_bytes & (pulse::detail::kBlockSize - 1)) == 0);
-        assert((topo.max_core_eden_bytes & (pulse::detail::kBlockSize - 1)) == 0);
-        assert((topo.default_collect_bytes & (pulse::detail::kBlockSize - 1)) == 0);
-
-        // Verify heterogeneous E-core vs P-core execution & dynamic cross-core re-entry
-        pulse::space auto_gc;
-        pulse::space custom_eden_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 4ULL << 20, .eden_bytes = 512ULL << 10});
-        std::thread e_worker([&] {
-            #if defined(__APPLE__)
-            ::pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-            #endif
-            pulse::guard _(auto_gc);
-            for (int i = 0; i < 60'000; ++i) {
-                auto* p = new GraphNode{i, nullptr, nullptr};
-                asm volatile("" : : "r"(p) : "memory");
-            }
-        });
-        std::thread p_worker([&] {
-            #if defined(__APPLE__)
-            ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-            #endif
-            pulse::guard _(auto_gc);
-            for (int i = 0; i < 60'000; ++i) {
-                auto* p = new GraphNode{i, nullptr, nullptr};
-                asm volatile("" : : "r"(p) : "memory");
-            }
-        });
-        e_worker.join();
-        p_worker.join();
-
-        custom_eden_gc.run([&] {
-            for (int i = 0; i < 40'000; ++i) {
-                auto* p = new GraphNode{i, nullptr, nullptr};
-                asm volatile("" : : "r"(p) : "memory");
-            }
-        });
-        assert(custom_eden_gc.get_stats().collections >= 1);
+        dct8_manual_free(mp0);
+        dct8_thread_detach(tok);
+        dct8_heap_destroy(fh);
     }
 
-    // [8] Verify `pulse::lexical_region` nested LIFO rewind & overflow safety
+    // ------------------------------------------------------------------------
+    // [10/10] Explicit opt-in `collection_mode::generational_write_watch` & SIG_DFL restore+raise
+    // ------------------------------------------------------------------------
+    std::printf("[10/10] Testing opt-in MMU PROT_READ write-watch & SIG_DFL non-DCT8 fault chaining...\n");
     {
-        const uint64_t m_outer = pulse::lexical_region::enter();
-        auto* p_small = static_cast<uint64_t*>(pulse::lexical_region::alloc(64));
-        assert(p_small != nullptr);
-        p_small[0] = 0xCAFEBABE12345678ULL;
-        auto* p_outer_big = static_cast<uint64_t*>(pulse::lexical_region::alloc(64ULL << 20));
-        assert(p_outer_big != nullptr);
-        p_outer_big[0] = 0x1122334455667788ULL;
+        dct8::heap ww({.collect_bytes = 512ULL << 10, .mode = dct8::collection_mode::generational_write_watch});
+        auto       mature_root = ww.run([&](dct8::scope& s) { return make_tree(s, 11, 5); });
+        ww.collect(); // Seals mature_root blocks PROT_READ!
 
-        const uint64_t m_inner = pulse::lexical_region::enter();
-        auto* p_inner_big = static_cast<uint64_t*>(pulse::lexical_region::alloc(32ULL << 20));
-        assert(p_inner_big != nullptr);
-        p_inner_big[0] = 0x99AABBCCDDEEFF00ULL;
-        pulse::lexical_region::leave(m_inner);
+        ww.run([&](dct8::scope& s) {
+            auto young_leaf = s.make<GraphNode>(7777777, s.make<GraphNode>(8888888, nullptr, nullptr), nullptr);
+            // Raw write into PROT_READ mature block (zero software barrier!)
+            mature_root->left->right->left = young_leaf;
 
-        // Outer allocations must remain intact after inner lexical rewind!
-        assert(p_small[0] == 0xCAFEBABE12345678ULL);
-        assert(p_outer_big[0] == 0x1122334455667788ULL);
-        pulse::lexical_region::leave(m_outer);
+            for (int i = 0; i < 200'000; ++i) {
+                auto p = s.make<GraphNode>(i, nullptr, nullptr);
+                asm volatile("" : : "r"(p.get()) : "memory");
+            }
+            assert(mature_root->left->right->left);
+            assert(mature_root->left->right->left->weight == 7777777);
+            assert(mature_root->left->right->left->left->weight == 8888888);
+        });
+        auto st = ww.stats();
+        std::printf("       Write-watch verified across %llu collections (%llu minor)!\n",
+                    static_cast<unsigned long long>(st.collections),
+                    static_cast<unsigned long long>(st.minor_collections));
+        assert(st.minor_collections >= 1);
 
-        const uint64_t m_reuse = pulse::lexical_region::enter();
-        auto* p_reused = static_cast<uint64_t*>(pulse::lexical_region::alloc(64));
-        assert(p_reused == p_small); (void)p_reused;
-        pulse::lexical_region::leave(m_reuse);
+        // Defect #3 verification: real SIGSEGV outside DCT8 terminates by signal (SIG_DFL + raise), NOT _Exit(139)!
+        std::fflush(stdout);
+        pid_t spid = ::fork();
+        assert(spid >= 0);
+        if (spid == 0) {
+            volatile int* bad_ptr = nullptr;
+            *bad_ptr              = 1;
+            ::_exit(0);
+        }
+        int sstatus = 0;
+        ::waitpid(spid, &sstatus, 0);
+        assert(WIFSIGNALED(sstatus) && (WTERMSIG(sstatus) == SIGSEGV || WTERMSIG(sstatus) == SIGBUS));
     }
 
-    std::printf("[8/8] ALL PulseGC correctness, lexical_region, topology adaptation, MMU write-watch & concurrency tests PASSED!\n");
+    // ------------------------------------------------------------------------
+    // [11/12] >4 MiB kLargeSpan card-table Minor GC remembered set
+    // ------------------------------------------------------------------------
+    std::printf("[11/12] Testing >4 MiB kLargeSpan card-table barrier & Minor GC...\n");
+    {
+        struct LargePtrArray {
+            std::uint64_t count;
+            std::uint64_t pad;
+            void*         items[1]; // flexible tail
+        };
+        struct LeafBox {
+            std::uint64_t magic;
+            std::uint64_t tag;
+        };
+
+        dct8_heap_config cfg{};
+        cfg.collect_bytes = 512ULL << 10;
+        cfg.barrier_mode  = DCT8_BARRIER_CARD_TABLE;
+        dct8_heap_t* h    = dct8_heap_create(&cfg);
+        assert(h != nullptr);
+
+        dct8_type_meta arr_meta{};
+        arr_meta.byte_size               = 0; // variable-size
+        arr_meta.align                   = 16;
+        arr_meta.reclaim_mode            = DCT8_RECLAIM_TRACED;
+        arr_meta.scan_kind               = DCT8_SCAN_CONTIGUOUS_RANGE;
+        arr_meta.scan.range.start_offset = 16;
+        arr_meta.scan.range.count_offset = 0;
+        arr_meta.scan.range.count_bytes  = 8;
+        dct8_type_handle arr_h           = dct8_register_type(h, &arr_meta);
+        assert(arr_h.type_id != DCT8_INVALID_TYPE);
+
+        dct8_type_meta leaf_meta{};
+        leaf_meta.byte_size    = sizeof(LeafBox);
+        leaf_meta.align        = 8;
+        leaf_meta.reclaim_mode = DCT8_RECLAIM_TRACED;
+        leaf_meta.scan_kind    = DCT8_SCAN_POINTER_FREE;
+        leaf_meta.flags        = DCT8_TYPE_HOT_BIN;
+        dct8_type_handle leaf_h = dct8_register_type(h, &leaf_meta);
+        assert(leaf_h.type_id != DCT8_INVALID_TYPE);
+
+        dct8_thread_hot* tls = dct8_tls_hot();
+        std::uint64_t    tok = dct8_thread_attach(h, 0);
+
+        // Allocate a >5 MiB multi-chunk kLargeSpan (> 4 MiB chunk boundary!)
+        constexpr std::size_t kSlots      = (5ULL << 20) / sizeof(void*);
+        constexpr std::size_t kAllocBytes = 16U + kSlots * sizeof(void*);
+        auto*                 arr         = static_cast<LargePtrArray*>(dct8_alloc_bytes(tls, arr_h.type_id, kAllocBytes, 16));
+        assert(arr != nullptr);
+        arr->count = kSlots;
+        arr->pad   = 0;
+        std::memset(arr->items, 0, kSlots * sizeof(void*));
+
+        std::uintptr_t* root_slot = dct8_root_alloc(h, reinterpret_cast<std::uintptr_t>(arr));
+        assert(root_slot != nullptr);
+
+        // Major GC promotes kLargeSpan to kWpMatureClean and clears its head card.
+        dct8_heap_collect(h);
+
+        // Store a newly allocated young LeafBox past +4.5 MiB (in continuation chunk 1!),
+        // and emit ONLY the 3-instruction object-head card mark on `arr`!
+        constexpr std::size_t kDeepIdx = (4608ULL << 10) / sizeof(void*);
+        static_assert(kDeepIdx < kSlots);
+        {
+            auto* young = static_cast<LeafBox*>(dct8_alloc_slow(tls, leaf_h.type_id));
+            assert(young != nullptr);
+            young->magic        = 0xC0FFEE1234567890ULL;
+            young->tag          = 0xDEADBEEF42ULL;
+            arr->items[kDeepIdx] = young;
+            dct8_write_barrier_unchecked(arr);
+        }
+
+        // Churn > 2 MiB of garbage to trigger Minor GC(s) without keeping `young` on the C++ stack!
+        for (int i = 0; i < 160'000; ++i) {
+            auto* junk = static_cast<LeafBox*>(dct8_alloc_slow(tls, leaf_h.type_id));
+            assert(junk != nullptr);
+            junk->magic = static_cast<std::uint64_t>(i);
+            junk->tag   = static_cast<std::uint64_t>(i ^ 0x55AA);
+        }
+
+        dct8_heap_stats st{};
+        dct8_heap_stats_read(h, &st);
+        assert(st.minor_collections >= 1);
+
+        auto* survived = static_cast<LeafBox*>(arr->items[kDeepIdx]);
+        assert(survived != nullptr);
+        assert(survived->magic == 0xC0FFEE1234567890ULL);
+        assert(survived->tag == 0xDEADBEEF42ULL);
+
+        dct8_root_free(h, root_slot);
+        dct8_thread_detach(tok);
+        dct8_heap_destroy(h);
+    }
+
+    // ------------------------------------------------------------------------
+    // [12/12] Multi-heap per-thread L2-aware Eden scaling
+    // ------------------------------------------------------------------------
+    std::printf("[12/12] Testing multi-heap concurrent L2-aware Eden scaling...\n");
+    {
+        constexpr int            kHeaps = 8;
+        std::vector<std::thread> threads;
+        std::atomic<int>         ready{0};
+        std::atomic<int>         ok{0};
+        threads.reserve(kHeaps);
+        for (int t = 0; t < kHeaps; ++t) {
+            threads.emplace_back([&, t] {
+                dct8::heap h{}; // automatic L2-scaled eden_bytes (cfg.eden_bytes == 0)
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (ready.load(std::memory_order_acquire) < kHeaps) {
+                    std::this_thread::yield();
+                }
+                int sum = h.run([&](dct8::scope& s) {
+                    int acc = 0;
+                    for (int iter = 0; iter < 600; ++iter) {
+                        auto tree = make_tree(s, 7, t + iter);
+                        acc += sum_tree(tree);
+                    }
+                    return acc;
+                });
+                auto st = h.stats();
+                if (sum != 0 && st.collections >= 1) ok.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& th : threads) th.join();
+        assert(ok.load(std::memory_order_acquire) == kHeaps);
+    }
+
+    // ------------------------------------------------------------------------
+    // [13/13] Review regressions: ephemeral Tier-3/LargeSpan free, Tier-3 Eden GC,
+    //         promoted kWpMatureDirty card-table Minor GC, vec<Vec3> alignof=4,
+    //         fin_bin ICF-proof tag, and >32-deep nested heap::run()
+    // ------------------------------------------------------------------------
+    std::printf("[13/13] Testing pre-PR review regression suite...\n");
+    {
+        // (1) Ephemeral heap::run() must free Tier-3 and >4 MiB kLargeSpan spans (zero leak!)
+        {
+            dct8::heap h{};
+            for (int iter = 0; iter < 16; ++iter) {
+                const std::uintptr_t large_addr = h.run([&](dct8::scope& s) -> std::uintptr_t {
+                    dct8::vec<double> t3;
+                    t3.reserve(s, 16'000); // ~128 KiB Tier-3 span
+                    for (int i = 0; i < 16'000; ++i) t3.push_back(s, static_cast<double>(i));
+
+                    dct8::vec<double> huge;
+                    huge.reserve(s, 600'000); // ~4.8 MiB kLargeSpan
+                    huge.push_back(s, 42.5);
+                    assert(dct8_in_managed_pool(huge.data()) == 1U);
+                    return reinterpret_cast<std::uintptr_t>(huge.data());
+                });
+                // Ephemeral scope exited -> kLargeSpan must have been unmapped & cleared from chunk_bitmap!
+                assert(dct8_in_managed_pool(reinterpret_cast<const void*>(large_addr)) == 0U);
+            }
+        }
+
+        // (2) Single-threaded Eden loop allocating >8 KiB Tier-3 vec<double> must trigger Eden GC!
+        {
+            dct8::heap h({.eden_bytes = 512ULL << 10});
+            h.run([&](dct8::scope& s) {
+                double sink = 0.0;
+                for (int i = 0; i < 64; ++i) {
+                    dct8::vec<double> tmp;
+                    tmp.reserve(s, 8'192); // 64 KiB Tier-3 span (> 8 KiB)
+                    tmp.push_back(s, static_cast<double>(i));
+                    sink += tmp[0];
+                }
+                assert(sink > 0.0);
+            });
+            assert(h.stats().collections >= 1);
+        }
+
+        // (3) Freshly-promoted kWpMatureDirty block under DCT8_BARRIER_CARD_TABLE with zero post-promotion write
+        {
+            struct Holder {
+                void*         child;
+                std::uint64_t pad[15]; // 128 B -> 256 slots/block
+            };
+            struct Leaf {
+                std::uint64_t magic;
+                std::uint64_t pad[3]; // 32 B
+            };
+
+            dct8_heap_config cfg{};
+            cfg.collect_bytes = 256ULL << 10;
+            cfg.barrier_mode  = DCT8_BARRIER_CARD_TABLE;
+            dct8_heap_t* h    = dct8_heap_create(&cfg);
+            assert(h != nullptr);
+
+            dct8_type_meta hm{};
+            hm.byte_size     = sizeof(Holder);
+            hm.align         = 8;
+            hm.reclaim_mode  = DCT8_RECLAIM_TRACED;
+            hm.scan_kind     = DCT8_SCAN_BITMAP64;
+            hm.flags         = DCT8_TYPE_HOT_BIN;
+            hm.scan.bitmap64 = 1ULL;
+            auto hh          = dct8_register_type(h, &hm);
+            assert(hh.type_id != DCT8_INVALID_TYPE);
+
+            dct8_type_meta lm{};
+            lm.byte_size    = sizeof(Leaf);
+            lm.align        = 8;
+            lm.reclaim_mode = DCT8_RECLAIM_TRACED;
+            lm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+            lm.flags        = DCT8_TYPE_HOT_BIN;
+            auto lh         = dct8_register_type(h, &lm);
+            assert(lh.type_id != DCT8_INVALID_TYPE);
+
+            dct8_thread_hot* tls = dct8_tls_hot();
+            std::uint64_t    tok = dct8_thread_attach(h, 0);
+
+            auto alloc_hot = [&](dct8_type_handle th) -> void* {
+                dct8_bump_bin& b    = tls->bins[th.hot_bin];
+                std::uintptr_t p    = b.cursor;
+                std::uintptr_t next = p + th.stride_bytes;
+                if (p != 0 && next <= b.limit) {
+                    b.cursor = next;
+                    return reinterpret_cast<void*>(p);
+                }
+                return dct8_alloc_slow(tls, th.type_id);
+            };
+
+            // Fill >65% of one Holder block (180/256 slots) so it promotes at survive_age == 3.
+            std::vector<std::uintptr_t*> roots;
+            std::vector<Holder*>         holders;
+            for (int i = 0; i < 180; ++i) {
+                auto* ho = static_cast<Holder*>(alloc_hot(hh));
+                assert(ho != nullptr);
+                ho->child = nullptr;
+                holders.push_back(ho);
+                roots.push_back(dct8_root_alloc(h, reinterpret_cast<std::uintptr_t>(ho)));
+            }
+
+            // Age 1 -> Age 2 (still nursery!)
+            dct8_heap_collect(h);
+            dct8_heap_collect(h);
+
+            // Attach a brand-new nursery Leaf while Holder block is STILL nursery (no write barrier!).
+            {
+                auto* young = static_cast<Leaf*>(alloc_hot(lh));
+                assert(young != nullptr);
+                young->magic      = 0xCAFEBABE12345678ULL;
+                holders[0]->child = young;
+            }
+
+            // Age 2 -> Age 3 Major GC: Holder block promotes to kWpMatureDirty (cards == 0!),
+            // while young Leaf (1/1024 slots) remains in nursery_blocks_!
+            dct8_heap_collect(h);
+
+            // Churn > 2.5 MiB of garbage to trigger Minor GC(s) with ZERO post-promotion write to holders[0]!
+            for (int i = 0; i < 90'000; ++i) {
+                auto* junk = static_cast<Leaf*>(alloc_hot(lh));
+                assert(junk != nullptr);
+                junk->magic = static_cast<std::uint64_t>(i);
+            }
+
+            dct8_heap_stats st{};
+            dct8_heap_stats_read(h, &st);
+            assert(st.minor_collections >= 1);
+            auto* survived = static_cast<Leaf*>(holders[0]->child);
+            assert(survived != nullptr && survived->magic == 0xCAFEBABE12345678ULL);
+
+            for (auto* rs : roots) dct8_root_free(h, rs);
+            dct8_thread_detach(tok);
+            dct8_heap_destroy(h);
+        }
+
+        // (4) Non-aggregate sub-word-aligned vec<Vec3> (sizeof=12, alignof=4) & Tiny4 (sizeof=4)
+        {
+            class Tiny4 {
+                int v_;
+            public:
+                Tiny4() noexcept : v_(0) {}
+                explicit Tiny4(int x) noexcept : v_(x) {}
+                int get() const noexcept { return v_; }
+            };
+            static_assert(!std::is_aggregate_v<Tiny4>);
+            static_assert(sizeof(Tiny4) == 4 && !dct8::detail::type_has_any_ptr<Tiny4>());
+
+            class Vec3 {
+                float x_, y_, z_;
+            public:
+                Vec3() noexcept : x_(0), y_(0), z_(0) {}
+                Vec3(float x, float y, float z) noexcept : x_(x), y_(y), z_(z) {}
+                float sum() const noexcept { return x_ + y_ + z_; }
+            };
+            static_assert(!std::is_aggregate_v<Vec3>);
+            static_assert(sizeof(Vec3) == 12 && alignof(Vec3) == 4 && std::is_trivially_destructible_v<Vec3>);
+
+            dct8::heap h({.collect_bytes = 256ULL << 10});
+            h.run([&](dct8::scope& s) {
+                dct8::vec<Tiny4> vt;
+                for (int i = 0; i < 100; ++i) vt.push_back(s, Tiny4(i));
+
+                for (int cnt : {1, 3, 17, 1001}) {
+                    dct8::vec<Vec3> v3;
+                    for (int i = 0; i < cnt; ++i) {
+                        v3.push_back(s, Vec3(static_cast<float>(i), 1.0f, 2.0f));
+                    }
+                    s.collect();
+                    assert(v3.size() == static_cast<std::size_t>(cnt));
+                    assert(v3[0].sum() == 3.0f);
+                    assert(v3[static_cast<std::size_t>(cnt - 1)].sum() == static_cast<float>(cnt - 1) + 3.0f);
+                }
+                assert(vt[99].get() == 99);
+            });
+        }
+
+        // (5) fin_bin ICF-proof tag (different strides & masks with empty ~T()) + >32 nested heap::run()
+        {
+            static std::atomic<int> fin_a_dtors{0};
+            static std::atomic<int> fin_b_dtors{0};
+            struct FinSmall {
+                std::uint64_t a = 1;
+                std::uint64_t b = 2;
+                ~FinSmall() { fin_a_dtors.fetch_add(1, std::memory_order_relaxed); }
+            };
+            struct FinLargePtr {
+                dct8::gc<GraphNode> node;
+                std::uint64_t       pad[7]{};
+                ~FinLargePtr() { fin_b_dtors.fetch_add(1, std::memory_order_relaxed); }
+            };
+            static_assert(sizeof(FinSmall) != sizeof(FinLargePtr));
+
+            dct8::heap h{};
+            h.run([&](dct8::scope& s) {
+                auto g = s.make<GraphNode>(999, nullptr, nullptr);
+                for (int i = 0; i < 50; ++i) {
+                    auto fa = s.make<FinSmall>();
+                    auto fb = s.make<FinLargePtr>(g);
+                    assert(fa->a == 1 && fb->node->weight == 999);
+                }
+            });
+            h.collect();
+            assert(fin_a_dtors.load() == 50 && fin_b_dtors.load() == 50);
+
+            // 48-deep nested heap::run() (exceeds old 32-entry fixed stack!)
+            auto recurse = [&](auto&& self, int depth) -> int {
+                if (depth == 0) return 1;
+                return h.run([&](dct8::scope& s) {
+                    auto n = s.make<GraphNode>(depth, nullptr, nullptr);
+                    return n->weight + self(self, depth - 1);
+                });
+            };
+            assert(recurse(recurse, 48) == 1 + (48 * 49) / 2);
+        }
+    }
+
+    std::printf("[13/13] ALL DCT8 1.0 Layers 0/1/2 tests PASSED!\n");
     return 0;
 }

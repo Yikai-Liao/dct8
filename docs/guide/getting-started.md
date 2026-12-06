@@ -1,12 +1,12 @@
 # Getting started
 
-DCT8 is a header-only C++20 memory substrate providing a zero-dependency 4 GiB virtual-cage lexical arena (`dct8::lexical_arena`) and an isolated, hardware write-watched generational garbage collector (`dct8::space`) for plain C++ structs and classes. See [shared semantics](../../conformance/semantics.md) for the exact memory and isolation contracts.
+DCT8 1.0 is a compiled C++20 / C11 memory substrate (`libdct8.a` + opt-in `libdct8_interpose.a`) providing a demand-paged lexical scratch arena (`<dct8/lexical_arena.hpp>`), a language-neutral VM/JIT substrate (`<dct8/jit_abi.h>`), and an isolated local tracing garbage collector (`<dct8/gc.hpp>`) built over unbounded 4 MiB self-describing chunks. See [architecture v1](../design/architecture-v1.md) for the exact build targets and layer contracts.
 
 ## Requirements
 
-- C++20 compiler (Clang or GCC on macOS ARM64 or Linux x86_64/ARM64).
+- C++20 compiler (Clang 15+ or GCC 11+ on macOS ARM64 or Linux x86_64/ARM64).
 - CMake 3.22+.
-- [Google Highway](https://github.com/google/highway) (required by `<dct8/dct8.hpp>`; discovered via CMake config, `pkg-config`, or fetched automatically by CMake). `<dct8/lexical_arena.hpp>` has zero Highway dependency and can be included directly from `cpp/include` without linking Highway.
+- [Google Highway](https://github.com/google/highway) (mandatory `PRIVATE` dependency of `dct8::dct8`, isolated inside `cpp/src/mark_sweep_simd.cpp` with `HWY_DYNAMIC_DISPATCH`; discovered via CMake config, `pkg-config`, or fetched automatically by CMake).
 
 ## Install with CMake FetchContent
 
@@ -19,49 +19,50 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(dct8)
 
+# Core library (Layers 0, 1, 2 — never overrides global ::operator new/delete)
 target_link_libraries(my_app PRIVATE dct8::dct8)
-```
 
-For consumers that only need `<dct8/lexical_arena.hpp>` (such as JIT runtimes), adding `cpp/include` to the include path avoids both Google Highway and global `operator new` interposition.
+# Optional Layer 3: opt-in scoped ::operator new/delete interposition
+# target_link_libraries(my_app PRIVATE dct8::interpose)
+```
 
 ## Choose an API
 
 | You want to | Use |
 |---|---|
-| Allocate sub-nanosecond LIFO scratch inside a 4 GiB isolated virtual cage | `dct8::lexical_arena::enter()` / `alloc(bytes)` / `leave(mark)` |
-| Test in 1 ALU op whether a pointer belongs to the lexical cage | `dct8::lexical_arena::in_cage(ptr)` |
-| Create an isolated local GC heap | `dct8::space gc(dct8::config{...})` |
-| Route unmodified `new` / `delete` in a lexical scope into `gc` | `dct8::guard _(gc)` or `gc.run([&] { ... })` |
-| Pin a persistent root across collections | `dct8::var<T> root(gc)` |
-| Allocate with compile-time `NOSCAN` routing and RAII `~T()` finalization | `dct8::make<T>(args...)` |
-| Escape a managed scope for blocking I/O or real-time work | `dct8::unmanaged_guard _` |
-| Cooperate with parallel safepoints inside non-allocating spin loops | `dct8::poll()` |
+| Allocate 64-byte-aligned RAII LIFO scratch with O(1) rewind | `<dct8/lexical_arena.hpp>` (`dct8::lexical_scope`, `dct8::lexical_arena::in_cage`) |
+| Drive a dynamic-language JIT or VM heap from C11/C++20 | `<dct8/jit_abi.h>` (`dct8_heap_create`, `dct8_register_type`, `dct8_thread_hot`, `dct8_manual_free`) |
+| Create an isolated signal-free local C++20 GC heap | `<dct8/gc.hpp>` (`dct8::heap`, `heap::run([](dct8::scope& s) { ... })`) |
+| Allocate managed objects with compile-time `NOSCAN` routing and `~T()` | `s.make<T>(args...)` -> `dct8::gc<T>` |
+| Pin a persistent off-heap root across collections | `s.pin(p)` -> `dct8::root<T>` (or return `gc<T>` from `heap::run`) |
+| Use a trivially destructible GC-backed dynamic array | `dct8::vec<T>` (`with_size`, `filled`, `emplace_back`, `clone`) |
+| Bind an STL container to a specific GC heap | `dct8::allocator<T>(s)` |
+| Escape a managed scope for blocking I/O or real-time work | `s.unmanaged([&] { ... })` |
+| Route unmodified `new` / `delete` inside `heap::run` | Link `dct8::interpose` (0.0 ns bypass on unmanaged threads) |
 
-## Using `dct8::lexical_arena`
+## Using `dct8::lexical_scope` (Layer 0)
 
 ```cpp
 #include <dct8/lexical_arena.hpp>
 #include <cassert>
-#include <cstdint>
 
 void run_jit_frame() {
-    const std::uint64_t mark = dct8::lexical_arena::enter();
-    auto* buf = static_cast<std::uint64_t*>(dct8::lexical_arena::alloc(256));
-    assert(dct8::lexical_arena::in_cage(buf));
-    buf[0] = 42;
-    dct8::lexical_arena::leave(mark); // Single-store LIFO rewind
-}
+    dct8::lexical_scope scratch;
+    auto tile = scratch.alloc_array<double>(1024); // 64 B aligned for Highway SIMD
+    assert(dct8::lexical_arena::in_cage(tile.data()));
+    tile[0] = 42.0;
+} // Single-store LIFO rewind; 4 MiB thread slices recycle on thread exit
 ```
 
-## Using `dct8::space` (zero-intrusion tracing GC)
+## Using `dct8::heap` and `dct8::scope` (Layer 2)
 
 ```cpp
 #include <dct8/dct8.hpp>
 
 struct GraphNode {
-    int64_t    weight;
-    GraphNode* left;
-    GraphNode* right;
+    int64_t             weight;
+    dct8::gc<GraphNode> left;
+    dct8::gc<GraphNode> right;
 };
 
 struct Embedding128 {
@@ -69,28 +70,22 @@ struct Embedding128 {
 };
 
 int main() {
-    dct8::space gc;
-    dct8::var<GraphNode> persistent_root(gc);
+    dct8::heap gc; // Default: signal-free collection_mode::full (zero SIGSEGV/SIGBUS)
 
-    {
-        dct8::guard _(gc);
-        auto* a = new GraphNode{1, nullptr, nullptr};
-        auto* b = new GraphNode{2, a, nullptr};
+    auto persistent = gc.run([&](dct8::scope& s) {
+        auto a = s.make<GraphNode>(1, nullptr, nullptr);
+        auto b = s.make<GraphNode>(2, a, nullptr);
         a->right = b; // Cyclic graphs are reclaimed automatically
 
-        auto* emb = dct8::make<Embedding128>();
+        auto emb = s.make<Embedding128>();
         emb->v[0] = 1.0f;
-        persistent_root = a;
-    }
+        return a; // Auto-pinned to dct8::root<GraphNode>
+    });
 
     gc.collect();
-}
+} // `persistent` is destroyed before `gc`
 ```
 
-## Disabling global `operator new` override
+## Opt-in generational MMU write-watch and `dct8::interpose`
 
-Define `DCT8_DISABLE_GLOBAL_NEW_OVERRIDE` before including `<dct8/dct8.hpp>` if you want to opt out of global `operator new`/`delete` interposition and allocate exclusively through `dct8::make<T>(...)` and `dct8::allocator<T>`.
-
-## Legacy `pulse` compatibility
-
-Through 0.x, `<pulse/lexical_arena.hpp>`, `<pulse/pulse_gc.hpp>`, `namespace pulse`, and the CMake aliases `pulsegc::pulsegc` and `pulse_gc` remain available as thin forwarding aliases. New code should include `<dct8/dct8.hpp>` or `<dct8/lexical_arena.hpp>` and link `dct8::dct8`.
+Pass `dct8::heap_options{.mode = dct8::collection_mode::generational_write_watch}` to opt into lazy `PROT_READ` mature-generation write watching. Link `dct8::interpose` instead of `dct8::dct8` only in executables that want unmodified `new`/`delete` inside `dct8::scope` routed into the active heap.
