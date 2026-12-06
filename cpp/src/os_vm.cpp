@@ -480,16 +480,14 @@ void* os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve
     const std::size_t eff_bytes = align_up(bytes, page);
     const int         flags     = mmap_anon_flags(noreserve);
 
-    // Fast path: 1 syscall if the kernel already returns an aligned base.
-    void* direct = ::mmap(nullptr, eff_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (direct != MAP_FAILED) {
-        if ((reinterpret_cast<std::uintptr_t>(direct) & (eff_align - 1U)) == 0) {
-            return direct;
-        }
-        ::munmap(direct, eff_bytes);
+    // Page-aligned (or smaller) requests succeed in a single mmap syscall.
+    if (eff_align <= page) {
+        void* direct = ::mmap(nullptr, eff_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+        return (direct == MAP_FAILED) ? nullptr : direct;
     }
 
-    // Over-allocate and trim page-aligned leading/trailing slack.
+    // Super-page aligned requests (e.g. 4 MiB chunks): skip hopeless speculative mmap+munmap
+    // to avoid a wasted TLB shootdown, and trim slack from one over-allocated reservation.
     if (eff_bytes > (static_cast<std::size_t>(-1) - eff_align)) return nullptr;
     const std::size_t total = eff_bytes + eff_align;
     void* raw = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, flags, -1, 0);

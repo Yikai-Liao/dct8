@@ -72,47 +72,64 @@ struct heap_stats {
 namespace detail {
 
 // Compiled Layer-2 slow paths (defined in cpp/src/heap.cpp)
+// 32 B cache-line-aligned bins: cursor (+0) is separated from limit (+16) and mask/tag (+24)
+// so 8B STR to cursor never triggers an ARM64/x86 16B LDP store-to-load forwarding stall!
+struct alignas(32) CppScanBin {
+    std::uintptr_t cursor;
+    std::uint64_t  pad_;
+    std::uintptr_t limit;
+    std::uint64_t  ptr_mask;
+};
+
+struct alignas(32) CppFinBin {
+    std::uintptr_t cursor;
+    std::uint64_t  pad_;
+    std::uintptr_t limit;
+    const void*    tag;
+};
+
 struct CppFastBinsView {
-    dct8_bump_bin scan[33];
+    CppScanBin    scan[33];
     dct8_bump_bin noscan[33];
-    std::uint64_t scan_masks[33];
-    dct8_bump_bin fin_bin;
-    const void*   fin_tag;
+    CppFinBin     fin;
 };
 
 // Guaranteed-unique per-type non-const identity tag (immune to LTO / --icf=all folding)
 template <typename T>
 inline char kFinTypeTag = 0;
 
-void* cpp_alloc_typed_slow(dct8_thread_hot* tls,
-                           std::size_t      stride,
-                           std::uint64_t    ptr_mask,
-                           bool             is_noscan) noexcept;
-void* cpp_alloc_fin_slow(dct8_thread_hot* tls,
-                         std::size_t      stride,
-                         std::size_t      align,
-                         std::uint8_t     scan_kind,
-                         std::uint64_t    ptr_mask,
-                         dct8_finalize_fn finalize_fn,
-                         const void*      fin_tag) noexcept;
-void* cpp_alloc_general(dct8_thread_hot* tls,
-                        std::size_t      bytes,
-                        std::size_t      align,
-                        std::uint8_t     scan_kind,
-                        std::uint64_t    ptr_mask,
-                        dct8_finalize_fn finalize_fn,
-                        dct8_trace_fn    trace_fn) noexcept;
-void* cpp_alloc_vec_buf(dct8_thread_hot* tls,
-                        std::size_t      bytes,
-                        std::size_t      align,
-                        std::uint8_t     vec_kind,
-                        dct8_trace_fn    trace_fn) noexcept;
-void  cpp_rollback_failed_ctor(dct8_heap_t* heap, void* ptr) noexcept;
-void* cpp_allocator_alloc(dct8_heap_t* expected_heap,
-                          std::size_t  bytes,
-                          std::size_t  align,
-                          bool         is_noscan) noexcept;
-void* cpp_scope_fast_bins(dct8_thread_hot* tls) noexcept;
+void*         cpp_alloc_typed_slow(dct8_thread_hot* tls,
+                                   std::size_t      stride,
+                                   std::uint64_t    ptr_mask,
+                                   bool             is_noscan) noexcept;
+void*         cpp_alloc_fin_slow(dct8_thread_hot* tls,
+                                 std::size_t      stride,
+                                 std::size_t      align,
+                                 std::uint8_t     scan_kind,
+                                 std::uint64_t    ptr_mask,
+                                 dct8_finalize_fn finalize_fn,
+                                 const void*      fin_tag) noexcept;
+void*         cpp_alloc_general(dct8_thread_hot* tls,
+                                std::size_t      bytes,
+                                std::size_t      align,
+                                std::uint8_t     scan_kind,
+                                std::uint64_t    ptr_mask,
+                                dct8_finalize_fn finalize_fn,
+                                dct8_trace_fn    trace_fn) noexcept;
+void*         cpp_alloc_vec_buf(dct8_thread_hot* tls,
+                                std::size_t      bytes,
+                                std::size_t      align,
+                                std::uint8_t     vec_kind,
+                                dct8_trace_fn    trace_fn) noexcept;
+void          cpp_rollback_failed_ctor(dct8_heap_t* heap, void* ptr) noexcept;
+void*         cpp_allocator_alloc(dct8_heap_t* expected_heap,
+                                  std::size_t  bytes,
+                                  std::size_t  align,
+                                  bool         is_noscan) noexcept;
+std::uint64_t cpp_scope_enter(dct8_heap_t*      heap,
+                              std::uintptr_t    stack_hi_hint,
+                              dct8_thread_hot** tls_out,
+                              CppFastBinsView** fast_bins_out) noexcept;
 
 // Type traits for DCT8 handles
 template <typename T>
@@ -315,7 +332,7 @@ consteval bool type_has_any_ptr() {
         return false;
     } else if constexpr (sizeof(U) < sizeof(void*)) {
         return false;
-    } else if constexpr (std::is_aggregate_v<U>) {
+    } else if constexpr (std::is_aggregate_v<U> && !std::is_union_v<U>) {
         constexpr std::size_t N = detect_exact_arity<U>();
         if constexpr (N >= 1 && N <= 32) {
             return decltype([](U* p) {
@@ -339,7 +356,7 @@ std::uint64_t compute_type_ptr_mask() noexcept {
         return ~0ULL;
     } else if constexpr (std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>) {
         return 1ULL;
-    } else if constexpr (std::is_aggregate_v<T>) {
+    } else if constexpr (std::is_aggregate_v<T> && !std::is_union_v<T>) {
         constexpr std::size_t N = detect_exact_arity<T>();
         if constexpr (N >= 1 && N <= 32) {
             alignas(T) std::byte buf[sizeof(T)]{};
@@ -376,7 +393,110 @@ std::uint64_t compute_type_ptr_mask() noexcept {
 }
 
 template <typename T>
-inline const std::uint64_t kTypePtrMask = type_has_any_ptr<T>() ? compute_type_ptr_mask<T>() : 0ULL;
+consteval bool is_exact_word_aligned_aggregate();
+
+template <typename F>
+consteval bool field_supports_consteval_mask() {
+    using U = std::remove_cvref_t<F>;
+    if constexpr (std::is_empty_v<U> || alignof(U) != sizeof(void*)
+                  || sizeof(U) < sizeof(void*) || (sizeof(U) % sizeof(void*)) != 0U) {
+        return false;
+    } else if constexpr (!type_has_any_ptr<U>() || std::is_pointer_v<U> || is_gc_v<U> || is_vec_v<U>
+                         || std::is_array_v<U>) {
+        return true;
+    } else {
+        return is_exact_word_aligned_aggregate<U>();
+    }
+}
+
+template <typename T>
+consteval bool is_exact_word_aligned_aggregate() {
+    if constexpr (!std::is_aggregate_v<T> || std::is_union_v<T> || !std::is_standard_layout_v<T>
+                  || alignof(T) != sizeof(void*) || sizeof(T) > 512U
+                  || (sizeof(T) % sizeof(void*)) != 0U) {
+        return false;
+    } else {
+        constexpr std::size_t N = detect_exact_arity<T>();
+        if constexpr (N < 1 || N > 32) {
+            return false;
+        } else {
+            return decltype([](T* p) {
+                return visit_aggregate_n<N>(*p, [](auto&... fs) {
+                    constexpr bool all_ok = (field_supports_consteval_mask<decltype(fs)>() && ...);
+                    constexpr std::size_t sum_sz =
+                        (sizeof(std::remove_cvref_t<decltype(fs)>) + ...);
+                    return std::bool_constant<all_ok && (sum_sz == sizeof(T))>{};
+                });
+            }(nullptr))::value;
+        }
+    }
+}
+
+template <typename T>
+inline constexpr bool kHasConstevalPtrMask =
+    !type_has_any_ptr<T>() || (sizeof(T) > 512U) || std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>
+    || is_exact_word_aligned_aggregate<T>();
+
+template <typename T>
+consteval std::uint64_t consteval_type_ptr_mask() noexcept;
+
+template <typename... Fs>
+consteval std::uint64_t consteval_fields_mask() noexcept {
+    std::uint64_t mask = 0ULL;
+    std::size_t   w0   = 0U;
+    auto          step = [&]<typename F>() {
+        using U = std::remove_cvref_t<F>;
+        constexpr std::size_t wn = sizeof(U) / sizeof(void*);
+        if constexpr (type_has_any_ptr<U>()) {
+            if constexpr (std::is_pointer_v<U> || is_gc_v<U> || is_vec_v<U>) {
+                if (w0 < 64U) mask |= (1ULL << w0);
+            } else if constexpr (!std::is_array_v<U> && is_exact_word_aligned_aggregate<U>()) {
+                if (w0 < 64U) mask |= (consteval_type_ptr_mask<U>() << w0);
+            } else {
+                for (std::size_t k = 0; k < wn && (w0 + k) < 64U; ++k) {
+                    mask |= (1ULL << (w0 + k));
+                }
+            }
+        }
+        w0 += wn;
+    };
+    (step.template operator()<Fs>(), ...);
+    return mask;
+}
+
+template <typename T>
+consteval std::uint64_t consteval_type_ptr_mask() noexcept {
+    if constexpr (!type_has_any_ptr<T>()) {
+        return 0ULL;
+    } else if constexpr (sizeof(T) > 512U) {
+        return ~0ULL;
+    } else if constexpr (std::is_pointer_v<T> || is_gc_v<T> || is_vec_v<T>) {
+        return 1ULL;
+    } else if constexpr (is_exact_word_aligned_aggregate<T>()) {
+        constexpr std::size_t N = detect_exact_arity<T>();
+        return decltype([](T* p) {
+            return visit_aggregate_n<N>(*p, [](auto&... fs) {
+                return std::integral_constant<std::uint64_t, consteval_fields_mask<decltype(fs)...>()>{};
+            });
+        }(nullptr))::value;
+    } else {
+        return 0ULL;
+    }
+}
+
+template <typename T>
+inline const std::uint64_t kTypePtrMask =
+    kHasConstevalPtrMask<T> ? consteval_type_ptr_mask<T>()
+                            : (type_has_any_ptr<T>() ? compute_type_ptr_mask<T>() : 0ULL);
+
+template <typename T>
+[[gnu::always_inline]] inline std::uint64_t get_type_ptr_mask() noexcept {
+    if constexpr (kHasConstevalPtrMask<T>) {
+        return consteval_type_ptr_mask<T>();
+    } else {
+        return kTypePtrMask<T>;
+    }
+}
 
 } // namespace detail
 
@@ -542,14 +662,14 @@ public:
                     mem = detail::cpp_alloc_typed_slow(tls_, kStride, 0ULL, true);
                 }
             } else {
-                const std::uint64_t  mask = detail::kTypePtrMask<T>;
-                dct8_bump_bin&       bin  = fast_bins_->scan[kW];
+                const std::uint64_t  mask = detail::get_type_ptr_mask<T>();
+                detail::CppScanBin&  bin  = fast_bins_->scan[kW];
                 const std::uintptr_t p    = bin.cursor;
                 const std::uintptr_t next = p + kStride;
 #if defined(__GNUC__) || defined(__clang__)
-                if (__builtin_expect(next <= bin.limit && fast_bins_->scan_masks[kW] == mask, 1)) {
+                if (__builtin_expect(next <= bin.limit && bin.ptr_mask == mask, 1)) {
 #else
-                if (next <= bin.limit && fast_bins_->scan_masks[kW] == mask) {
+                if (next <= bin.limit && bin.ptr_mask == mask) {
 #endif
                     bin.cursor = next;
                     mem        = reinterpret_cast<void*>(p);
@@ -560,27 +680,27 @@ public:
         } else if constexpr (kStride <= 256U && !std::is_trivially_destructible_v<T>) {
             constexpr dct8_finalize_fn kFin = +[](void* q) { static_cast<T*>(q)->~T(); };
             const void* const          tag  = &detail::kFinTypeTag<T>;
-            dct8_bump_bin&             bin  = fast_bins_->fin_bin;
+            detail::CppFinBin&         bin  = fast_bins_->fin;
             const std::uintptr_t       p    = bin.cursor;
             const std::uintptr_t       next = p + kStride;
 #if defined(__GNUC__) || defined(__clang__)
-            if (__builtin_expect(next <= bin.limit && fast_bins_->fin_tag == tag, 1)) {
+            if (__builtin_expect(next <= bin.limit && bin.tag == tag, 1)) {
 #else
-            if (next <= bin.limit && fast_bins_->fin_tag == tag) {
+            if (next <= bin.limit && bin.tag == tag) {
 #endif
                 bin.cursor = next;
                 mem        = reinterpret_cast<void*>(p);
             } else {
                 constexpr std::uint8_t kScanKind =
                     detail::type_has_any_ptr<T>() ? DCT8_SCAN_BITMAP64 : DCT8_SCAN_POINTER_FREE;
-                const std::uint64_t mask = (kScanKind == DCT8_SCAN_BITMAP64) ? detail::kTypePtrMask<T> : 0ULL;
+                const std::uint64_t mask = (kScanKind == DCT8_SCAN_BITMAP64) ? detail::get_type_ptr_mask<T>() : 0ULL;
                 mem = detail::cpp_alloc_fin_slow(tls_, kStride, alignof(T), kScanKind, mask, kFin, tag);
             }
         } else {
             constexpr std::uint8_t kScanKind =
                 kIsNoscan ? DCT8_SCAN_POINTER_FREE
                           : (kStride <= 512U ? DCT8_SCAN_BITMAP64 : DCT8_SCAN_CONSERVATIVE);
-            const std::uint64_t mask = (kScanKind == DCT8_SCAN_BITMAP64) ? detail::kTypePtrMask<T> : 0ULL;
+            const std::uint64_t mask = (kScanKind == DCT8_SCAN_BITMAP64) ? detail::get_type_ptr_mask<T>() : 0ULL;
             dct8_finalize_fn    fin  = nullptr;
             if constexpr (!std::is_trivially_destructible_v<T>) {
                 fin = +[](void* q) { static_cast<T*>(q)->~T(); };
@@ -695,9 +815,7 @@ private:
 
     explicit scope(dct8_heap_t* h, std::uintptr_t stack_hi_hint) noexcept
         : heap_(h),
-          token_(::dct8_thread_attach(h, stack_hi_hint)),
-          tls_(::dct8_tls_hot()),
-          fast_bins_(static_cast<detail::CppFastBinsView*>(detail::cpp_scope_fast_bins(tls_))) {}
+          token_(detail::cpp_scope_enter(h, stack_hi_hint, &tls_, &fast_bins_)) {}
 
     ~scope() { ::dct8_thread_detach(token_); }
 
@@ -818,7 +936,7 @@ class vec {
         const std::size_t n          = hdr->size;
         if constexpr (alignof(T) >= alignof(std::uintptr_t)) {
             if constexpr (sizeof(T) <= 512U) {
-                const std::uint64_t mask = detail::kTypePtrMask<T>;
+                const std::uint64_t mask = detail::get_type_ptr_mask<T>();
                 for (std::size_t i = 0; i < n; ++i) {
                     const auto*   words = reinterpret_cast<const std::uintptr_t*>(base_bytes + i * sizeof(T));
                     std::uint64_t pm    = mask;

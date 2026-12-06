@@ -94,7 +94,9 @@ struct BatchMarkAcc {
     }
 
     HWY_INLINE void add_stride_block(BlockMeta* dst_m, std::uintptr_t addr) noexcept {
-        if (ctx->filter_eden != nullptr && dst_m->eden_slot != ctx->filter_eden) return;
+        if (ctx->filter_eden != nullptr && dst_m->eden_slot.load(std::memory_order_relaxed) != ctx->filter_eden) {
+            return;
+        }
         if (ctx->minor_gc && dst_m->wp_state.load(std::memory_order_relaxed) != kWpNursery) return;
         if (dst_m->reclaim_mode == DCT8_RECLAIM_MANUAL) return;
         if (ctx->saw_young != nullptr && dst_m->wp_state.load(std::memory_order_relaxed) == kWpNursery) {
@@ -129,9 +131,11 @@ struct BatchMarkAcc {
     }
 
     HWY_INLINE void mark_tier3_span(BlockMeta* head) noexcept {
+        if (ctx->filter_eden != nullptr && head->eden_slot.load(std::memory_order_relaxed) != ctx->filter_eden) {
+            return;
+        }
         if (head->owner_heap_id != ctx->heap_id) return;
         if (head->reclaim_mode == DCT8_RECLAIM_MANUAL) return;
-        if (ctx->filter_eden != nullptr && head->eden_slot != ctx->filter_eden) return;
         if (ctx->minor_gc && head->wp_state.load(std::memory_order_relaxed) != kWpNursery) return;
         if (ctx->saw_young != nullptr && head->wp_state.load(std::memory_order_relaxed) == kWpNursery) {
             *ctx->saw_young = true;
@@ -150,9 +154,11 @@ struct BatchMarkAcc {
     }
 
     HWY_INLINE void mark_large_span(ChunkHeader* ch, std::uintptr_t cand) noexcept {
+        if (ctx->filter_eden != nullptr && ch->large_eden_slot.load(std::memory_order_relaxed) != ctx->filter_eden) {
+            return;
+        }
         if (ch->owner_heap_id != ctx->heap_id) return;
         if (ch->large_reclaim_mode == DCT8_RECLAIM_MANUAL) return;
-        if (ctx->filter_eden != nullptr && ch->large_eden_slot != ctx->filter_eden) return;
         if (ctx->minor_gc && ch->large_wp_state.load(std::memory_order_relaxed) != kWpNursery) return;
         if (cand < ch->large_payload_addr || cand >= ch->large_payload_addr + ch->large_payload_bytes) return;
         if (ctx->saw_young != nullptr && ch->large_wp_state.load(std::memory_order_relaxed) == kWpNursery) {
@@ -208,6 +214,10 @@ struct BatchMarkAcc {
                 const std::size_t bi = block_idx_from_addr(cand);
                 if (HWY_UNLIKELY(bi < kHeaderBlocks)) return;
                 BlockMeta* dst_m = &cl->metas[bi];
+                if (ctx->filter_eden != nullptr
+                    && dst_m->eden_slot.load(std::memory_order_relaxed) != ctx->filter_eden) {
+                    return;
+                }
                 if (dst_m->owner_heap_id != ctx->heap_id) return;
                 const std::uint8_t bk = dst_m->block_kind;
                 if (HWY_LIKELY(bk == kBlockStride)) {
@@ -524,14 +534,47 @@ void ScanStrideWavefrontImpl(const MarkContext& ctx, BlockMeta* m) {
                 inspect_word(obj_w[1], intra_sp, ext_cnt);
             }
         } else if (skind == DCT8_SCAN_BITMAP64) {
-            while (intra_sp > 0) {
-                const std::uint32_t cur_slot = intra_stack[--intra_sp];
-                const std::uint64_t* obj_w   = payload_words + static_cast<std::size_t>(cur_slot) * wstride;
-                std::uint64_t        pm      = pmask_tmpl;
-                while (pm != 0ULL) {
-                    const std::uint32_t f = static_cast<std::uint32_t>(std::countr_zero(pm));
-                    pm &= (pm - 1ULL);
-                    inspect_word(obj_w[f], intra_sp, ext_cnt);
+            std::uint8_t  ptr_offs[64];
+            std::size_t   n_ptrs = 0;
+            std::uint64_t pm     = pmask_tmpl;
+            while (pm != 0ULL) {
+                ptr_offs[n_ptrs++] = static_cast<std::uint8_t>(std::countr_zero(pm));
+                pm &= (pm - 1ULL);
+            }
+            if (n_ptrs == 1) {
+                const std::size_t o0 = ptr_offs[0];
+                while (intra_sp > 0) {
+                    const std::uint32_t  cur_slot = intra_stack[--intra_sp];
+                    const std::uint64_t* obj_w    = payload_words + static_cast<std::size_t>(cur_slot) * wstride;
+                    inspect_word(obj_w[o0], intra_sp, ext_cnt);
+                }
+            } else if (n_ptrs == 2) {
+                const std::size_t o0 = ptr_offs[0];
+                const std::size_t o1 = ptr_offs[1];
+                while (intra_sp > 0) {
+                    const std::uint32_t  cur_slot = intra_stack[--intra_sp];
+                    const std::uint64_t* obj_w    = payload_words + static_cast<std::size_t>(cur_slot) * wstride;
+                    inspect_word(obj_w[o0], intra_sp, ext_cnt);
+                    inspect_word(obj_w[o1], intra_sp, ext_cnt);
+                }
+            } else if (n_ptrs == 3) {
+                const std::size_t o0 = ptr_offs[0];
+                const std::size_t o1 = ptr_offs[1];
+                const std::size_t o2 = ptr_offs[2];
+                while (intra_sp > 0) {
+                    const std::uint32_t  cur_slot = intra_stack[--intra_sp];
+                    const std::uint64_t* obj_w    = payload_words + static_cast<std::size_t>(cur_slot) * wstride;
+                    inspect_word(obj_w[o0], intra_sp, ext_cnt);
+                    inspect_word(obj_w[o1], intra_sp, ext_cnt);
+                    inspect_word(obj_w[o2], intra_sp, ext_cnt);
+                }
+            } else {
+                while (intra_sp > 0) {
+                    const std::uint32_t  cur_slot = intra_stack[--intra_sp];
+                    const std::uint64_t* obj_w    = payload_words + static_cast<std::size_t>(cur_slot) * wstride;
+                    for (std::size_t k = 0; k < n_ptrs; ++k) {
+                        inspect_word(obj_w[ptr_offs[k]], intra_sp, ext_cnt);
+                    }
                 }
             }
         } else if (skind == DCT8_SCAN_CONTIGUOUS_RANGE) {
@@ -709,31 +752,43 @@ bool ScanDirtyMatureBlockImpl(const MarkContext& ctx, BlockMeta* m, bool use_car
         }
     };
 
+    const std::uint64_t full_w_mask =
+        (m->word_stride >= 64U) ? ~0ULL : ((1ULL << m->word_stride) - 1ULL);
+    const bool scan_all_words =
+        (m->scan_kind == DCT8_SCAN_CONSERVATIVE)
+        || (m->scan_kind == DCT8_SCAN_BITMAP64 && m->slot_ptr_mask == full_w_mask);
+    std::uint8_t ptr_offs[64];
+    std::size_t  n_ptrs = 0;
+    if (!scan_all_words && m->scan_kind == DCT8_SCAN_BITMAP64) {
+        std::uint64_t pm = m->slot_ptr_mask;
+        while (pm != 0ULL) {
+            ptr_offs[n_ptrs++] = static_cast<std::uint8_t>(std::countr_zero(pm));
+            pm &= (pm - 1ULL);
+        }
+    }
+
     BatchMarkAcc acc{nullptr, 0, 0, &ctx};
     for (std::size_t sw = 0; sw < M; ++sw) {
         std::uint64_t amask = m->alloc_bits[sw];
         while (amask != 0ULL) {
-            const std::size_t    sbit      = static_cast<std::size_t>(std::countr_zero(amask));
+            const std::size_t sbit     = static_cast<std::size_t>(std::countr_zero(amask));
             amask &= (amask - 1ULL);
-            const std::size_t    slot_idx  = (sw << 6) + sbit;
-            const std::size_t    slot_off  = slot_idx * bstride;
+            const std::size_t slot_idx = (sw << 6) + sbit;
+            const std::size_t slot_off = slot_idx * bstride;
             if (use_card_table && cards[slot_off >> kCardShift] == 0U) {
                 // Also check ending card if object straddles a 512 B card boundary.
                 if (cards[(slot_off + bstride - 1U) >> kCardShift] == 0U) continue;
             }
             const std::uintptr_t slot_base = m->block_addr + slot_off;
-            if (m->scan_kind == DCT8_SCAN_BITMAP64) {
-                const auto*   obj_w = reinterpret_cast<const std::uint64_t*>(slot_base);
-                std::uint64_t pm    = m->slot_ptr_mask;
-                while (pm != 0ULL) {
-                    const std::uint32_t f = static_cast<std::uint32_t>(std::countr_zero(pm));
-                    pm &= (pm - 1ULL);
-                    check_young_target(static_cast<std::uintptr_t>(obj_w[f]), acc);
-                }
-            } else if (m->scan_kind == DCT8_SCAN_CONSERVATIVE) {
+            if (scan_all_words) {
                 const auto* obj_w = reinterpret_cast<const std::uint64_t*>(slot_base);
                 for (std::size_t f = 0; f < m->word_stride; ++f) {
                     check_young_target(static_cast<std::uintptr_t>(obj_w[f]), acc);
+                }
+            } else if (m->scan_kind == DCT8_SCAN_BITMAP64) {
+                const auto* obj_w = reinterpret_cast<const std::uint64_t*>(slot_base);
+                for (std::size_t k = 0; k < n_ptrs; ++k) {
+                    check_young_target(static_cast<std::uintptr_t>(obj_w[ptr_offs[k]]), acc);
                 }
             } else {
                 // CONTIGUOUS_RANGE, TAGGED_SLOTS, or CALLBACK: scan exact children under minor_gc ctx!

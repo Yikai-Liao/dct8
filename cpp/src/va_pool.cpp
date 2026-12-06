@@ -736,67 +736,73 @@ BlockMeta* pool_alloc_blocks(std::uint32_t heap_id, std::size_t count_blocks) no
 
 std::size_t pool_alloc_block_batch(std::uint32_t heap_id, BlockMeta** out, std::size_t max_count) noexcept {
     if (!out || max_count == 0) return 0;
-    GlobalChunkPool&            gp = global_pool();
-    std::lock_guard<std::mutex> lk(gp.pool_mtx);
-    std::size_t                 got = 0;
+    GlobalChunkPool& gp  = global_pool();
+    std::size_t      got = 0;
 
-    while (got < max_count) {
-        ChunkHeader* chosen = nullptr;
-        if (!gp.partial_chunks.empty()) {
-            chosen = gp.partial_chunks.back();
-        } else if (!gp.warm_empty_chunks.empty()) {
-            chosen                = gp.warm_empty_chunks.back();
-            gp.warm_empty_chunks.pop_back();
-            chosen->in_warm_cache = 0;
-            gp.partial_chunks.push_back(chosen);
-        } else if (!gp.discarded_empty_chunks.empty()) {
-            chosen                  = gp.discarded_empty_chunks.back();
-            gp.discarded_empty_chunks.pop_back();
-            chosen->in_discard_list = 0;
-            chosen->pages_discarded = 0;
-            gp.partial_chunks.push_back(chosen);
-        } else {
-            chosen = gp.reserve_fresh_normal_chunk_locked();
-            if (!chosen) break;
-            gp.partial_chunks.push_back(chosen);
-        }
-
-        auto* cl = chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(chosen));
+    // Hold pool_mtx ONLY while claiming chunk bitmap bits; initialize BlockMeta outside the lock!
+    {
+        std::lock_guard<std::mutex> lk(gp.pool_mtx);
         while (got < max_count) {
-            int beg = -1;
-            if (chosen->free_lo != 0ULL) {
-                beg = static_cast<int>(std::countr_zero(chosen->free_lo));
-                chosen->free_lo &= ~(1ULL << beg);
-            } else if (chosen->free_hi != 0ULL) {
-                const int hb = static_cast<int>(std::countr_zero(chosen->free_hi));
-                chosen->free_hi &= ~(1ULL << hb);
-                beg = 64 + hb;
+            ChunkHeader* chosen = nullptr;
+            if (!gp.partial_chunks.empty()) {
+                chosen = gp.partial_chunks.back();
+            } else if (!gp.warm_empty_chunks.empty()) {
+                chosen                = gp.warm_empty_chunks.back();
+                gp.warm_empty_chunks.pop_back();
+                chosen->in_warm_cache = 0;
+                gp.partial_chunks.push_back(chosen);
+            } else if (!gp.discarded_empty_chunks.empty()) {
+                chosen                  = gp.discarded_empty_chunks.back();
+                gp.discarded_empty_chunks.pop_back();
+                chosen->in_discard_list = 0;
+                chosen->pages_discarded = 0;
+                gp.partial_chunks.push_back(chosen);
             } else {
-                break;
+                chosen = gp.reserve_fresh_normal_chunk_locked();
+                if (!chosen) break;
+                gp.partial_chunks.push_back(chosen);
             }
-            ++chosen->alloc_count;
-            BlockMeta* m      = &cl->metas[beg];
-            m->owner_heap_id  = heap_id;
-            m->block_kind     = kBlockStride;
-            m->span_blocks    = 1;
-            m->wp_state.store(kWpNursery, std::memory_order_relaxed);
-            m->touched_epoch.store(0, std::memory_order_relaxed);
-            m->needs_finalize.store(0, std::memory_order_relaxed);
-            m->pinned.store(0, std::memory_order_relaxed);
-            m->work_state.store(kWorkIdle, std::memory_order_relaxed);
-            m->manual_state.store(0, std::memory_order_relaxed);
-            m->manual_ledger  = nullptr;
-            m->in_heap_list   = 0;
-            out[got++]        = m;
+
+            auto* cl = chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(chosen));
+            while (got < max_count) {
+                int beg = -1;
+                if (chosen->free_lo != 0ULL) {
+                    beg = static_cast<int>(std::countr_zero(chosen->free_lo));
+                    chosen->free_lo &= ~(1ULL << beg);
+                } else if (chosen->free_hi != 0ULL) {
+                    const int hb = static_cast<int>(std::countr_zero(chosen->free_hi));
+                    chosen->free_hi &= ~(1ULL << hb);
+                    beg = 64 + hb;
+                } else {
+                    break;
+                }
+                ++chosen->alloc_count;
+                out[got++] = &cl->metas[beg];
+            }
+            if (chosen->alloc_count == kDataBlocksPerChunk) {
+                GlobalChunkPool::remove_from_vec(gp.partial_chunks, chosen);
+            }
         }
-        if (chosen->alloc_count == kDataBlocksPerChunk) {
-            GlobalChunkPool::remove_from_vec(gp.partial_chunks, chosen);
-        }
+    }
+
+    for (std::size_t i = 0; i < got; ++i) {
+        BlockMeta* m      = out[i];
+        m->owner_heap_id  = heap_id;
+        m->block_kind     = kBlockStride;
+        m->span_blocks    = 1;
+        m->wp_state.store(kWpNursery, std::memory_order_relaxed);
+        m->touched_epoch.store(0, std::memory_order_relaxed);
+        m->needs_finalize.store(0, std::memory_order_relaxed);
+        m->pinned.store(0, std::memory_order_relaxed);
+        m->work_state.store(kWorkIdle, std::memory_order_relaxed);
+        m->manual_state.store(0, std::memory_order_relaxed);
+        m->manual_ledger  = nullptr;
+        m->in_heap_list   = 0;
     }
     return got;
 }
 
-void pool_free_block_list(BlockMeta* const* blocks, std::size_t count) noexcept {
+void pool_free_block_list(BlockMeta* const* blocks, std::size_t count, bool clear_cards) noexcept {
     if (!blocks || count == 0) return;
     for (std::size_t i = 0; i < count; ++i) {
         BlockMeta* m = blocks[i];
@@ -817,7 +823,7 @@ void pool_free_block_list(BlockMeta* const* blocks, std::size_t count) noexcept 
         m->finalize_fn   = nullptr;
         m->trace_fn      = nullptr;
         m->owner_slot    = nullptr;
-        m->eden_slot     = nullptr;
+        m->eden_slot.store(nullptr, std::memory_order_relaxed);
         m->manual_ledger = nullptr;
         m->in_heap_list  = 0;
         m->wp_state.store(kWpNursery, std::memory_order_relaxed);
@@ -825,41 +831,61 @@ void pool_free_block_list(BlockMeta* const* blocks, std::size_t count) noexcept 
         m->needs_finalize.store(0, std::memory_order_relaxed);
         m->pinned.store(0, std::memory_order_relaxed);
         m->manual_state.store(0, std::memory_order_relaxed);
-        std::memset(&cl->cards[bi * kCardsPerBlock], 0, kCardsPerBlock);
+        if (clear_cards) {
+            std::memset(&cl->cards[bi * kCardsPerBlock], 0, kCardsPerBlock);
+        }
     }
 
-    GlobalChunkPool&            gp = global_pool();
-    std::lock_guard<std::mutex> lk(gp.pool_mtx);
-    for (std::size_t i = 0; i < count; ++i) {
-        BlockMeta* m = blocks[i];
-        if (!m) continue;
-        const std::uintptr_t blk_addr = m->block_addr;
-        ChunkLayout*         cl       = chunk_layout_from_addr(blk_addr);
-        const std::size_t    bi       = block_idx_from_addr(blk_addr);
-        if (bi < kHeaderBlocks || bi >= kBlocksPerChunk) continue;
-        ChunkHeader* ch       = &cl->header;
-        const bool   was_full = (ch->alloc_count == kDataBlocksPerChunk);
-        GlobalChunkPool::set_free_range(ch, bi, 1U);
-        if (ch->alloc_count == 0) {
-            if (!was_full) GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
-            if (gp.warm_empty_chunks.size() < kWarmEmptyChunks) {
-                ch->in_warm_cache = 1;
-                gp.warm_empty_chunks.push_back(ch);
-            } else {
-                os_vm_discard_pages(
-                    reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(cl) + kChunkHeaderBytes),
-                    kMaxSpanBytes);
-                ch->pages_discarded = 1;
-                ch->in_discard_list = 1;
-                gp.discarded_empty_chunks.push_back(ch);
+    GlobalChunkPool& gp = global_pool();
+    ChunkHeader*     stack_discard[16];
+    std::size_t      stack_discard_cnt = 0;
+    InternalVec<ChunkHeader*> heap_discard;
+    {
+        std::lock_guard<std::mutex> lk(gp.pool_mtx);
+        for (std::size_t i = 0; i < count; ++i) {
+            BlockMeta* m = blocks[i];
+            if (!m) continue;
+            const std::uintptr_t blk_addr = m->block_addr;
+            ChunkLayout*         cl       = chunk_layout_from_addr(blk_addr);
+            const std::size_t    bi       = block_idx_from_addr(blk_addr);
+            if (bi < kHeaderBlocks || bi >= kBlocksPerChunk) continue;
+            ChunkHeader* ch       = &cl->header;
+            const bool   was_full = (ch->alloc_count == kDataBlocksPerChunk);
+            GlobalChunkPool::set_free_range(ch, bi, 1U);
+            if (ch->alloc_count == 0) {
+                if (!was_full) GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
+                if (gp.warm_empty_chunks.size() < kWarmEmptyChunks) {
+                    ch->in_warm_cache = 1;
+                    gp.warm_empty_chunks.push_back(ch);
+                } else if (stack_discard_cnt < 16) {
+                    stack_discard[stack_discard_cnt++] = ch;
+                } else {
+                    heap_discard.push_back(ch);
+                }
+            } else if (was_full) {
+                gp.partial_chunks.push_back(ch);
             }
-        } else if (was_full) {
-            gp.partial_chunks.push_back(ch);
         }
+    }
+
+    // Issue madvise RSS return OUTSIDE pool_mtx so allocating threads never stall on kernel VM locks.
+    if (stack_discard_cnt > 0 || !heap_discard.empty()) {
+        auto discard_one = [](ChunkHeader* ch) noexcept {
+            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ch) & ~kChunkMask;
+            os_vm_discard_pages(reinterpret_cast<void*>(base + kChunkHeaderBytes), kMaxSpanBytes);
+            ch->pages_discarded = 1;
+            ch->in_discard_list = 1;
+        };
+        for (std::size_t i = 0; i < stack_discard_cnt; ++i) discard_one(stack_discard[i]);
+        for (ChunkHeader* ch : heap_discard) discard_one(ch);
+
+        std::lock_guard<std::mutex> lk(gp.pool_mtx);
+        for (std::size_t i = 0; i < stack_discard_cnt; ++i) gp.discarded_empty_chunks.push_back(stack_discard[i]);
+        for (ChunkHeader* ch : heap_discard) gp.discarded_empty_chunks.push_back(ch);
     }
 }
 
-void pool_free_blocks(BlockMeta* head, std::size_t count_blocks) noexcept {
+void pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_cards) noexcept {
     if (!head || count_blocks == 0) return;
     const std::uintptr_t blk_addr = head->block_addr;
     ChunkLayout*         cl       = chunk_layout_from_addr(blk_addr);
@@ -881,7 +907,7 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks) noexcept {
         m.finalize_fn   = nullptr;
         m.trace_fn      = nullptr;
         m.owner_slot    = nullptr;
-        m.eden_slot     = nullptr;
+        m.eden_slot.store(nullptr, std::memory_order_relaxed);
         m.manual_ledger = nullptr;
         m.in_heap_list  = 0;
         m.wp_state.store(kWpNursery, std::memory_order_relaxed);
@@ -889,7 +915,9 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks) noexcept {
         m.needs_finalize.store(0, std::memory_order_relaxed);
         m.pinned.store(0, std::memory_order_relaxed);
         m.manual_state.store(0, std::memory_order_relaxed);
-        std::memset(&cl->cards[(beg + k) * kCardsPerBlock], 0, kCardsPerBlock);
+        if (clear_cards) {
+            std::memset(&cl->cards[(beg + k) * kCardsPerBlock], 0, kCardsPerBlock);
+        }
     }
 
     // Coalesced Tier 3 spans (>= 64 KiB) return physical RSS immediately via madvise.
@@ -897,29 +925,37 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks) noexcept {
         os_vm_discard_pages(reinterpret_cast<void*>(blk_addr), count_blocks * kBlockSize);
     }
 
-    GlobalChunkPool&            gp = global_pool();
-    std::lock_guard<std::mutex> lk(gp.pool_mtx);
-    ChunkHeader*                ch       = &cl->header;
-    const bool                  was_full = (ch->alloc_count == kDataBlocksPerChunk);
-    GlobalChunkPool::set_free_range(ch, beg, count_blocks);
+    GlobalChunkPool& gp         = global_pool();
+    ChunkHeader*     to_discard = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(gp.pool_mtx);
+        ChunkHeader*                ch       = &cl->header;
+        const bool                  was_full = (ch->alloc_count == kDataBlocksPerChunk);
+        GlobalChunkPool::set_free_range(ch, beg, count_blocks);
 
-    if (ch->alloc_count == 0) {
-        if (!was_full) {
-            GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
+        if (ch->alloc_count == 0) {
+            if (!was_full) {
+                GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
+            }
+            if (gp.warm_empty_chunks.size() < kWarmEmptyChunks) {
+                ch->in_warm_cache = 1;
+                gp.warm_empty_chunks.push_back(ch);
+            } else {
+                to_discard = ch;
+            }
+        } else if (was_full) {
+            gp.partial_chunks.push_back(ch);
         }
-        if (gp.warm_empty_chunks.size() < kWarmEmptyChunks) {
-            ch->in_warm_cache = 1;
-            gp.warm_empty_chunks.push_back(ch);
-        } else {
-            // Return 96.1% physical RSS to OS without munmap ABA races!
-            os_vm_discard_pages(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(cl) + kChunkHeaderBytes),
-                                kMaxSpanBytes);
-            ch->pages_discarded = 1;
-            ch->in_discard_list = 1;
-            gp.discarded_empty_chunks.push_back(ch);
-        }
-    } else if (was_full) {
-        gp.partial_chunks.push_back(ch);
+    }
+
+    if (to_discard != nullptr) {
+        // Return 96.1% physical RSS to OS outside pool_mtx without munmap ABA races!
+        os_vm_discard_pages(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(cl) + kChunkHeaderBytes),
+                            kMaxSpanBytes);
+        to_discard->pages_discarded = 1;
+        to_discard->in_discard_list = 1;
+        std::lock_guard<std::mutex> lk(gp.pool_mtx);
+        gp.discarded_empty_chunks.push_back(to_discard);
     }
 }
 
@@ -951,7 +987,7 @@ ChunkHeader* pool_alloc_large_span(std::uint32_t heap_id,
     ch->large_needs_finalize.store(0, std::memory_order_relaxed);
     ch->large_manual_state.store(0, std::memory_order_relaxed);
     ch->large_manual_ledger   = nullptr;
-    ch->large_eden_slot       = nullptr;
+    ch->large_eden_slot.store(nullptr, std::memory_order_relaxed);
 
     GlobalChunkPool& gp = global_pool();
     // Publish continuation_bitmap bits for [B + 4 MiB .. B + span_size) BEFORE publishing chunk_bitmap!
@@ -1033,8 +1069,8 @@ void pool_unregister_heap(dct8_heap* heap) noexcept {
 // Lock-Free Refcounted ManualLedger & Lock-Free MANUAL Block Reclamation
 // ----------------------------------------------------------------------------
 ManualLedger* alloc_manual_ledger() noexcept {
-    void* mem = std::malloc(sizeof(ManualLedger));
-    if (!mem) std::abort();
+    void* mem = nullptr;
+    if (::posix_memalign(&mem, alignof(ManualLedger), sizeof(ManualLedger)) != 0 || !mem) std::abort();
     return ::new (mem) ManualLedger{};
 }
 
@@ -1099,7 +1135,7 @@ void retire_manual_block(BlockMeta* m, std::uint32_t alloc_count, bool orphaned)
         if (m->manual_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
             if (reclaim_now) {
                 const std::size_t nblks = (m->block_kind == kBlockSpanHead && m->span_blocks > 0) ? m->span_blocks : 1U;
-                pool_free_blocks(m, nblks);
+                pool_free_blocks(m, nblks, /*clear_cards=*/false);
                 release_manual_ledger(ledger);
             }
             return;
@@ -1207,7 +1243,7 @@ void dct8_manual_free(void* ptr) {
             if ((claimed & dct8::detail::kManualReclaimed) == 0ULL) {
                 const std::size_t nblks =
                     (m->block_kind == dct8::detail::kBlockSpanHead && m->span_blocks > 0) ? m->span_blocks : 1U;
-                dct8::detail::pool_free_blocks(m, nblks);
+                dct8::detail::pool_free_blocks(m, nblks, /*clear_cards=*/false);
                 dct8::detail::release_manual_ledger(ledger);
             }
         }
