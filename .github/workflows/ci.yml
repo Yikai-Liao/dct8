@@ -39,6 +39,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libhwy-dev clang
       - name: Configure, Build & Test
         env:
+          CC: clang
           CXX: clang++
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DDCT8_BUILD_TESTS=ON -DDCT8_BUILD_BENCHMARKS=ON

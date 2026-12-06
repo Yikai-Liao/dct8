@@ -62,7 +62,7 @@ if(DCT8_BUILD_BENCHMARKS)
 
     include(CheckIPOSupported)
     check_ipo_supported(RESULT DCT8_HAS_LTO OUTPUT DCT8_LTO_ERR)
-    if(DCT8_HAS_LTO)
+    if(DCT8_HAS_LTO AND CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
         set_property(TARGET dct8_bench_worker PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         if(TARGET mimalloc-static)
             set_property(TARGET mimalloc-static PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
