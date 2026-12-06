@@ -1,161 +1,170 @@
 // SPDX-License-Identifier: MIT
 // ============================================================================
-// DCT8 Phase-1 Substrate: Virtual-Address-Isolated Zero-Scan Lexical Arena
+// DCT8 Layer 0: Virtual-Address-Isolated Zero-Scan Lexical Arena
 // ----------------------------------------------------------------------------
-// Extracts the highest-ROI 20% foundation of PulseGC without any tracing GC,
-// stack-map, safepoint, write-watch signal handler, or Highway dependency:
-//   1. Contiguous Virtual Address Cage (4 GiB demand-paged reservation carved
-//      into 64 MiB per-thread slices): `in_cage(ptr)` distinguishes local
-//      scratch memory from external CPython `PyObject*` pointers in 1 ALU op
-//      (`(uintptr_t(p) - cage_base) < cage_size`) with 0 physical RSS overhead
-//      for untouched pages.
-//   2. Sub-nanosecond Bump Allocation + O(1) LIFO Rewind (`enter`/`alloc`/`leave`):
-//      `leave(mark)` restores `arena_top = saved_top` in a single store,
-//      eliminating exact stack maps, safepoints, and lazy-promotion splits.
+// Hides: demand-paged scratch VA cage (up to 4 GiB, gracefully downscaled
+//   under RLIMIT_AS), recycled 4 MiB per-thread slices (up to 1,024 concurrent
+//   threads), and unbounded overflow chunks.
+// Caller contract: never dereference memory allocated from a `lexical_scope`
+//   after it exits.
+// Failure semantics: `alloc`/`alloc_array` return nullptr / empty span on OOM,
+//   invalid alignment, or arithmetic overflow (noexcept).
 // ============================================================================
 #pragma once
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <vector>
-#include <sys/mman.h>
+#include <span>
+#include <type_traits>
 
-#if defined(__GNUC__) || defined(__clang__)
-#define PULSE_ARENA_LIKELY(x)   __builtin_expect(!!(x), 1)
-#define PULSE_ARENA_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-#define PULSE_ARENA_LIKELY(x)   (x)
-#define PULSE_ARENA_UNLIKELY(x) (x)
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Unpaired C-ABI lexical arena primitives for JIT code generation. */
+uint64_t  dct8_lexical_enter(void);
+void*     dct8_lexical_alloc(size_t bytes, size_t align);
+void      dct8_lexical_leave(uint64_t mark);
+uint8_t   dct8_lexical_in_cage(const void* ptr);
+uintptr_t dct8_lexical_cage_base(void);
+
+#ifdef __cplusplus
+}
 #endif
 
 namespace dct8 {
 
+namespace detail {
+
+struct LexicalTlsHot {
+    std::uintptr_t cur;
+    std::uintptr_t end;
+    std::uintptr_t slice_base;
+    std::uint32_t  overflow_depth;
+    std::uint32_t  initialized;
+};
+
+struct LexicalCageBounds {
+    std::atomic<std::uintptr_t> base{0};
+    std::atomic<std::size_t>    size{0};
+};
+
+extern LexicalCageBounds g_lexical_cage_bounds;
+
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::const]] LexicalTlsHot* lexical_tls_hot() noexcept;
+#else
+LexicalTlsHot* lexical_tls_hot() noexcept;
+#endif
+
+void  lexical_init_tls_slow(LexicalTlsHot* tls) noexcept;
+void* lexical_alloc_slow(LexicalTlsHot* tls, std::size_t bytes, std::size_t align) noexcept;
+void  lexical_leave_overflow(LexicalTlsHot* tls, std::uint32_t target_overflow) noexcept;
+
+[[nodiscard]] inline std::uint64_t lexical_enter() noexcept {
+    return ::dct8_lexical_enter();
+}
+
+[[nodiscard]] inline void* lexical_alloc(std::size_t bytes, std::size_t align = 64) noexcept {
+    return ::dct8_lexical_alloc(bytes, align);
+}
+
+inline void lexical_leave(std::uint64_t mark) noexcept {
+    ::dct8_lexical_leave(mark);
+}
+
+} // namespace detail
+
 class lexical_arena {
 public:
-    static constexpr std::size_t kCageBytes  = 4ULL << 30;  // 4 GiB virtual cage (demand-paged)
-    static constexpr std::size_t kSliceBytes = 64ULL << 20; // 64 MiB per thread/fiber slice
-    static constexpr std::size_t kMaxSlices  = kCageBytes / kSliceBytes;
+    static constexpr std::size_t kDefaultCageBytes = 4ULL << 30; // 4 GiB max demand-paged cage
+    static constexpr std::size_t kSliceBytes       = 4ULL << 20; // 4 MiB per-thread slice (1,024 threads)
+    static constexpr std::size_t kDefaultAlign     = 64;
 
-private:
-    struct Cage {
-        std::uint8_t* base = nullptr;
-        std::size_t size = 0;
-        std::atomic<std::size_t> next_slice{0};
-
-        Cage() noexcept {
-            int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#if defined(MAP_NORESERVE)
-            flags |= MAP_NORESERVE;
-#endif
-            void* p = ::mmap(nullptr, kCageBytes, PROT_READ | PROT_WRITE, flags, -1, 0);
-            if (p != MAP_FAILED) {
-                base = static_cast<std::uint8_t*>(p);
-                size = kCageBytes;
-            }
-        }
-        ~Cage() {
-            if (base && size) ::munmap(base, size);
-        }
-    };
-
-    static Cage& cage() noexcept {
-        static Cage c;
-        return c;
-    }
-
-    struct TlsSlice {
-        std::uint8_t* base = nullptr;
-        std::size_t cap = 0;
-        std::size_t off = 0;
-        bool owns_mmap = false;
-        std::vector<void*> overflow;
-
-        void init_slow() noexcept {
-            if (base) return;
-            Cage& c = cage();
-            if (c.base) {
-                const std::size_t idx = c.next_slice.fetch_add(1, std::memory_order_relaxed);
-                if (idx < kMaxSlices) {
-                    base = c.base + idx * kSliceBytes;
-                    cap = kSliceBytes;
-                    owns_mmap = false;
-                    return;
-                }
-            }
-            void* p = ::mmap(nullptr, kSliceBytes, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED) {
-                base = static_cast<std::uint8_t*>(p);
-                cap = kSliceBytes;
-                owns_mmap = true;
-            }
-        }
-
-        ~TlsSlice() {
-            for (void* p : overflow) std::free(p);
-            if (owns_mmap && base && cap) ::munmap(base, cap);
-        }
-    };
-
-    static TlsSlice& tls() noexcept {
-        thread_local TlsSlice s;
-        return s;
-    }
-
-public:
-    // 1-instruction unsigned range check: true iff `p` resides inside the
-    // process-wide virtual cage (never aliases external CPython heap objects).
-    [[nodiscard]] static bool in_cage(const void* p) noexcept {
-        const Cage& c = cage();
-        return c.base &&
-               (reinterpret_cast<std::uintptr_t>(p) - reinterpret_cast<std::uintptr_t>(c.base)) < c.size;
+    [[nodiscard]] static bool in_cage(const void* ptr) noexcept {
+        const std::size_t sz = detail::g_lexical_cage_bounds.size.load(std::memory_order_acquire);
+        if (sz == 0) return false;
+        const std::uintptr_t base = detail::g_lexical_cage_bounds.base.load(std::memory_order_relaxed);
+        return (reinterpret_cast<std::uintptr_t>(ptr) - base) < sz;
     }
 
     [[nodiscard]] static std::uintptr_t cage_base() noexcept {
-        return reinterpret_cast<std::uintptr_t>(cage().base);
-    }
-
-    [[nodiscard]] static std::uint64_t enter() noexcept {
-        TlsSlice& s = tls();
-        if (PULSE_ARENA_UNLIKELY(!s.base)) s.init_slow();
-        return (static_cast<std::uint64_t>(s.overflow.size()) << 40) |
-               (static_cast<std::uint64_t>(s.off) << 1) | 1ULL;
-    }
-
-    [[nodiscard]] static void* alloc(std::size_t bytes) noexcept {
-        TlsSlice& s = tls();
-        if (PULSE_ARENA_UNLIKELY(!s.base)) s.init_slow();
-        const std::size_t aligned = ((bytes ? bytes : 32U) + 31U) & ~std::size_t(31U);
-        if (PULSE_ARENA_LIKELY(s.base && s.off + aligned <= s.cap)) {
-            void* p = s.base + s.off;
-            s.off += aligned;
-            return p;
-        }
-        void* ext = nullptr;
-        if (::posix_memalign(&ext, 32, aligned) != 0) return nullptr;
-        s.overflow.push_back(ext);
-        return ext;
-    }
-
-    static void leave(std::uint64_t mark) noexcept {
-        if ((mark & 1ULL) == 0) return;
-        TlsSlice& s = tls();
-        const std::size_t target_off = static_cast<std::size_t>((mark >> 1) & ((1ULL << 39) - 1ULL));
-        const std::size_t target_ovf = static_cast<std::size_t>(mark >> 40);
-        if (target_off <= s.off) s.off = target_off;
-        if (PULSE_ARENA_UNLIKELY(s.overflow.size() > target_ovf)) {
-            while (s.overflow.size() > target_ovf) {
-                std::free(s.overflow.back());
-                s.overflow.pop_back();
-            }
-        }
+        return ::dct8_lexical_cage_base();
     }
 };
 
-using lexical_region = lexical_arena;
+class lexical_scope {
+public:
+    lexical_scope() noexcept : tls_(detail::lexical_tls_hot()) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_expect(!tls_->initialized, 0)) {
+            detail::lexical_init_tls_slow(tls_);
+        }
+#else
+        if (!tls_->initialized) {
+            detail::lexical_init_tls_slow(tls_);
+        }
+#endif
+        saved_cur_ = tls_->cur;
+        saved_ovf_ = tls_->overflow_depth;
+    }
+
+    ~lexical_scope() noexcept {
+        tls_->cur = saved_cur_;
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_expect(tls_->overflow_depth > saved_ovf_, 0)) {
+            detail::lexical_leave_overflow(tls_, saved_ovf_);
+        }
+#else
+        if (tls_->overflow_depth > saved_ovf_) {
+            detail::lexical_leave_overflow(tls_, saved_ovf_);
+        }
+#endif
+    }
+
+    lexical_scope(const lexical_scope&)            = delete;
+    lexical_scope& operator=(const lexical_scope&) = delete;
+    lexical_scope(lexical_scope&&)                 = delete;
+    lexical_scope& operator=(lexical_scope&&)      = delete;
+
+    [[nodiscard]] void* alloc(std::size_t bytes, std::size_t align = 64) noexcept {
+        if (align == 0 || (align & (align - 1U)) != 0) return nullptr;
+        const std::size_t eff_align = align < 8U ? 8U : align;
+        const std::size_t sz        = bytes == 0 ? eff_align : bytes;
+        const std::uintptr_t cur    = tls_->cur;
+        const std::uintptr_t mask   = eff_align - 1U;
+        const std::uintptr_t aligned = (cur + mask) & ~mask;
+        const std::uintptr_t next   = aligned + sz;
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_expect(cur != 0 && aligned >= cur && next >= aligned && next <= tls_->end, 1)) {
+            tls_->cur = next;
+            return reinterpret_cast<void*>(aligned);
+        }
+#else
+        if (cur != 0 && aligned >= cur && next >= aligned && next <= tls_->end) {
+            tls_->cur = next;
+            return reinterpret_cast<void*>(aligned);
+        }
+#endif
+        return detail::lexical_alloc_slow(tls_, sz, eff_align);
+    }
+
+    template <typename T>
+    requires std::is_trivially_destructible_v<T>
+    [[nodiscard]] std::span<T> alloc_array(std::size_t count) noexcept {
+        if (count == 0) return {};
+        if (count > (static_cast<std::size_t>(-1) / sizeof(T))) return {};
+        constexpr std::size_t kAlign = alignof(T) > 64U ? alignof(T) : 64U;
+        void* p = alloc(count * sizeof(T), kAlign);
+        if (!p) return {};
+        return std::span<T>(static_cast<T*>(p), count);
+    }
+
+private:
+    detail::LexicalTlsHot* tls_;
+    std::uintptr_t         saved_cur_;
+    std::uint32_t          saved_ovf_;
+};
 
 } // namespace dct8
-
-namespace pulse = dct8;
