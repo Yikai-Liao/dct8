@@ -83,6 +83,15 @@ int main(void) {
     void* mobj = dct8_alloc_slow(tls, h_manual.type_id);
     assert(mobj != NULL && dct8_in_managed_pool(mobj) == 1);
 
+    /* Formal Bug #2: alignment > 32 KiB (or non-power-of-two) must be rejected cleanly */
+    assert(dct8_alloc_bytes(tls, h_manual.type_id, 4096u, 65536u) == NULL);
+    assert(dct8_alloc_bytes(tls, h_manual.type_id, 4096u, 24u) == NULL);
+    assert(dct8_alloc_bytes(tls, h_traced.type_id, 5u * 1024u * 1024u, 4u * 1024u * 1024u) == NULL);
+    void* ok_32k = dct8_alloc_bytes(tls, h_manual.type_id, 5u * 1024u * 1024u, 32768u);
+    assert(ok_32k != NULL && (((uintptr_t)ok_32k & 32767u) == 0u));
+    assert((((uintptr_t)ok_32k) & ((uintptr_t)DCT8_CHUNK_SIZE - 1u)) == 163840u);
+    dct8_manual_free(ok_32k);
+
     int fval = 1;
     dct8_foreign_call(tls, foreign_cb, &fval);
     assert(fval == 42);

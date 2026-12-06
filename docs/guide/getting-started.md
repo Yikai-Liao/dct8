@@ -86,6 +86,6 @@ int main() {
 } // `persistent` is destroyed before `gc`
 ```
 
-## Opt-in generational MMU write-watch and `dct8::interpose`
+## Opt-in generational card-table GC and `dct8::interpose`
 
-Pass `dct8::heap_options{.mode = dct8::collection_mode::generational_write_watch}` to opt into lazy `PROT_READ` mature-generation write watching. Link `dct8::interpose` instead of `dct8::dct8` only in executables that want unmodified `new`/`delete` inside `dct8::scope` routed into the active heap.
+Pass `dct8::heap_options{.mode = dct8::collection_mode::generational}` to opt into signal-free, `mprotect`-free generational Minor GC backed by per-chunk 512 B software card tables, and route mature-to-young pointer writes through `s.write(owner, &Owner::field, val)` (or `s.write(owner, owner->slot, val)` — 3 instructions on `gc<T>`/`root<T>`). Link `dct8::interpose` instead of `dct8::dct8` only in executables that want unmodified `new`/`delete` inside `dct8::scope` routed into the active heap.

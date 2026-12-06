@@ -506,9 +506,15 @@ public:
             std::int64_t sum = 0;
             if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
 #if DCT8_BENCH_V1
+#if defined(DCT8_HAS_CARD_GENERATIONAL_CPP)
+                dct8::heap gc({.collect_bytes = 256ULL << 10,
+                               .eden_bytes    = 128ULL << 10,
+                               .mode          = dct8::collection_mode::generational});
+#else
                 dct8::heap gc({.collect_bytes = 256ULL << 10,
                                .eden_bytes    = 128ULL << 10,
                                .mode          = dct8::collection_mode::generational_write_watch});
+#endif
                 auto ring = gc.run([&](dct8::scope& sc) {
                     RingContainer* r =
                         (eng_ == Engine::kDct8Make) ? sc.make<RingContainer>().get() : new RingContainer{};
@@ -518,12 +524,17 @@ public:
                     }
                     return dct8::gc<RingContainer>(r);
                 });
-                gc.collect(); // Promote RingContainer into Mature write-watched generation!
+                gc.collect(); // Promote RingContainer into Mature generation!
                 sum = gc.run([&](dct8::scope& sc) {
                     for (int m = 0; m < kMutations; ++m) {
-                        ring->slots[m & 63] = (eng_ == Engine::kDct8Make)
-                                                  ? build_make(sc, kSubDepth, base_seed_ + 100 + m)
-                                                  : build_raw(kSubDepth, base_seed_ + 100 + m);
+                        TreeNode* child = (eng_ == Engine::kDct8Make)
+                                              ? build_make(sc, kSubDepth, base_seed_ + 100 + m)
+                                              : build_raw(kSubDepth, base_seed_ + 100 + m);
+#if defined(DCT8_HAS_CARD_GENERATIONAL_CPP)
+                        sc.write(ring, ring->slots[m & 63], child);
+#else
+                        ring->slots[m & 63] = child;
+#endif
                     }
                     std::int64_t s = 0;
                     for (int i = 0; i < 64; ++i) s += walk_tree(ring->slots[i]);
@@ -2130,9 +2141,15 @@ public:
                 lazy_fin_delta_ +=
                     (g_bench_lazy_fin_calls.load(std::memory_order_relaxed) - fin_before);
             } else if (eng_ == Engine::kDct8Make) {
+#if defined(DCT8_HAS_CARD_GENERATIONAL_CPP)
+                dct8::heap gc({.collect_bytes = 128ULL << 10,
+                               .eden_bytes    = 64ULL << 10,
+                               .mode          = dct8::collection_mode::generational});
+#else
                 dct8::heap gc({.collect_bytes = 128ULL << 10,
                                .eden_bytes    = 64ULL << 10,
                                .mode          = dct8::collection_mode::generational_write_watch});
+#endif
                 auto ring = gc.run([&](dct8::scope& sc) {
                     auto tbl = sc.make<TypedFrameRing>();
                     for (std::size_t i = 0; i < kOldFrames; ++i) {
@@ -2183,9 +2200,15 @@ public:
                         auto dst          = ring->frames[(m * 7U) & (kOldFrames - 1U)];
                         dst->s0_int       = step_acc;
                         dst->s1_dbl       = static_cast<double>(m & 127U) * 0.5;
+#if defined(DCT8_HAS_CARD_GENERATIONAL_CPP)
+                        sc.write(dst, &TypedFrame::s2_ptr, la);
+                        dst->s3_decoy_int = decoy;
+                        sc.write(dst, &TypedFrame::s4_ptr, lb);
+#else
                         dst->s2_ptr       = la;
                         dst->s3_decoy_int = decoy;
                         dst->s4_ptr       = lb;
+#endif
                         dst->s5_dbl       = static_cast<double>((m + 3U) & 127U) * 0.25;
                     }
                     std::uint64_t local_acc = 0;

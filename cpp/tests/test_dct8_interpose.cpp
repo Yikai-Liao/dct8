@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // DCT8 1.0 Layer 3 (`dct8::interpose`) Test Suite:
 // Verifies opt-in global ::operator new / ::operator delete interposition inside `dct8::scope`,
-// 0.0 ns bypass on unmanaged/RT threads, `unmanaged()` bypass, over-aligned `new`, & MMU write-watch.
+// 0.0 ns bypass on unmanaged/RT threads, `unmanaged()` bypass, over-aligned `new`, & signal-free card barrier.
 #include "dct8/dct8.hpp"
 
 #include <atomic>
@@ -76,15 +76,15 @@ int main() {
         assert(persistent && persistent->weight == 7);
     }
 
-    std::printf("[2/3] Testing Layer 3 MMU PROT_READ Write-Watch with raw new & T* mutation...\n");
+    std::printf("[2/3] Testing Layer 3 signal-free generational card-table with raw new & scope::write...\n");
     {
-        dct8::heap ww({.collect_bytes = 512ULL << 10, .mode = dct8::collection_mode::generational_write_watch});
-        auto       mature = ww.run([&](dct8::scope&) { return dct8::gc<RawNode>(legacy_make_tree(11, 5)); });
-        ww.collect();
+        dct8::heap gen({.collect_bytes = 512ULL << 10, .mode = dct8::collection_mode::generational});
+        auto       mature = gen.run([&](dct8::scope&) { return dct8::gc<RawNode>(legacy_make_tree(11, 5)); });
+        gen.collect();
 
-        ww.run([&](dct8::scope&) {
-            auto* young_leaf          = new RawNode{7777777, new RawNode{8888888, nullptr, nullptr}, nullptr};
-            mature->left->right->left = young_leaf;
+        gen.run([&](dct8::scope& sc) {
+            auto* young_leaf = new RawNode{7777777, new RawNode{8888888, nullptr, nullptr}, nullptr};
+            sc.write(mature->left->right, &RawNode::left, young_leaf);
 
             for (int i = 0; i < 200'000; ++i) {
                 auto* p = new RawNode{i, nullptr, nullptr};
@@ -94,7 +94,7 @@ int main() {
             assert(mature->left->right->left->weight == 7777777);
             assert(mature->left->right->left->left->weight == 8888888);
         });
-        assert(ww.stats().minor_collections >= 1);
+        assert(gen.stats().minor_collections >= 1);
     }
 
     std::printf("[3/3] Testing 4-thread parallel interpose + unmanaged RT thread bypass...\n");

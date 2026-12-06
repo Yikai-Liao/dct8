@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Unbounded 4 MiB Self-Describing Aligned Chunk Pool, 8 MiB chunk_bitmap (+ LA57 fallback),
-// Lazy Opt-In MMU Write-Watch Signal Handler, Lock-Free MANUAL Block Reclamation, & POSIX fork().
+// Lock-Free MANUAL Block Reclamation, & POSIX fork() Safety.
 #include "internal.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <csignal>
 #include <cstring>
 #include <mutex>
 #include <pthread.h>
-#include <sys/mman.h>
 
 namespace dct8::detail {
 
@@ -43,7 +41,6 @@ const std::array<std::uint32_t, kMaxMediumWords + 1> kRecip24 = make_recip24_tab
 // ----------------------------------------------------------------------------
 std::atomic<const std::uint64_t*> g_chunk_bitmap_ptr{nullptr};
 std::atomic<const std::uint64_t*> g_continuation_bitmap_ptr{nullptr};
-std::atomic<std::uint8_t>         g_wp_tripped_hints[kWpHintBuckets]{};
 std::atomic<std::uint32_t>        g_has_multi_chunk_spans{0};
 std::atomic<std::uint32_t>        g_active_heap_count{0};
 
@@ -105,9 +102,6 @@ struct GlobalChunkPool {
     std::mutex                  heaps_mtx;
     InternalVec<dct8_heap*>     live_heaps;
 
-    struct sigaction            prev_sigbus{};
-    struct sigaction            prev_sigsegv{};
-    std::once_flag              wp_once;
     std::once_flag              atfork_once;
 
     GlobalChunkPool() noexcept {
@@ -473,8 +467,6 @@ struct GlobalChunkPool {
             }
         }
     }
-
-    static void wp_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept;
 };
 
 GlobalChunkPool& global_pool() noexcept {
@@ -484,98 +476,6 @@ GlobalChunkPool& global_pool() noexcept {
         return ::new (mem) GlobalChunkPool();
     }();
     return *pool;
-}
-
-void GlobalChunkPool::wp_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
-    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(info ? info->si_addr : nullptr);
-    const std::uint64_t* bm   = g_chunk_bitmap_ptr.load(std::memory_order_acquire);
-    if (addr != 0 && bm != nullptr) {
-        const std::uintptr_t idx    = addr >> kChunkShift;
-        bool                 in_map = false;
-        if (idx < DCT8_CHUNK_BITMAP_BITS) {
-            const std::uint64_t w = __atomic_load_n(&bm[idx >> 6], __ATOMIC_ACQUIRE);
-            in_map                = ((w >> (idx & 63U)) & 1ULL) != 0;
-        } else {
-            in_map = global_pool().lookup_la57(addr & ~kChunkMask);
-        }
-
-        if (in_map) {
-            ChunkLayout* cl = nullptr;
-            const std::uint64_t* cbm = g_continuation_bitmap_ptr.load(std::memory_order_acquire);
-            if (cbm != nullptr && idx < DCT8_CHUNK_BITMAP_BITS
-                && ((__atomic_load_n(&cbm[idx >> 6], __ATOMIC_ACQUIRE) >> (idx & 63U)) & 1ULL) != 0ULL) {
-                std::uintptr_t head_idx = idx;
-                while (head_idx > 0
-                       && ((__atomic_load_n(&cbm[head_idx >> 6], __ATOMIC_ACQUIRE) >> (head_idx & 63U)) & 1ULL) != 0ULL) {
-                    --head_idx;
-                }
-                cl = reinterpret_cast<ChunkLayout*>(head_idx << kChunkShift);
-            } else if (idx >= DCT8_CHUNK_BITMAP_BITS) {
-                ChunkHeader* mhead = global_pool().find_multi_span_interior(addr);
-                cl = mhead ? chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(mhead))
-                           : chunk_layout_from_addr(addr);
-            } else {
-                cl = chunk_layout_from_addr(addr);
-            }
-            if (cl->header.magic == kChunkMagic) {
-                if (cl->header.kind == kChunkNormal) {
-                    const std::size_t bi = block_idx_from_addr(addr);
-                    if (bi >= kHeaderBlocks) {
-                        BlockMeta* m = &cl->metas[bi];
-                        if (m->block_kind == kBlockSpanFollower && m->span_blocks > 0
-                            && bi >= kHeaderBlocks + m->span_blocks) {
-                            m = &cl->metas[bi - m->span_blocks];
-                        }
-                        const std::uint8_t st = m->wp_state.load(std::memory_order_acquire);
-                        if (st == kWpMatureClean || st == kWpMatureDirty) {
-                            const std::size_t nb =
-                                (m->block_kind == kBlockSpanHead && m->span_blocks > 0) ? m->span_blocks : 1U;
-                            ::mprotect(reinterpret_cast<void*>(m->block_addr), nb * kBlockSize,
-                                       PROT_READ | PROT_WRITE);
-                            for (std::size_t k = 0; k < nb; ++k) {
-                                m[k].wp_state.store(kWpMatureDirty, std::memory_order_release);
-                            }
-                            g_wp_tripped_hints[m->owner_heap_id & (kWpHintBuckets - 1U)].store(
-                                1U, std::memory_order_release);
-                            return;
-                        }
-                    }
-                } else if (cl->header.kind == kChunkLargeSpan) {
-                    const std::uint8_t st = cl->header.large_wp_state.load(std::memory_order_acquire);
-                    if (st == kWpMatureClean || st == kWpMatureDirty) {
-                        const std::uintptr_t p0 = reinterpret_cast<std::uintptr_t>(cl) + kChunkHeaderBytes;
-                        const std::size_t    sz = cl->header.mmap_bytes - kChunkHeaderBytes;
-                        ::mprotect(reinterpret_cast<void*>(p0), sz, PROT_READ | PROT_WRITE);
-                        cl->header.large_wp_state.store(kWpMatureDirty, std::memory_order_release);
-                        g_wp_tripped_hints[cl->header.owner_heap_id & (kWpHintBuckets - 1U)].store(
-                            1U, std::memory_order_release);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    // Non-DCT8 fault: chain to previous handler, or restore SIG_DFL and re-raise!
-    GlobalChunkPool& gp   = global_pool();
-    struct sigaction* prev = (sig == SIGBUS) ? &gp.prev_sigbus : &gp.prev_sigsegv;
-    if ((prev->sa_flags & SA_SIGINFO) != 0) {
-        if (prev->sa_sigaction != nullptr) {
-            prev->sa_sigaction(sig, info, uctx);
-            return;
-        }
-    } else if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler != nullptr) {
-        prev->sa_handler(sig);
-        return;
-    }
-
-    // Defect #3 fix: restore SIG_DFL and raise(sig) instead of std::_Exit!
-    struct sigaction dfl{};
-    dfl.sa_handler = SIG_DFL;
-    sigemptyset(&dfl.sa_mask);
-    dfl.sa_flags = 0;
-    ::sigaction(sig, &dfl, nullptr);
-    ::raise(sig);
 }
 
 void atfork_prepare() noexcept {
@@ -637,18 +537,6 @@ std::uint32_t alloc_heap_id() noexcept {
     std::uint32_t id = global_pool().next_hid.fetch_add(1U, std::memory_order_relaxed);
     if (id == 0) id = global_pool().next_hid.fetch_add(1U, std::memory_order_relaxed);
     return id;
-}
-
-void ensure_write_watch_installed() noexcept {
-    GlobalChunkPool& gp = global_pool();
-    std::call_once(gp.wp_once, [&gp]() noexcept {
-        struct sigaction sa{};
-        sa.sa_sigaction = &GlobalChunkPool::wp_signal_handler;
-        sa.sa_flags     = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&sa.sa_mask);
-        ::sigaction(SIGBUS, &sa, &gp.prev_sigbus);
-        ::sigaction(SIGSEGV, &sa, &gp.prev_sigsegv);
-    });
 }
 
 void ensure_atfork_registered() noexcept {
@@ -811,9 +699,6 @@ void pool_free_block_list(BlockMeta* const* blocks, std::size_t count, bool clea
         ChunkLayout*         cl       = chunk_layout_from_addr(blk_addr);
         const std::size_t    bi       = block_idx_from_addr(blk_addr);
         if (bi < kHeaderBlocks || bi >= kBlocksPerChunk) continue;
-        if (m->wp_state.load(std::memory_order_relaxed) == kWpMatureClean) {
-            os_vm_protect(reinterpret_cast<void*>(blk_addr), kBlockSize, /*writable=*/true);
-        }
         m->owner_heap_id = 0;
         m->block_kind    = kBlockFree;
         m->capacity      = 0;
@@ -854,13 +739,20 @@ void pool_free_block_list(BlockMeta* const* blocks, std::size_t count, bool clea
             GlobalChunkPool::set_free_range(ch, bi, 1U);
             if (ch->alloc_count == 0) {
                 if (!was_full) GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
-                if (gp.warm_empty_chunks.size() < kWarmEmptyChunks) {
-                    ch->in_warm_cache = 1;
-                    gp.warm_empty_chunks.push_back(ch);
-                } else if (stack_discard_cnt < 16) {
-                    stack_discard[stack_discard_cnt++] = ch;
-                } else {
-                    heap_discard.push_back(ch);
+                ch->in_warm_cache = 1;
+                gp.warm_empty_chunks.push_back(ch);
+                if (gp.warm_empty_chunks.size() > WARM_EMPTY_CHUNKS_HIGH) {
+                    const std::size_t excess = gp.warm_empty_chunks.size() - WARM_EMPTY_CHUNKS_LOW;
+                    for (std::size_t k = 0; k < excess; ++k) {
+                        ChunkHeader* old_ch = gp.warm_empty_chunks[k];
+                        old_ch->in_warm_cache = 0;
+                        if (stack_discard_cnt < 16) stack_discard[stack_discard_cnt++] = old_ch;
+                        else heap_discard.push_back(old_ch);
+                    }
+                    for (std::size_t k = 0; k < WARM_EMPTY_CHUNKS_LOW; ++k) {
+                        gp.warm_empty_chunks[k] = gp.warm_empty_chunks[k + excess];
+                    }
+                    gp.warm_empty_chunks.resize(WARM_EMPTY_CHUNKS_LOW);
                 }
             } else if (was_full) {
                 gp.partial_chunks.push_back(ch);
@@ -895,9 +787,6 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_card
     // Reset metadata & discard cards before returning blocks to chunk bitmap.
     for (std::size_t k = 0; k < count_blocks; ++k) {
         BlockMeta& m = cl->metas[beg + k];
-        if (m.wp_state.load(std::memory_order_relaxed) == kWpMatureClean) {
-            os_vm_protect(reinterpret_cast<void*>(m.block_addr), kBlockSize, /*writable=*/true);
-        }
         m.owner_heap_id = 0;
         m.block_kind    = kBlockFree;
         m.capacity      = 0;
@@ -925,8 +814,9 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_card
         os_vm_discard_pages(reinterpret_cast<void*>(blk_addr), count_blocks * kBlockSize);
     }
 
-    GlobalChunkPool& gp         = global_pool();
-    ChunkHeader*     to_discard = nullptr;
+    GlobalChunkPool& gp = global_pool();
+    ChunkHeader*     to_discard[WARM_EMPTY_CHUNKS_HIGH + 1U];
+    std::size_t      discard_cnt = 0;
     {
         std::lock_guard<std::mutex> lk(gp.pool_mtx);
         ChunkHeader*                ch       = &cl->header;
@@ -937,33 +827,48 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_card
             if (!was_full) {
                 GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
             }
-            if (gp.warm_empty_chunks.size() < kWarmEmptyChunks) {
-                ch->in_warm_cache = 1;
-                gp.warm_empty_chunks.push_back(ch);
-            } else {
-                to_discard = ch;
+            ch->in_warm_cache = 1;
+            gp.warm_empty_chunks.push_back(ch);
+            if (gp.warm_empty_chunks.size() > WARM_EMPTY_CHUNKS_HIGH) {
+                const std::size_t excess = gp.warm_empty_chunks.size() - WARM_EMPTY_CHUNKS_LOW;
+                for (std::size_t k = 0; k < excess; ++k) {
+                    ChunkHeader* old_ch       = gp.warm_empty_chunks[k];
+                    old_ch->in_warm_cache     = 0;
+                    to_discard[discard_cnt++] = old_ch;
+                }
+                for (std::size_t k = 0; k < WARM_EMPTY_CHUNKS_LOW; ++k) {
+                    gp.warm_empty_chunks[k] = gp.warm_empty_chunks[k + excess];
+                }
+                gp.warm_empty_chunks.resize(WARM_EMPTY_CHUNKS_LOW);
             }
         } else if (was_full) {
             gp.partial_chunks.push_back(ch);
         }
     }
 
-    if (to_discard != nullptr) {
+    if (discard_cnt > 0) {
         // Return 96.1% physical RSS to OS outside pool_mtx without munmap ABA races!
-        os_vm_discard_pages(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(cl) + kChunkHeaderBytes),
-                            kMaxSpanBytes);
-        to_discard->pages_discarded = 1;
-        to_discard->in_discard_list = 1;
+        for (std::size_t i = 0; i < discard_cnt; ++i) {
+            ChunkHeader*         dch  = to_discard[i];
+            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(dch) & ~kChunkMask;
+            os_vm_discard_pages(reinterpret_cast<void*>(base + kChunkHeaderBytes), kMaxSpanBytes);
+            dch->pages_discarded = 1;
+            dch->in_discard_list = 1;
+        }
         std::lock_guard<std::mutex> lk(gp.pool_mtx);
-        gp.discarded_empty_chunks.push_back(to_discard);
+        for (std::size_t i = 0; i < discard_cnt; ++i) {
+            gp.discarded_empty_chunks.push_back(to_discard[i]);
+        }
     }
 }
 
 ChunkHeader* pool_alloc_large_span(std::uint32_t heap_id,
                                    std::size_t   payload_bytes,
                                    std::size_t   align) noexcept {
-    const std::size_t eff_align = std::max<std::size_t>(align < 16U ? 16U : align, 16U);
-    const std::size_t payload_off = align_up(kChunkHeaderBytes, eff_align);
+    // Enforce align <= 32 KiB (kBlockSize): kChunkHeaderBytes (160 KiB) is 32 KiB-aligned, so
+    // payload_off == kChunkHeaderBytes < 4 MiB always holds and card marks never hit user payload!
+    if (align > kBlockSize || (align != 0U && (align & (align - 1U)) != 0U)) return nullptr;
+    const std::size_t payload_off = kChunkHeaderBytes;
     if (payload_bytes > (static_cast<std::size_t>(-1) - payload_off - kChunkSize)) return nullptr;
     const std::size_t total_bytes = align_up(payload_off + payload_bytes, kChunkSize);
     const std::size_t span_chunks = total_bytes >> kChunkShift;
@@ -1039,7 +944,7 @@ void pool_free_large_span(ChunkHeader* ch) noexcept {
     for (std::size_t k = 1; k < span_chunks; ++k) {
         gp.clear_continuation_bit(base + k * kChunkSize);
     }
-    os_vm_discard_pages(reinterpret_cast<void*>(base), mmap_bytes);
+    // Single munmap returns physical pages directly (skip redundant madvise+TLB shootdown).
     os_vm_release(reinterpret_cast<void*>(base), mmap_bytes);
 }
 
@@ -1193,13 +1098,15 @@ void dct8_manual_free(void* ptr) {
     if (!dct8_in_managed_pool(ptr)) return;
 
     const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-    if (dct8::detail::ChunkHeader* cont_head = dct8::detail::pool_resolve_continuation_head(addr)) {
-        if (cont_head->large_reclaim_mode == DCT8_RECLAIM_MANUAL
-            && addr >= cont_head->large_payload_addr
-            && addr < cont_head->large_payload_addr + cont_head->large_payload_bytes) {
-            dct8::detail::reclaim_manual_large_span(cont_head);
+    if (DCT8_UNLIKELY(dct8::detail::g_has_multi_chunk_spans.load(std::memory_order_relaxed) != 0U)) {
+        if (dct8::detail::ChunkHeader* cont_head = dct8::detail::pool_resolve_continuation_head(addr)) {
+            if (cont_head->large_reclaim_mode == DCT8_RECLAIM_MANUAL
+                && addr >= cont_head->large_payload_addr
+                && addr < cont_head->large_payload_addr + cont_head->large_payload_bytes) {
+                dct8::detail::reclaim_manual_large_span(cont_head);
+            }
+            return;
         }
-        return;
     }
 
     auto* cl = dct8::detail::chunk_layout_from_addr(addr);
@@ -1255,11 +1162,13 @@ void dct8_mark_block_finalizable(const void* ptr) {
     if (!dct8_in_managed_pool(ptr)) return;
 
     const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-    if (dct8::detail::ChunkHeader* cont_head = dct8::detail::pool_resolve_continuation_head(addr)) {
-        if (cont_head->large_reclaim_mode == DCT8_RECLAIM_TRACED_LAZY_FIN) {
-            cont_head->large_needs_finalize.store(1U, std::memory_order_release);
+    if (DCT8_UNLIKELY(dct8::detail::g_has_multi_chunk_spans.load(std::memory_order_relaxed) != 0U)) {
+        if (dct8::detail::ChunkHeader* cont_head = dct8::detail::pool_resolve_continuation_head(addr)) {
+            if (cont_head->large_reclaim_mode == DCT8_RECLAIM_TRACED_LAZY_FIN) {
+                cont_head->large_needs_finalize.store(1U, std::memory_order_release);
+            }
+            return;
         }
-        return;
     }
 
     auto* cl = dct8::detail::chunk_layout_from_addr(addr);

@@ -1,8 +1,8 @@
 <h1 align="center">DCT8</h1>
 
 <p align="center">
-  <strong>Zero-intrusion generational local GC and a 4 GiB virtual-cage lexical arena.</strong><br>
-  Header-only C++20 + Google Highway memory substrate with hardware write-watch barriers and zero pause interference on unmanaged real-time threads.
+  <strong>Zero-intrusion generational local GC and a demand-paged virtual-cage lexical arena.</strong><br>
+  Compiled C++20 / C11 + Google Highway memory substrate with 100% signal-free inline card-table barriers and zero pause interference on unmanaged real-time threads.
 </p>
 
 <p align="center">
@@ -13,11 +13,11 @@
 
 ## Why DCT8
 
-Manual allocators (`malloc`, `mimalloc`) keep allocation fast but push cyclic-graph lifetime tracking and per-node deallocation onto the caller, while process-wide garbage collectors force intrusive base classes, software write barriers, or stop-the-world pauses across real-time threads. DCT8 resolves this trade-off with two decoupled layers: a 4 GiB virtual-cage bump arena (`dct8::lexical_arena`) for deterministic LIFO frames and a lexically scoped, hardware write-watched generational Stride-Immix collector (`dct8::space`) for plain C++20 structs and classes.
+Manual allocators (`malloc`, `mimalloc`) keep allocation fast but push cyclic-graph lifetime tracking and per-node deallocation onto the caller, while process-wide garbage collectors force intrusive base classes or stop-the-world pauses across real-time threads. DCT8 resolves this trade-off with decoupled layers: a demand-paged virtual-cage bump arena (`dct8::lexical_arena`) for deterministic LIFO frames and a lexically scoped, 100% signal-free generational Stride-Immix collector (`dct8::heap` / `<dct8/jit_abi.h>`) for plain C++20 structs and dynamic-language VMs.
 
 - **Zero-dependency virtual-cage arena.** `<dct8/lexical_arena.hpp>` reserves one 4 GiB demand-paged virtual cage (`MAP_NORESERVE`) split into 64 MiB per-thread slices, classifying cage pointers in 1 ALU op (`in_cage`) and rewinding frames in a single store (`enter` / `alloc` / `leave`) with zero Highway, signal, or GC coupling (powering [`v16`](https://github.com/Yikai-Liao/v16) JIT frames).
 - **Zero-intrusion plain structs.** `<dct8/dct8.hpp>` requires no base classes, no object headers, and no user macros. C++20 `consteval` aggregate inspection computes exact pointer bitmasks and routes pointer-free structs statically to `NOSCAN` blocks.
-- **Hardware write-watch barriers.** Mature blocks are sealed `PROT_READ` and tracked via `SA_SIGINFO` page faults on first mutation, avoiding software write barriers on unmodified `T*` assignments while chaining non-DCT8 faults transparently.
+- **Signal-free inline card-table barriers.** Every 4 MiB self-describing chunk places an 8 KiB card table at chunk `+0` (`512 B/card` = 1 cache line per 32 KiB block), enabling 3-instruction software write barriers (`scope::write` / `dct8_write_barrier_unchecked`) with zero `mprotect` syscalls and zero `SIGSEGV`/`SIGBUS` handlers.
 - **Real-time unmanaged thread isolation.** Only threads inside an active `dct8::guard` participate in safepoints; external threads and threads inside `dct8::unmanaged_guard` experience `0.0 ns` GC pause interference.
 - **Portable SIMD and cache topology.** A single Google Highway (`hwy::HWY_NAMESPACE`) wavefront kernel covers ARM64 NEON/SVE2 and x86_64 AVX2/AVX-512, with runtime L1/L2/L3 (including P/E core cluster) Eden sizing.
 
@@ -86,7 +86,7 @@ Pull requests run paired AB/BA commit benchmarks and shuffled multi-block peer c
 ## When to use something else
 
 - **Deterministic per-object destruction without `make<T>`:** raw `operator new` inside `dct8::guard` does not track C++ destructors automatically; use `dct8::make<T>` or standard RAII (`std::unique_ptr`).
-- **Hard 32-bit or non-POSIX virtual-memory environments:** `lexical_arena` and `space` rely on 64-bit virtual address reservations (`mmap` / `mprotect` / `SA_SIGINFO`); Windows support is tracked on the [roadmap](ROADMAP.md).
+- **Hard 32-bit or non-POSIX virtual-memory environments:** `lexical_arena` and `heap` rely on 64-bit virtual address reservations (`mmap` / `mach_vm_map`); Windows support is tracked on the [roadmap](ROADMAP.md).
 - **Compacting / moving GC for extreme long-lived fragmentation:** DCT8 keeps addresses non-moving for plain C++ `T*` compatibility and relies on Immix-style slot recycling rather than relocation.
 
 ## Status by language
@@ -96,7 +96,7 @@ Each language package is versioned and released independently ([`RELEASING.md`](
 | Capability | C++20 (`cpp/`) | Rust (`rust/dct8/`) |
 |---|---|---|
 | 4 GiB virtual-cage `lexical_arena` | Implemented | Planned |
-| Hardware write-watched generational `space` | Implemented | Planned |
+| Signal-free card-table generational `heap` | Implemented | Planned |
 | Compile-time `NOSCAN` projection & finalizers | Implemented | Planned |
 | Unmanaged real-time thread isolation | Implemented | Planned |
 
@@ -107,7 +107,7 @@ See the [roadmap](ROADMAP.md) for the planned native Rust crate design and accep
 | Topic | Document |
 |---|---|
 | Getting started, CMake FetchContent, and API guide | [`docs/guide/getting-started.md`](docs/guide/getting-started.md) |
-| Virtual-cage, reachability, write-watch, destructor, and RT isolation contracts | [`conformance/semantics.md`](conformance/semantics.md) |
+| Virtual-cage, reachability, card-barrier, destructor, and RT isolation contracts | [`conformance/semantics.md`](conformance/semantics.md) |
 | C++20 engine architecture, `BlockMeta` layout, Highway wavefront, and safepoints | [`docs/design/engine.md`](docs/design/engine.md) |
 | Benchmarks, physical metrics, `mimalloc` peer anchor, and Core SLOC | [`docs/development/benchmarking.md`](docs/development/benchmarking.md) |
 | All documentation and single-owner index | [`docs/README.md`](docs/README.md) |

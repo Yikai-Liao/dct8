@@ -16,6 +16,8 @@
 
 #include "dct8/jit_abi.h"
 
+#define DCT8_HAS_CARD_GENERATIONAL_CPP 1
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -48,8 +50,8 @@ template <typename T>
 class allocator;
 
 enum class collection_mode : std::uint8_t {
-    full,                     // Default: DCT8_BARRIER_NONE (0 signals, LLDB/ASan/CUDA/Python-safe)
-    generational_write_watch, // Explicit opt-in: lazy MMU PROT_READ
+    full,         // Default: DCT8_BARRIER_NONE (signal-free full mark-sweep)
+    generational, // Signal-free card-table generational (pair with scope::write / dct8::vec)
 };
 
 struct heap_options {
@@ -156,83 +158,41 @@ inline constexpr bool is_vec_v = is_vec_handle<std::remove_cvref_t<T>>::value;
 // ----------------------------------------------------------------------------
 // C++20 `[dcl.init.aggr]/16` Exact Arity-32 `consteval` Pointer Projection
 // ----------------------------------------------------------------------------
-struct universal_probe {
+// Non-constexpr conversion operators intentionally stay undefined (unevaluated
+// `requires` context only; avoids `-Wundefined-inline` under `-Werror`).
+struct UProbe {
     template <typename T>
-    constexpr operator T() const noexcept;
+    operator T() const noexcept;
+};
+
+template <typename Derived>
+struct BaseProbe {
+    template <typename B>
+    requires (!std::is_same_v<std::remove_cvref_t<B>, Derived>
+              && std::is_base_of_v<std::remove_cvref_t<B>, Derived>)
+    operator B() const noexcept;
 };
 
 template <typename T, std::size_t... Is>
-consteval bool can_paren_probe(std::index_sequence<Is...>) {
-    return requires { T{((void)Is, universal_probe{})...}; };
+consteval bool can_nested_braced_probe(std::index_sequence<Is...>) {
+    return requires { T{{((void)Is, UProbe{})}...}; };
 }
 
-#define DCT8_EB_1  {}
-#define DCT8_EB_2  DCT8_EB_1, {}
-#define DCT8_EB_3  DCT8_EB_2, {}
-#define DCT8_EB_4  DCT8_EB_3, {}
-#define DCT8_EB_5  DCT8_EB_4, {}
-#define DCT8_EB_6  DCT8_EB_5, {}
-#define DCT8_EB_7  DCT8_EB_6, {}
-#define DCT8_EB_8  DCT8_EB_7, {}
-#define DCT8_EB_9  DCT8_EB_8, {}
-#define DCT8_EB_10 DCT8_EB_9, {}
-#define DCT8_EB_11 DCT8_EB_10, {}
-#define DCT8_EB_12 DCT8_EB_11, {}
-#define DCT8_EB_13 DCT8_EB_12, {}
-#define DCT8_EB_14 DCT8_EB_13, {}
-#define DCT8_EB_15 DCT8_EB_14, {}
-#define DCT8_EB_16 DCT8_EB_15, {}
-#define DCT8_EB_17 DCT8_EB_16, {}
-#define DCT8_EB_18 DCT8_EB_17, {}
-#define DCT8_EB_19 DCT8_EB_18, {}
-#define DCT8_EB_20 DCT8_EB_19, {}
-#define DCT8_EB_21 DCT8_EB_20, {}
-#define DCT8_EB_22 DCT8_EB_21, {}
-#define DCT8_EB_23 DCT8_EB_22, {}
-#define DCT8_EB_24 DCT8_EB_23, {}
-#define DCT8_EB_25 DCT8_EB_24, {}
-#define DCT8_EB_26 DCT8_EB_25, {}
-#define DCT8_EB_27 DCT8_EB_26, {}
-#define DCT8_EB_28 DCT8_EB_27, {}
-#define DCT8_EB_29 DCT8_EB_28, {}
-#define DCT8_EB_30 DCT8_EB_29, {}
-#define DCT8_EB_31 DCT8_EB_30, {}
-#define DCT8_EB_32 DCT8_EB_31, {}
-#define DCT8_EB_33 DCT8_EB_32, {}
-
-#define DCT8_EB_CHECK(N, NP1) \
-    if constexpr (requires { T{DCT8_EB_##N}; } && !requires { T{DCT8_EB_##NP1}; }) return N; else
-
-template <typename T>
-consteval std::size_t detect_arity_empty_braces() {
-    DCT8_EB_CHECK(32, 33) DCT8_EB_CHECK(31, 32) DCT8_EB_CHECK(30, 31) DCT8_EB_CHECK(29, 30)
-    DCT8_EB_CHECK(28, 29) DCT8_EB_CHECK(27, 28) DCT8_EB_CHECK(26, 27) DCT8_EB_CHECK(25, 26)
-    DCT8_EB_CHECK(24, 25) DCT8_EB_CHECK(23, 24) DCT8_EB_CHECK(22, 23) DCT8_EB_CHECK(21, 22)
-    DCT8_EB_CHECK(20, 21) DCT8_EB_CHECK(19, 20) DCT8_EB_CHECK(18, 19) DCT8_EB_CHECK(17, 18)
-    DCT8_EB_CHECK(16, 17) DCT8_EB_CHECK(15, 16) DCT8_EB_CHECK(14, 15) DCT8_EB_CHECK(13, 14)
-    DCT8_EB_CHECK(12, 13) DCT8_EB_CHECK(11, 12) DCT8_EB_CHECK(10, 11) DCT8_EB_CHECK(9, 10)
-    DCT8_EB_CHECK(8, 9)   DCT8_EB_CHECK(7, 8)   DCT8_EB_CHECK(6, 7)   DCT8_EB_CHECK(5, 6)
-    DCT8_EB_CHECK(4, 5)   DCT8_EB_CHECK(3, 4)   DCT8_EB_CHECK(2, 3)   DCT8_EB_CHECK(1, 2)
-    return 0;
+template <typename T, std::size_t... Tail>
+consteval bool has_base_at_n(std::index_sequence<Tail...>) {
+    return requires { T{BaseProbe<T>{}, {((void)Tail, UProbe{})}...}; };
 }
 
 template <typename T, std::size_t N = 32>
-consteval std::size_t detect_arity_probe() {
+consteval std::size_t detect_exact_arity() {
     if constexpr (N == 0) {
         return 0;
-    } else if constexpr (can_paren_probe<T>(std::make_index_sequence<N>{})
-                         && !can_paren_probe<T>(std::make_index_sequence<N + 1>{})) {
-        return N;
+    } else if constexpr (can_nested_braced_probe<T>(std::make_index_sequence<N>{})
+                         && !can_nested_braced_probe<T>(std::make_index_sequence<N + 1>{})) {
+        return has_base_at_n<T>(std::make_index_sequence<N - 1>{}) ? 0 : N;
     } else {
-        return detect_arity_probe<T, N - 1>();
+        return detect_exact_arity<T, N - 1>();
     }
-}
-
-template <typename T>
-consteval std::size_t detect_exact_arity() {
-    constexpr std::size_t eb = detect_arity_empty_braces<T>();
-    if constexpr (eb > 0) return eb;
-    else return detect_arity_probe<T>();
 }
 
 template <typename T>
@@ -242,12 +202,6 @@ template <typename... Fs>
 consteval bool any_field_has_ptr() {
     return (type_has_any_ptr<Fs>() || ...);
 }
-
-#define DCT8_APPLY_FIELDS(OBJ, FN, ...) \
-    do {                                \
-        auto& [__VA_ARGS__] = (OBJ);    \
-        (FN)(__VA_ARGS__);              \
-    } while (false)
 
 template <std::size_t N, typename T, typename Fn>
 constexpr decltype(auto) visit_aggregate_n(T& obj, Fn&& fn) {
@@ -284,42 +238,6 @@ constexpr decltype(auto) visit_aggregate_n(T& obj, Fn&& fn) {
     else if constexpr (N == 31) { auto& [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30] = obj; return fn(f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30); }
     else if constexpr (N == 32) { auto& [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30, f31] = obj; return fn(f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30, f31); }
 }
-
-#undef DCT8_APPLY_FIELDS
-#undef DCT8_EB_CHECK
-#undef DCT8_EB_1
-#undef DCT8_EB_2
-#undef DCT8_EB_3
-#undef DCT8_EB_4
-#undef DCT8_EB_5
-#undef DCT8_EB_6
-#undef DCT8_EB_7
-#undef DCT8_EB_8
-#undef DCT8_EB_9
-#undef DCT8_EB_10
-#undef DCT8_EB_11
-#undef DCT8_EB_12
-#undef DCT8_EB_13
-#undef DCT8_EB_14
-#undef DCT8_EB_15
-#undef DCT8_EB_16
-#undef DCT8_EB_17
-#undef DCT8_EB_18
-#undef DCT8_EB_19
-#undef DCT8_EB_20
-#undef DCT8_EB_21
-#undef DCT8_EB_22
-#undef DCT8_EB_23
-#undef DCT8_EB_24
-#undef DCT8_EB_25
-#undef DCT8_EB_26
-#undef DCT8_EB_27
-#undef DCT8_EB_28
-#undef DCT8_EB_29
-#undef DCT8_EB_30
-#undef DCT8_EB_31
-#undef DCT8_EB_32
-#undef DCT8_EB_33
 
 template <typename T>
 consteval bool type_has_any_ptr() {
@@ -724,6 +642,87 @@ public:
         return gc<T>(obj);
     }
 
+    /**
+     * Store a value into a managed object's slot and mark its generational card.
+     *
+     * Parameters
+     * ----------
+     * owner : const Owner* | gc<Owner> | const root<Owner>&
+     *     Head address of the owning object whose field is being mutated.
+     * slot : Slot&
+     *     Reference to the target slot inside `*owner` (e.g. an array element).
+     * val : Val&&
+     *     Value assigned into `slot`.
+     *
+     * Notes
+     * -----
+     * Required when writing young pointers into mature objects under
+     * `collection_mode::generational` (`DCT8_BARRIER_CARD_TABLE`). `gc<Owner>`
+     * and `root<Owner>` overloads emit the 3-instruction unchecked card mark;
+     * raw `const Owner*` overloads check managed-pool membership first so
+     * non-managed owners safely no-op.
+     */
+    template <typename Owner, typename Slot, typename Val>
+    void write(const Owner* owner, Slot& slot, Val&& val) const noexcept {
+        slot = std::forward<Val>(val);
+        if (owner != nullptr) ::dct8_write_barrier(tls_, owner);
+    }
+
+    template <typename Owner, typename Slot, typename Val>
+    void write(gc<Owner> owner, Slot& slot, Val&& val) const noexcept {
+        slot = std::forward<Val>(val);
+        if (const Owner* p = owner.get()) ::dct8_write_barrier_unchecked(p);
+    }
+
+    template <typename Owner, typename Slot, typename Val>
+    void write(const root<Owner>& owner, Slot& slot, Val&& val) const noexcept {
+        slot = std::forward<Val>(val);
+        if (const Owner* p = owner.get()) ::dct8_write_barrier_unchecked(p);
+    }
+
+    /**
+     * Store a value into a member field of a managed object and mark its generational card.
+     *
+     * Parameters
+     * ----------
+     * owner : Owner* | gc<Owner> | const root<Owner>&
+     *     Head pointer or handle to the owning object (no-op if null).
+     * member : Field Owner::*
+     *     Pointer-to-data-member identifying the mutated field of `*owner`.
+     * val : Val&&
+     *     Value assigned into `owner->*member`.
+     *
+     * Notes
+     * -----
+     * Required when writing young pointers into mature objects under
+     * `collection_mode::generational` (`DCT8_BARRIER_CARD_TABLE`). `gc<Owner>`
+     * and `root<Owner>` overloads emit the 3-instruction unchecked card mark;
+     * raw `Owner*` overloads check managed-pool membership first.
+     */
+    template <typename Owner, typename Field, typename Val>
+    void write(Owner* owner, Field Owner::*member, Val&& val) const noexcept {
+        if (owner != nullptr) {
+            owner->*member = std::forward<Val>(val);
+            ::dct8_write_barrier(tls_, owner);
+        }
+    }
+
+    template <typename Owner, typename Field, typename Val>
+    void write(gc<Owner> owner, Field Owner::*member, Val&& val) const noexcept {
+        if (Owner* p = owner.get()) {
+            p->*member = std::forward<Val>(val);
+            ::dct8_write_barrier_unchecked(p);
+        }
+    }
+
+    template <typename Owner, typename Field, typename Val>
+    void write(const root<Owner>& owner, Field Owner::*member, Val&& val) const noexcept {
+        if (Owner* p = owner.get()) {
+            p->*member = std::forward<Val>(val);
+            ::dct8_write_barrier_unchecked(p);
+        }
+    }
+
     template <typename T>
     [[nodiscard]] root<T> pin(gc<T> p) {
         std::uintptr_t* slot = ::dct8_root_alloc(heap_, reinterpret_cast<std::uintptr_t>(p.get()));
@@ -835,8 +834,8 @@ public:
         cfg.max_bytes     = opts.max_bytes;
         cfg.collect_bytes = opts.collect_bytes;
         cfg.eden_bytes    = opts.eden_bytes;
-        cfg.barrier_mode  = (opts.mode == collection_mode::generational_write_watch)
-                                ? static_cast<std::uint8_t>(DCT8_BARRIER_WRITE_WATCH)
+        cfg.barrier_mode  = (opts.mode == collection_mode::generational)
+                                ? static_cast<std::uint8_t>(DCT8_BARRIER_CARD_TABLE)
                                 : static_cast<std::uint8_t>(DCT8_BARRIER_NONE);
         raw_ = ::dct8_heap_create(&cfg);
         if (!raw_) throw std::bad_alloc{};
