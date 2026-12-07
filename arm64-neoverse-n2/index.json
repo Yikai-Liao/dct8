@@ -108,7 +108,14 @@
       "axes": {
         "profile": "tier2_large_madvise"
       }
+    },
+    {
+      "id": "large_live_pause/persistent_graph_64m@serial",
+      "operation": "large_live_pause",
+      "axes": {
+        "profile": "persistent_graph_64m"
+      }
     }
   ],
-  "updated_at": "2026-12-07T01:58:57.851Z"
+  "updated_at": "2026-12-07T02:23:48.630Z"
 }
