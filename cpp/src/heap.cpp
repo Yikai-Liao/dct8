@@ -417,11 +417,13 @@ static bool is_span_dirty(const BlockMeta* sp) noexcept {
 
 static void seal_mature(BlockMeta* m, std::uint8_t card_val) noexcept {
     if (m->is_noscan != 0U) { m->wp_state = kWpMatureNoScan; return; }
-    if (m->recip24 == 0U && m->block_kind.load(std::memory_order_relaxed) == kBlockLargeSpan) {
+    if (DCT8_LIKELY(m->recip24 != 0U)) {
+        if (card_val == 0U) simd_clear_block_cards(block_cards_ptr(m));
+        else std::memset(block_cards_ptr(m), card_val, kCardsPerBlock);
+    } else if (m->block_kind.load(std::memory_order_relaxed) == kBlockLargeSpan) {
         chunk_layout_from_addr(m->block_addr)->cards[LARGE_HEAD_CARD_IDX] = card_val;
     } else {
-        const std::size_t n = (m->recip24 == 0U) ? m->span_blocks : 1U;
-        for (std::size_t k = 0; k < n; ++k) {
+        for (std::size_t k = 0; k < m->span_blocks; ++k) {
             if (card_val == 0U) simd_clear_block_cards(block_cards_ptr(m + k));
             else std::memset(block_cards_ptr(m + k), card_val, kCardsPerBlock);
         }
@@ -738,9 +740,7 @@ struct dct8_heap {
         const std::uint16_t eff_align = (meta->align == 0) ? 8U : meta->align;
         std::uint32_t       stride    = 0;
         if (meta->byte_size > 0) {
-            std::size_t   eb = 0, ea = 0;
-            std::uint16_t bs = 0;
-            int           mi = -1;
+            std::size_t eb = 0, ea = 0; std::uint16_t bs = 0; int mi = -1;
             dct8::detail::resolve_size_tier(meta->byte_size, eff_align, eb, ea, bs, mi);
             stride = (bs > 0U) ? bs : static_cast<std::uint32_t>(dct8::detail::align_up(eb, ea));
         }
@@ -798,14 +798,13 @@ struct dct8_heap {
 
     void free_root_slot(std::uintptr_t* slot) noexcept {
         if (!slot) return;
-        *slot = 0U;
-        free_root_slots_.push_back(slot);
+        *slot = 0U; free_root_slots_.push_back(slot);
         if (live_roots_ > 0U) --live_roots_;
     }
 
     std::uint32_t add_root_walker(dct8_root_walker_fn fn, void* ctx) noexcept {
         if (!fn) return 0U;
-        has_persistent_roots_  = true;
+        has_persistent_roots_ = true;
         const std::uint32_t id = next_walker_id_++;
         root_walkers_.push_back({id, fn, ctx});
         return id;
@@ -1076,8 +1075,10 @@ struct dct8_heap {
         }
     }
 
+    template <typename DirtyMask>
     void* alloc_traced_in_bin(ThreadSlot& tls, std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag,
-                              dct8::detail::BinMeta& bm, std::uint64_t want_tag, const BlockLayout& lay) noexcept {
+                              dct8::detail::BinMeta& bm, std::uint64_t want_tag, const BlockLayout& lay,
+                              DirtyMask& dirty_mask, DirtyMask dirty_bit) noexcept {
         const bool hit = tag ? (*tag == want_tag)
                              : (bm.meta != nullptr && bm.meta->type_id == lay.type_id && bm.meta->byte_stride == lay.bstride);
         if (hit && cursor != 0U && cursor + lay.bstride <= limit) {
@@ -1087,16 +1088,15 @@ struct dct8_heap {
         }
         const std::uintptr_t p = refill_traced_bin_raw(tls, cursor, limit, tag, bm, lay);
         if (!p) return nullptr;
+        dirty_mask |= dirty_bit;
         if (tag) *tag = want_tag;
         cursor = p + lay.bstride;
         return reinterpret_cast<void*>(p);
     }
 
     void* alloc_traced_in_ext_bin(ThreadSlot& tls, std::uint8_t slot, std::uint64_t tag, const BlockLayout& lay) noexcept {
-        void* p = alloc_traced_in_bin(tls, tls.ext_bins[slot].cursor, tls.ext_bins[slot].limit, &tls.ext_bins[slot].tag,
-                                      tls.ext_meta[slot], tag, lay);
-        if (p) tls.dirty_ext_bins |= (1ULL << slot);
-        return p;
+        return alloc_traced_in_bin(tls, tls.ext_bins[slot].cursor, tls.ext_bins[slot].limit, &tls.ext_bins[slot].tag,
+                                   tls.ext_meta[slot], tag, lay, tls.dirty_ext_bins, std::uint64_t{1} << slot);
     }
 
     void* alloc_manual_in_bin(ThreadSlot& tls, std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag,
@@ -1213,10 +1213,9 @@ struct dct8_heap {
         const auto lay = dct8::detail::make_layout(
             bstride, td->type_id, td->reclaim_mode, td->scan_kind, td->bitmap64, td->scan_aux, td->trace_fn, td->finalize_fn, slot);
         if (use_hot) {
-            void* p = alloc_traced_in_bin(tls, tls.hot.bins[td->hot_bin].cursor, tls.hot.bins[td->hot_bin].limit,
-                                          nullptr, tls.hot_meta[td->hot_bin], 0ULL, lay);
-            if (p) tls.dirty_hot |= (1U << td->hot_bin);
-            return p;
+            return alloc_traced_in_bin(tls, tls.hot.bins[td->hot_bin].cursor, tls.hot.bins[td->hot_bin].limit,
+                                       nullptr, tls.hot_meta[td->hot_bin], 0ULL, lay, tls.dirty_hot,
+                                       std::uint32_t{1} << td->hot_bin);
         }
         return alloc_traced_in_ext_bin(tls, slot, dct8::detail::layer1_ext_tag(td->type_id, bstride, med_idx), lay);
     }
@@ -1504,25 +1503,21 @@ struct dct8_heap {
                     if (m->manual_ledger != manual_ledger_) continue;
                     const std::uint32_t rf = static_cast<std::uint32_t>(
                         m->remote_state.load(std::memory_order_acquire) & dct8::detail::MANUAL_REMOTE_FREED_MASK);
-                    const std::uint64_t freed_bytes =
-                        (static_cast<std::uint64_t>(m->local_freed) + rf) * m->byte_stride;
-                    std::uint64_t used_bytes = 0ULL;
+                    const std::uint64_t freed_b = (static_cast<std::uint64_t>(m->local_freed) + rf) * m->byte_stride;
+                    std::uint64_t       used_b  = 0ULL;
                     if (m->local_alloc_closed != 0U) {
-                        used_bytes = static_cast<std::uint64_t>(m->local_alloc_closed) * m->byte_stride;
+                        used_b = static_cast<std::uint64_t>(m->local_alloc_closed) * m->byte_stride;
                     } else if (m->manual_bin_kind != dct8::detail::MANUAL_BIN_NONE) {
                         const std::uintptr_t cur = (m->manual_bin_kind == dct8::detail::MANUAL_BIN_HOT)
                                                        ? t->hot.bins[m->manual_bin_idx].cursor
                                                        : t->ext_bins[m->manual_bin_idx].cursor;
-                        if (cur >= m->block_addr && cur <= m->block_addr + dct8::detail::kBlockSize) {
-                            used_bytes = static_cast<std::uint64_t>(cur - m->block_addr);
-                        }
+                        if (cur >= m->block_addr && cur <= m->block_addr + dct8::detail::kBlockSize) used_b = cur - m->block_addr;
                     }
-                    if (used_bytes > freed_bytes) man += (used_bytes - freed_bytes);
+                    if (used_b > freed_b) man += (used_b - freed_b);
                 }
             }
         }
-        st.manual_live_bytes = man;
-        *out                 = st;
+        st.manual_live_bytes = man; *out = st;
     }
 
     void rollback_failed_ctor(void* ptr) noexcept {

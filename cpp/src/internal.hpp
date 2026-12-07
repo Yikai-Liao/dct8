@@ -428,23 +428,30 @@ DCT8_INLINE void manual_list_push(BlockMeta*& head, BlockMeta* m) noexcept { int
 DCT8_INLINE void manual_list_remove(BlockMeta*& head, BlockMeta* m) noexcept { intrusive_list_remove<BlockMeta, &BlockMeta::manual_next, &BlockMeta::manual_prev>(head, m); }
 
 DCT8_INLINE void reset_block_meta_common(BlockMeta& m, bool full_reset) noexcept {
-    m.owner_heap_id.store(0U, std::memory_order_release);
-    m.block_kind.store(kBlockFree, std::memory_order_release);
-    m.owner_tls.store(nullptr, std::memory_order_release);
-    m.remote_state.store(0ULL, std::memory_order_relaxed);
-    m.manual_ledger = nullptr; m.finalize_fn = nullptr; m.trace_fn = nullptr;
-    m.next_block = m.next_gen = m.next_recycle = m.manual_next = m.manual_prev = nullptr;
-    m.local_freed = m.local_alloc_closed = 0U; m.fast_full_tag = 0ULL; m.capacity = 0U;
-    m.manual_bin_kind = MANUAL_BIN_NONE; m.manual_bin_idx = m.needs_lazy_sweep = m.alloc_bits_deferred = 0U;
+    const bool is_manual = (m.reclaim_mode == DCT8_RECLAIM_MANUAL);
+    const auto ord       = (full_reset || is_manual) ? std::memory_order_release : std::memory_order_relaxed;
+    m.owner_heap_id.store(0U, ord);
+    m.block_kind.store(kBlockFree, ord);
+    m.finalize_fn = nullptr; m.trace_fn = nullptr; m.fast_full_tag = 0ULL; m.capacity = 0U;
+    m.needs_lazy_sweep = m.alloc_bits_deferred = 0U;
+    m.next_block = m.next_gen = m.next_recycle = nullptr;
     if (m.mark_clean != 0U) {
         for (std::size_t i = 0, uw = std::min<std::size_t>(m.used_alloc_words, kSlotWords); i < uw; ++i) m.alloc_bits[i] = 0ULL;
     }
     m.used_alloc_words = 0U;
-    if (full_reset) {
-        m.span_bytes = 0U; m.recip24 = 0U; m.live_slots = 0U;
-        m.span_blocks = m.in_heap_list = m.touched_epoch = m.in_mark_queue = m.survive_age = m.is_recycled = 0U;
-        m.reclaim_mode = DCT8_RECLAIM_TRACED; m.wp_state = kWpNursery; m.ext_slot = EXT_BIN_NONE;
-        m.needs_finalize.store(0U, std::memory_order_relaxed);
+    if (DCT8_UNLIKELY(full_reset || is_manual)) {
+        m.owner_tls.store(nullptr, std::memory_order_release);
+        m.local_freed = m.local_alloc_closed = 0U;
+        m.remote_state.store(0ULL, std::memory_order_relaxed);
+        m.manual_ledger = nullptr; m.manual_next = m.manual_prev = nullptr;
+        m.manual_bin_kind = MANUAL_BIN_NONE; m.manual_bin_idx = 0U;
+        m.reclaim_mode = DCT8_RECLAIM_TRACED;
+        if (full_reset) {
+            m.span_bytes = 0U; m.recip24 = 0U; m.live_slots = 0U;
+            m.span_blocks = m.in_heap_list = m.touched_epoch = m.in_mark_queue = m.survive_age = m.is_recycled = 0U;
+            m.wp_state = kWpNursery; m.ext_slot = EXT_BIN_NONE;
+            m.needs_finalize.store(0U, std::memory_order_relaxed);
+        }
     }
 }
 
