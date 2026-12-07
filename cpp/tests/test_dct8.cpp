@@ -2207,6 +2207,318 @@ int main() {
         }
     }
 
-    std::printf("[15/15] ALL DCT8 v2 Layers 0/1/2 tests PASSED!\n");
+    // ------------------------------------------------------------------------
+    // [16/16] PR 4: Zero-Atomic Local / 1-Atomic Remote MANUAL, dct8_manual_free_n,
+    //         In-Place Reuse (kWindow=512>341), Orphan Conservation, & Formal Bug #3
+    // ------------------------------------------------------------------------
+    std::printf("[16/16] Testing zero-atomic local MANUAL, dct8_manual_free_n, lazy stats, & Formal Bug #3...\n");
+    {
+        // (a) hotbin_96b_manual in-place cursor reset + kWindow=512 > 341 + >8 closed blocks cap!
+        {
+            dct8_heap_t*   h = dct8_heap_create(nullptr);
+            dct8_type_meta tm{};
+            tm.byte_size    = 96;
+            tm.align        = 8;
+            tm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+            tm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+            tm.flags        = DCT8_TYPE_HOT_BIN;
+            const auto mh   = dct8_register_type(h, &tm);
+            assert(mh.type_id != DCT8_INVALID_TYPE && mh.stride_bytes == 96U);
+
+            dct8_thread_hot* tls = dct8_tls_hot();
+            std::uint64_t    tok = dct8_thread_attach(h, 0);
+
+            auto alloc_hot = [&]() -> void* {
+                dct8_bump_bin&       bin  = tls->bins[mh.hot_bin];
+                const std::uintptr_t p    = bin.cursor;
+                const std::uintptr_t next = p + mh.stride_bytes;
+                if (p != 0U && next <= bin.limit) { bin.cursor = next; return reinterpret_cast<void*>(p); }
+                return dct8_alloc_slow(tls, mh.type_id);
+            };
+
+            // Verify 0-lock in-place cursor reset on exact 341-slot block fill + free!
+            constexpr std::size_t CAP_96 = 32768U / 96U; // 341
+            std::vector<void*>    one_blk(CAP_96);
+            for (std::size_t i = 0; i < CAP_96; ++i) one_blk[i] = alloc_hot();
+            void* const first_addr = one_blk[0];
+            dct8_heap_stats st{};
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == CAP_96 * 96ULL);
+            for (void* p : one_blk) dct8_manual_free(p);
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+
+            void* reused = alloc_hot();
+            assert(reused == first_addr && "Expected in-place manual block reset!");
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 96ULL);
+            dct8_manual_free(reused);
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+
+            // kWindow = 512 > 341 over 16 rounds alternating dct8_manual_free and dct8_manual_free_n!
+            constexpr std::size_t WINDOW = 512U;
+            std::vector<void*>    win(WINDOW);
+            for (std::size_t r = 0; r < 16U; ++r) {
+                for (std::size_t i = 0; i < WINDOW; ++i) {
+                    win[i] = alloc_hot();
+                    std::memset(win[i], static_cast<int>((r + i) & 0xFF), 96U);
+                }
+                dct8_heap_stats_read(h, &st);
+                assert(st.manual_live_bytes == WINDOW * 96ULL);
+                if ((r & 1U) == 0U) {
+                    for (void* p : win) dct8_manual_free(p);
+                } else {
+                    dct8_manual_free_n(win.data(), win.size());
+                }
+                dct8_heap_stats_read(h, &st);
+                assert(st.manual_live_bytes == 0ULL);
+            }
+
+            // Exceed OWNED_MANUAL_CLOSED_CAP (8 closed blocks): allocate 12 full blocks = 4,092 objects!
+            constexpr std::size_t OVERFLOW_N = 12U * CAP_96;
+            std::vector<void*>    many(OVERFLOW_N);
+            for (std::size_t i = 0; i < OVERFLOW_N; ++i) many[i] = alloc_hot();
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == OVERFLOW_N * 96ULL);
+            std::reverse(many.begin(), many.end());
+            dct8_manual_free_n(many.data(), many.size());
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+
+            // >65,536 total local alloc/free churn on one heap (verifying zero counter overflow)!
+            for (std::size_t round = 0; round < 200U; ++round) {
+                for (std::size_t i = 0; i < CAP_96; ++i) one_blk[i] = alloc_hot();
+                dct8_manual_free_n(one_blk.data(), one_blk.size());
+            }
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+
+            dct8_thread_detach(tok);
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+            dct8_heap_destroy(h);
+        }
+
+        // (b) dct8_manual_free_n mixed NULL + stack + malloc + bogus high 64b + multi-block + cross-thread + Tier-3/Large!
+        {
+            dct8_heap_stats pre_orph{};
+            dct8_heap_stats_read(nullptr, &pre_orph);
+
+            std::vector<void*> remote_ptrs;
+            std::thread        prod([&] {
+                dct8_heap_t*   ph = dct8_heap_create(nullptr);
+                dct8_type_meta tm{};
+                tm.byte_size    = 96;
+                tm.align        = 8;
+                tm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+                tm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                tm.flags        = DCT8_TYPE_HOT_BIN;
+                const auto mh   = dct8_register_type(ph, &tm);
+                dct8_type_meta tv{};
+                tv.byte_size    = 0;
+                tv.align        = 16;
+                tv.reclaim_mode = DCT8_RECLAIM_MANUAL;
+                tv.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                const auto vh   = dct8_register_type(ph, &tv);
+
+                dct8_thread_hot* tls = dct8_tls_hot();
+                std::uint64_t    tok = dct8_thread_attach(ph, 0);
+                for (int i = 0; i < 1000; ++i) remote_ptrs.push_back(dct8_alloc_slow(tls, mh.type_id));
+                void* t3  = dct8_alloc_bytes(tls, vh.type_id, 65536U, 16U);
+                void* big = dct8_alloc_bytes(tls, vh.type_id, 5ULL << 20, 16U);
+                assert(t3 != nullptr && big != nullptr);
+                remote_ptrs.push_back(t3);
+                remote_ptrs.push_back(t3); // duplicate Tier-3 span in same batch
+                remote_ptrs.push_back(static_cast<std::uint8_t*>(big) + (4ULL << 20) + 128U);
+                remote_ptrs.push_back(big); // duplicate kLargeSpan in same batch
+                dct8_thread_detach(tok);
+                dct8_heap_destroy(ph);
+            });
+            prod.join();
+
+            dct8_heap_stats mid_orph{};
+            dct8_heap_stats_read(nullptr, &mid_orph);
+            assert(mid_orph.manual_live_bytes == pre_orph.manual_live_bytes + 1000ULL * 96U + 65536U + (5ULL << 20));
+
+            std::uint64_t      stack_v   = 0xCAFEBABEULL;
+            void*              raw_m     = std::malloc(64U);
+            std::vector<void*> mixed;
+            mixed.push_back(nullptr);
+            mixed.push_back(reinterpret_cast<void*>(std::uintptr_t{0xFFFFFFFFFFFFFFFFULL}));
+            mixed.push_back(reinterpret_cast<void*>(std::uintptr_t{0xFFFF800000000000ULL}));
+            mixed.push_back(reinterpret_cast<void*>(std::uintptr_t{0x100U}));
+            mixed.push_back(&stack_v);
+            mixed.push_back(raw_m);
+            for (std::size_t i = 0; i < remote_ptrs.size(); ++i) {
+                mixed.push_back(remote_ptrs[i]);
+                if ((i % 73U) == 0U) { mixed.push_back(nullptr); mixed.push_back(&stack_v); }
+            }
+            dct8_manual_free_n(mixed.data(), mixed.size());
+            std::free(raw_m);
+
+            dct8_heap_stats post_orph{};
+            dct8_heap_stats_read(nullptr, &post_orph);
+            assert(post_orph.manual_live_bytes == pre_orph.manual_live_bytes);
+        }
+
+        // (c) Concurrent cross-thread dct8_manual_free(_n) + dct8_heap_destroy + stats(NULL) + g_tls_pool reuse!
+        {
+            dct8_heap_stats pre_orph{};
+            dct8_heap_stats_read(nullptr, &pre_orph);
+
+            std::atomic<bool> stop_poller{false};
+            std::thread       poller([&] {
+                while (!stop_poller.load(std::memory_order_acquire)) {
+                    dct8_heap_stats st{};
+                    dct8_heap_stats_read(nullptr, &st);
+                    std::this_thread::yield();
+                }
+            });
+
+            constexpr int            PRODS = 4;
+            std::vector<void*>       cross_items[PRODS];
+            std::atomic<bool>        ready[PRODS]{};
+            std::vector<std::thread> ts;
+            for (int p = 0; p < PRODS; ++p) {
+                ts.emplace_back([&, p] {
+                    dct8_heap_t*   h = dct8_heap_create(nullptr);
+                    dct8_type_meta tm{};
+                    tm.byte_size    = 96;
+                    tm.align        = 8;
+                    tm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+                    tm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                    tm.flags        = DCT8_TYPE_HOT_BIN;
+                    const auto mh   = dct8_register_type(h, &tm);
+                    dct8_thread_hot*   tls = dct8_tls_hot();
+                    std::uint64_t      tok = dct8_thread_attach(h, 0);
+                    std::vector<void*> local_items;
+                    for (int i = 0; i < 1600; ++i) {
+                        void* obj = dct8_alloc_slow(tls, mh.type_id);
+                        if ((i & 1) == 0) local_items.push_back(obj);
+                        else cross_items[p].push_back(obj);
+                    }
+                    ready[p].store(true, std::memory_order_release);
+                    dct8_manual_free_n(local_items.data(), local_items.size());
+                    dct8_thread_detach(tok);
+                    dct8_heap_destroy(h); // Destroy while consumer is concurrently freeing cross_items[p]!
+                });
+                ts.emplace_back([&, p] {
+                    while (!ready[p].load(std::memory_order_acquire)) std::this_thread::yield();
+                    if ((p & 1) == 0) {
+                        for (void* ptr : cross_items[p]) dct8_manual_free(ptr);
+                    } else {
+                        dct8_manual_free_n(cross_items[p].data(), cross_items[p].size());
+                    }
+                });
+            }
+            for (auto& t : ts) t.join();
+
+            // Thread-exit without explicit detach + ThreadSlot pool reuse (Apple ARM64 g_tls_pool)!
+            std::vector<void*> leaked_from_exited;
+            for (int r = 0; r < 16; ++r) {
+                void* leaked = nullptr;
+                std::thread([&] {
+                    dct8_heap_t*   h = dct8_heap_create(nullptr);
+                    dct8_type_meta tm{};
+                    tm.byte_size    = 64;
+                    tm.align        = 8;
+                    tm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+                    tm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+                    tm.flags        = DCT8_TYPE_HOT_BIN;
+                    const auto mh   = dct8_register_type(h, &tm);
+                    dct8_thread_hot* tls = dct8_tls_hot();
+                    (void)dct8_thread_attach(h, 0);
+                    leaked = dct8_alloc_slow(tls, mh.type_id);
+                    // Destroy heap directly while still attached -> abandons owned MANUAL block cleanly!
+                    dct8_heap_destroy(h);
+                }).join();
+                assert(leaked != nullptr);
+                leaked_from_exited.push_back(leaked);
+            }
+            dct8_manual_free_n(leaked_from_exited.data(), leaked_from_exited.size());
+
+            stop_poller.store(true, std::memory_order_release);
+            poller.join();
+            dct8_heap_stats post_orph{};
+            dct8_heap_stats_read(nullptr, &post_orph);
+            assert(post_orph.manual_live_bytes == pre_orph.manual_live_bytes);
+        }
+
+        // (d) Formal Bug #3: concurrent Tier-3/Large double-free CAS idempotency (Release & Debug)
+        //     + Debug/DCT8_AUDIT_DOUBLE_FREE mark_bits[32] >65,536-free safety!
+        {
+            dct8_heap_t*   h = dct8_heap_create(nullptr);
+            dct8_type_meta tv{};
+            tv.byte_size    = 0;
+            tv.align        = 16;
+            tv.reclaim_mode = DCT8_RECLAIM_MANUAL;
+            tv.scan_kind    = DCT8_SCAN_POINTER_FREE;
+            const auto vh   = dct8_register_type(h, &tv);
+            dct8_type_meta tm{};
+            tm.byte_size    = 96;
+            tm.align        = 8;
+            tm.reclaim_mode = DCT8_RECLAIM_MANUAL;
+            tm.scan_kind    = DCT8_SCAN_POINTER_FREE;
+            tm.flags        = DCT8_TYPE_HOT_BIN;
+            const auto mh   = dct8_register_type(h, &tm);
+
+            dct8_thread_hot* tls = dct8_tls_hot();
+            std::uint64_t    tok = dct8_thread_attach(h, 0);
+
+            // Concurrent 2-thread double-free of Tier-3 (64 KiB) & 5 MiB kLargeSpan (always idempotent!)
+            for (int r = 0; r < 16; ++r) {
+                void* sp = dct8_alloc_bytes(tls, vh.type_id, (r & 1) ? (5ULL << 20) : 65536U, 16U);
+                assert(sp != nullptr);
+                std::atomic<bool> go{false};
+                std::thread       t1([&] { while (!go.load(std::memory_order_acquire)) {} dct8_manual_free(sp); });
+                std::thread       t2([&] { while (!go.load(std::memory_order_acquire)) {} dct8_manual_free(sp); });
+                go.store(true, std::memory_order_release);
+                t1.join();
+                t2.join();
+            }
+            dct8_heap_stats st{};
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+
+#if defined(DCT8_LIB_HAS_MANUAL_AUDIT_DF) || defined(DCT8_AUDIT_DOUBLE_FREE)
+            // Debug / DCT8_AUDIT_DOUBLE_FREE: >65,536 duplicate frees on local AND abandoned stride blocks!
+            void* p0 = dct8_alloc_slow(tls, mh.type_id);
+            void* p1 = dct8_alloc_slow(tls, mh.type_id);
+            assert(p0 != nullptr && p1 != nullptr);
+            std::memset(p1, 0x5A, 96U);
+
+            // 70,000 local duplicate frees (> 65,536) + batch duplicates on owned active block!
+            constexpr int OVER_16B_FREES = 70000;
+            for (int i = 0; i < OVER_16B_FREES; ++i) dct8_manual_free(p0);
+            void* dup_batch[8] = {p0, p0, p0, p0, p0, p0, p0, p0};
+            dct8_manual_free_n(dup_batch, 8U);
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 96ULL);
+
+            // Detach to abandon block while p1 stays live -> 70,000 cross-thread duplicate frees (> 65,536)!
+            dct8_thread_detach(tok);
+            std::thread remote_df([&] {
+                for (int i = 0; i < OVER_16B_FREES; ++i) dct8_manual_free(p0);
+                dct8_manual_free_n(dup_batch, 8U);
+            });
+            remote_df.join();
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 96ULL);
+            assert(static_cast<const std::uint8_t*>(p1)[0] == 0x5AU);
+            assert(static_cast<const std::uint8_t*>(p1)[95] == 0x5AU);
+
+            dct8_manual_free(p1);
+            dct8_heap_stats_read(h, &st);
+            assert(st.manual_live_bytes == 0ULL);
+#else
+            (void)mh;
+            dct8_thread_detach(tok);
+#endif
+            dct8_heap_destroy(h);
+        }
+    }
+
+    std::printf("[16/16] ALL DCT8 v2 Layers 0/1/2 tests PASSED!\n");
     return 0;
 }

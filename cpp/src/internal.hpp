@@ -38,6 +38,14 @@
 
 namespace dct8::detail {
 
+DCT8_INLINE void* aligned_malloc_raw(std::size_t bytes, std::size_t align) noexcept {
+    if (align > alignof(std::max_align_t)) {
+        void* p = nullptr;
+        return (::posix_memalign(&p, align, bytes < 8U ? 8U : bytes) == 0) ? p : nullptr;
+    }
+    return std::malloc(bytes == 0U ? 1U : bytes);
+}
+
 // Re-entrancy-proof internal allocator (bypasses global ::operator new/delete)
 template <typename T>
 struct MallocAllocator {
@@ -47,13 +55,8 @@ struct MallocAllocator {
 
     [[nodiscard]] T* allocate(std::size_t n) {
         if (n > (static_cast<std::size_t>(-1) / sizeof(T))) std::abort();
-        void* p = nullptr;
-        if constexpr (alignof(T) > alignof(std::max_align_t)) {
-            if (::posix_memalign(&p, alignof(T), n * sizeof(T)) != 0) std::abort();
-        } else {
-            p = std::malloc(n == 0 ? 1 : n * sizeof(T));
-            if (!p) std::abort();
-        }
+        void* p = aligned_malloc_raw(n * sizeof(T), alignof(T));
+        if (!p) std::abort();
         return static_cast<T*>(p);
     }
     void deallocate(T* p, std::size_t) noexcept { std::free(p); }
@@ -180,30 +183,42 @@ enum ChunkKind : std::uint8_t { kChunkInvalid = 0, kChunkNormal = 1, kChunkLarge
 enum BlockKind : std::uint8_t { kBlockFree = 0, kBlockStride = 1, kBlockSpanHead = 2, kBlockSpanFollower = 3, kBlockLargeSpan = 4 };
 enum WpBlockState : std::uint8_t { kWpNursery = 0, kWpMatureClean = 1, kWpMatureNoScan = 2 };
 
-inline constexpr std::uint64_t kManualFreedMask  = 0xFFFFULL;
-inline constexpr std::uint64_t kManualAllocShift = 16U;
-inline constexpr std::uint64_t kManualRetired    = 1ULL << 32;
-inline constexpr std::uint64_t kManualReclaimed  = 1ULL << 34;
+inline constexpr std::uint64_t MANUAL_REMOTE_FREED_MASK = 0xFFFFFFFFULL;
+inline constexpr std::uint32_t MANUAL_NEEDED_SHIFT      = 32U;
+inline constexpr std::uint64_t MANUAL_NEEDED_MASK       = 0x3FFFFFFFULL;
+inline constexpr std::uint64_t MANUAL_ABANDONED         = 1ULL << 62;
+inline constexpr std::uint64_t MANUAL_RECLAIMED         = 1ULL << 63;
+inline constexpr std::uint32_t OWNED_MANUAL_CLOSED_CAP  = 8U;
+inline constexpr std::uint8_t  MANUAL_BIN_NONE          = 0U;
+inline constexpr std::uint8_t  MANUAL_BIN_HOT           = 1U;
+inline constexpr std::uint8_t  MANUAL_BIN_EXT           = 2U;
 
+#if !defined(NDEBUG) || defined(DCT8_AUDIT_DOUBLE_FREE)
+#define DCT8_MANUAL_AUDIT_DF 1
+#else
+#define DCT8_MANUAL_AUDIT_DF 0
+#endif
+
+struct BlockMeta;
 struct ThreadSlot;
 
-struct alignas(128) ManualLedger {
-    std::atomic<std::int64_t>  live_bytes{0};
+struct alignas(64) ManualLedger {
+    std::mutex                 mtx;
+    BlockMeta*                 abandoned_head = nullptr;
     std::atomic<std::uint32_t> active_refs{1};
     std::atomic<std::uint8_t>  orphaned{0};
-    ManualLedger*              next_orphaned = nullptr;
+    ManualLedger*              all_next = nullptr;
+    ManualLedger*              all_prev = nullptr;
 };
 
 inline std::uint64_t pack_scan_range(std::uint16_t start_off, std::uint16_t count_off, std::uint8_t count_bytes) noexcept {
-    return static_cast<std::uint64_t>(start_off) | (static_cast<std::uint64_t>(count_off) << 16)
-           | (static_cast<std::uint64_t>(count_bytes) << 32);
+    return static_cast<std::uint64_t>(start_off) | (static_cast<std::uint64_t>(count_off) << 16) | (static_cast<std::uint64_t>(count_bytes) << 32);
 }
 
 inline std::uint64_t pack_scan_tagged(std::uint16_t tag_off, std::uint16_t slots_off, std::uint8_t bps,
                                       std::uint8_t ptr_tag, std::uint8_t max_slots) noexcept {
     return static_cast<std::uint64_t>(tag_off) | (static_cast<std::uint64_t>(slots_off) << 16)
-           | (static_cast<std::uint64_t>(bps) << 32) | (static_cast<std::uint64_t>(ptr_tag) << 40)
-           | (static_cast<std::uint64_t>(max_slots) << 48);
+           | (static_cast<std::uint64_t>(bps) << 32) | (static_cast<std::uint64_t>(ptr_tag) << 40) | (static_cast<std::uint64_t>(max_slots) << 48);
 }
 
 struct BlockLayout {
@@ -252,25 +267,36 @@ struct alignas(64) BlockMeta {
     std::uint8_t               ext_slot            = EXT_BIN_NONE;
     std::uint8_t               pad0_               = 0;
 
-    // Cache line 1 (+64 .. +127): intrusive links, lock-free manual state, and callbacks
-    alignas(64) std::atomic<std::uint64_t> manual_state{0};
-    ManualLedger*                          manual_ledger = nullptr;
-    BlockMeta*                             next_block    = nullptr;
-    BlockMeta*                             next_gen      = nullptr;
-    BlockMeta*                             next_recycle  = nullptr;
-    std::uint64_t                          fast_full_tag = 0;
-    dct8_finalize_fn                       finalize_fn   = nullptr;
-    dct8_trace_fn                          trace_fn      = nullptr;
+    // Cache line 0b (+64 .. +127): GC intrusive links, callbacks, & owner-local MANUAL counters (same 128B CL as CL0a!)
+    alignas(64) BlockMeta*                 next_block         = nullptr;
+    BlockMeta*                             next_gen           = nullptr;
+    BlockMeta*                             next_recycle       = nullptr;
+    std::uint64_t                          fast_full_tag      = 0;
+    dct8_finalize_fn                       finalize_fn        = nullptr;
+    dct8_trace_fn                          trace_fn           = nullptr;
+    std::atomic<ThreadSlot*>               owner_tls{nullptr};
+    std::uint32_t                          local_freed        = 0;
+    std::uint32_t                          local_alloc_closed = 0;
 
-    // Cache lines 2..3 (+128 .. +255) + non-atomic bitmaps (+256 .. +1023)
-    alignas(64) std::uint64_t              scan_aux      = 0;
-    std::uint8_t                           reserved_[120]{};
+    // Cache line 1a (+128 .. +191): remote MANUAL state isolated on its own 128B/64B cache line!
+    alignas(64) std::atomic<std::uint64_t> remote_state{0};
+    ManualLedger*                          manual_ledger = nullptr;
+    std::uint8_t                           remote_pad_[48]{};
+
+    // Cache line 1b (+192 .. +255): cold scan_aux, intrusive MANUAL list links, & non-atomic bitmaps (+256 .. +1023)
+    alignas(64) std::uint64_t              scan_aux        = 0;
+    BlockMeta*                             manual_next     = nullptr;
+    BlockMeta*                             manual_prev     = nullptr;
+    std::uint8_t                           manual_bin_kind = MANUAL_BIN_NONE;
+    std::uint8_t                           manual_bin_idx  = 0;
+    std::uint8_t                           reserved_[38]{};
     alignas(64) std::uint64_t              alloc_bits[kSlotWords]{};
     alignas(64) std::uint64_t              mark_bits[kSlotWords]{};
     alignas(64) std::uint64_t              pending_slots[kSlotWords]{};
 };
 
-static_assert(sizeof(BlockMeta) == 1024 && alignof(BlockMeta) == 64, "BlockMeta must be 1024 B / 64 B aligned");
+static_assert(sizeof(BlockMeta) == 1024 && alignof(BlockMeta) == 64 && offsetof(BlockMeta, remote_state) == 128,
+              "BlockMeta must be 1024 B / 64 B aligned with remote_state isolated at +128");
 
 struct alignas(64) ChunkHeader {
     std::uint32_t magic         = 0;
@@ -384,10 +410,53 @@ private:
     std::size_t shard_ = NO_SHARD;
 };
 
+template <typename T, T* T::*Next, T* T::*Prev>
+DCT8_INLINE void intrusive_list_push(T*& head, T* node) noexcept {
+    node->*Prev = nullptr; node->*Next = head;
+    if (head != nullptr) head->*Prev = node;
+    head = node;
+}
+
+template <typename T, T* T::*Next, T* T::*Prev>
+DCT8_INLINE void intrusive_list_remove(T*& head, T* node) noexcept {
+    if (node->*Prev != nullptr) (node->*Prev)->*Next = node->*Next; else if (head == node) head = node->*Next;
+    if (node->*Next != nullptr) (node->*Next)->*Prev = node->*Prev;
+    node->*Prev = node->*Next = nullptr;
+}
+
+DCT8_INLINE void manual_list_push(BlockMeta*& head, BlockMeta* m) noexcept { intrusive_list_push<BlockMeta, &BlockMeta::manual_next, &BlockMeta::manual_prev>(head, m); }
+DCT8_INLINE void manual_list_remove(BlockMeta*& head, BlockMeta* m) noexcept { intrusive_list_remove<BlockMeta, &BlockMeta::manual_next, &BlockMeta::manual_prev>(head, m); }
+
+DCT8_INLINE void reset_block_meta_common(BlockMeta& m, bool full_reset) noexcept {
+    m.owner_heap_id.store(0U, std::memory_order_release);
+    m.block_kind.store(kBlockFree, std::memory_order_release);
+    m.owner_tls.store(nullptr, std::memory_order_release);
+    m.remote_state.store(0ULL, std::memory_order_relaxed);
+    m.manual_ledger = nullptr; m.finalize_fn = nullptr; m.trace_fn = nullptr;
+    m.next_block = m.next_gen = m.next_recycle = m.manual_next = m.manual_prev = nullptr;
+    m.local_freed = m.local_alloc_closed = 0U; m.fast_full_tag = 0ULL; m.capacity = 0U;
+    m.manual_bin_kind = MANUAL_BIN_NONE; m.manual_bin_idx = m.needs_lazy_sweep = m.alloc_bits_deferred = 0U;
+    if (m.mark_clean != 0U) {
+        for (std::size_t i = 0, uw = std::min<std::size_t>(m.used_alloc_words, kSlotWords); i < uw; ++i) m.alloc_bits[i] = 0ULL;
+    }
+    m.used_alloc_words = 0U;
+    if (full_reset) {
+        m.span_bytes = 0U; m.recip24 = 0U; m.live_slots = 0U;
+        m.span_blocks = m.in_heap_list = m.touched_epoch = m.in_mark_queue = m.survive_age = m.is_recycled = 0U;
+        m.reclaim_mode = DCT8_RECLAIM_TRACED; m.wp_state = kWpNursery; m.ext_slot = EXT_BIN_NONE;
+        m.needs_finalize.store(0U, std::memory_order_relaxed);
+    }
+}
+
+DCT8_INLINE void init_span_layout_meta(BlockMeta& m, const BlockLayout& lay, std::size_t bytes, ManualLedger* ml) noexcept {
+    m.span_bytes = bytes; m.type_id = lay.type_id; m.reclaim_mode = lay.reclaim_mode; m.scan_kind = lay.scan_kind;
+    m.is_noscan = lay.is_noscan; m.slot_ptr_mask = lay.ptr_mask; m.scan_aux = lay.scan_aux;
+    m.trace_fn = lay.trace_fn; m.finalize_fn = lay.finalize_fn; m.manual_ledger = ml;
+    m.needs_finalize.store((lay.reclaim_mode == DCT8_RECLAIM_TRACED && lay.finalize_fn != nullptr) ? 1U : 0U, std::memory_order_relaxed);
+}
+
 const std::uint64_t* global_chunk_bitmap() noexcept;
-const std::uint32_t* global_has_multi_chunk_spans_ptr() noexcept;
 std::uint32_t        alloc_heap_id() noexcept;
-void                 ensure_atfork_registered() noexcept;
 BlockMeta*           pool_alloc_blocks(std::uint32_t heap_id, std::size_t count_blocks) noexcept;
 std::size_t          pool_alloc_block_batch(std::uint32_t heap_id, BlockMeta** out, std::size_t max_count) noexcept;
 void                 pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_cards = true) noexcept;
@@ -398,10 +467,12 @@ void                 pool_free_large_span(BlockMeta* meta) noexcept;
 void                 pool_register_heap(dct8_heap* heap) noexcept;
 void                 pool_unregister_heap(dct8_heap* heap) noexcept;
 ManualLedger*        alloc_manual_ledger() noexcept;
-void                 orphan_manual_ledger(ManualLedger* ledger) noexcept;
 void                 release_manual_ledger(ManualLedger* ledger) noexcept;
+void                 link_abandoned_manual_span(ManualLedger* ledger, BlockMeta* sp) noexcept;
+std::uint64_t        sum_abandoned_manual_bytes(ManualLedger* ledger) noexcept;
 std::uint64_t        read_orphaned_manual_bytes() noexcept;
-void                 retire_manual_block(BlockMeta* m, std::uint32_t alloc_count) noexcept;
+void                 abandon_manual_block(ThreadSlot& tls, BlockMeta* m, std::uint32_t used) noexcept;
+void                 tls_recycle_local_manual_block(ThreadSlot* tls, BlockMeta* m) noexcept;
 
 // Inline bitmap range helpers
 template <bool Set>
@@ -456,22 +527,25 @@ struct SavedOuterFrame {
 
 struct alignas(64) ThreadSlot {
     dct8_thread_hot    hot{}; // +0 .. +319 (EXACT!)
-    std::uintptr_t     stack_top         = 0;
-    dct8_heap*         parcel_heap_cache = nullptr;
+    std::uintptr_t     stack_top                 = 0;
+    dct8_heap*         parcel_heap_cache         = nullptr;
+    BlockMeta*         owned_manual_head         = nullptr;
+    std::uint32_t      owned_manual_closed_count = 0;
+    std::uint8_t       block_mag_cnt             = 0;
+    std::uint8_t       attach_frame_cnt          = 0;
+    bool               in_gc_internal            = false;
     BlockMeta*         block_mag[TLS_BLOCK_MAG_CAP]{};
     SavedOuterFrame    attach_frames[8]{};
-    std::uint8_t       block_mag_cnt     = 0;
-    std::uint8_t       attach_frame_cnt  = 0;
-    bool               in_gc_internal    = false;
     BinMeta            hot_meta[DCT8_HOT_BIN_COUNT]{};
-    std::uint32_t      dirty_hot         = 0;
+    std::uint32_t      dirty_hot                 = 0;
     alignas(32) ExtBin ext_bins[EXT_BIN_COUNT]{};
     BinMeta            ext_meta[EXT_BIN_COUNT]{};
-    std::uint64_t      dirty_ext_bins    = 0;
+    std::uint64_t      dirty_ext_bins            = 0;
 
     void trim_all_bins() noexcept;
     void drop_all_traced_bins_fast() noexcept;
     void drain_block_mag() noexcept;
+    void abandon_owned_manual_blocks(ManualLedger* filter_ledger = nullptr) noexcept;
 };
 
 static_assert(offsetof(ThreadSlot, hot) == 0, "dct8_thread_hot must sit at +0 of ThreadSlot");
@@ -492,7 +566,11 @@ DCT8_INLINE ThreadSlot* current_thread_slot_try() noexcept {
 }
 #endif
 ThreadSlot* current_thread_slot_get() noexcept;
-void*       interpose_alloc_slow(std::size_t bytes, std::size_t align) noexcept;
+DCT8_INLINE ThreadSlot* ensure_thread_slot() noexcept {
+    ThreadSlot* tls = current_thread_slot_try();
+    return DCT8_LIKELY(tls != nullptr) ? tls : current_thread_slot_get();
+}
+void* interpose_alloc_slow(std::size_t bytes, std::size_t align) noexcept;
 
 // Highway Multi-Target Non-Atomic SIMD Mark/Sweep Kernels (`mark_sweep_simd.cpp`)
 struct MarkContext {

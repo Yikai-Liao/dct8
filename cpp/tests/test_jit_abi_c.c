@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(DCT8_ABI_VERSION == 2u, "DCT8_ABI_VERSION must be 2");
@@ -161,6 +162,52 @@ int main(void) {
     }
 
     dct8_manual_free(mobj);
+
+    /* C11 dct8_manual_free_n batch API: NULL + stack + malloc + chunk header + multi-block + Tier-3 + 5 MiB kLargeSpan */
+    {
+        dct8_manual_free_n(NULL, 0u);
+        void*    empty_batch[1] = {NULL};
+        dct8_manual_free_n(empty_batch, 0u);
+
+        void* ext_malloc = malloc(32u);
+        assert(ext_malloc != NULL);
+        memset(ext_malloc, 0xCC, 32u);
+
+        enum { BATCH_MANUAL_N = 600 }; /* > 512 slots/block for 64 B stride -> spans 2 blocks */
+        void* batch[BATCH_MANUAL_N + 8];
+        size_t pos = 0u;
+        batch[pos++] = NULL;
+        batch[pos++] = (void*)&stack_word;
+        batch[pos++] = ext_malloc;
+
+        for (int i = 0; i < BATCH_MANUAL_N; ++i) {
+            void* p = dct8_alloc_slow(tls, h_manual.type_id);
+            assert(p != NULL);
+            memset(p, (int)(i & 0xFF), 64u);
+            batch[pos++] = p;
+        }
+        /* Interleave chunk header, Tier-3 (64 KiB), and 5 MiB kLargeSpan (+ duplicate idempotency check) */
+        uintptr_t hdr_addr = ((uintptr_t)batch[3]) & ~((uintptr_t)DCT8_CHUNK_SIZE - 1u);
+        batch[pos++]       = (void*)(hdr_addr + 4096u);
+        void* t3           = dct8_alloc_bytes(tls, h_manual.type_id, 65536u, 16u);
+        void* big          = dct8_alloc_bytes(tls, h_manual.type_id, 5u * 1024u * 1024u, 16u);
+        assert(t3 != NULL && big != NULL);
+        batch[pos++] = t3;
+        batch[pos++] = ((uint8_t*)big) + (4u * 1024u * 1024u) + 64u;
+        batch[pos++] = big; /* duplicate single-object kLargeSpan free must be idempotent */
+        batch[pos++] = NULL;
+
+        dct8_heap_stats mid_st;
+        dct8_heap_stats_read(heap, &mid_st);
+        assert(mid_st.manual_live_bytes == (uint64_t)BATCH_MANUAL_N * 64u + 65536u + (5u * 1024u * 1024u));
+
+        dct8_manual_free_n(batch, pos);
+        dct8_heap_stats_read(heap, &mid_st);
+        assert(mid_st.manual_live_bytes == 0u);
+        assert(((uint8_t*)ext_malloc)[0] == 0xCCu);
+        free(ext_malloc);
+    }
+
     dct8_root_free(heap, r);
     dct8_thread_detach(tok);
 

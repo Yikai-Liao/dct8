@@ -76,30 +76,23 @@ static thread_local InternalVec<SavedOuterFrame> g_attach_overflow;
 
 static inline std::size_t push_attach_frame(ThreadSlot* tls, SavedOuterFrame fr) noexcept {
     if (DCT8_LIKELY(tls->attach_frame_cnt < 8U)) {
-        const std::size_t idx   = tls->attach_frame_cnt++;
-        tls->attach_frames[idx] = fr;
-        return idx;
+        tls->attach_frames[tls->attach_frame_cnt] = fr;
+        return tls->attach_frame_cnt++;
     }
-    const std::size_t idx = 8U + g_attach_overflow.size();
     g_attach_overflow.push_back(fr);
-    return idx;
+    return 8U + g_attach_overflow.size() - 1U;
 }
 
 static inline std::uint64_t push_switch_frame(ThreadSlot* tls) noexcept {
     SavedOuterFrame fr{tls->hot.active_heap, static_cast<std::uint8_t>(tls->hot.active_heap != nullptr ? 3 : 1)};
     if (DCT8_UNLIKELY(fr.kind == 3)) tls->trim_all_bins();
-    const std::size_t idx = push_attach_frame(tls, fr);
-    return (static_cast<std::uint64_t>(idx + 1U) << 8) | static_cast<std::uint64_t>(fr.kind);
+    return (static_cast<std::uint64_t>(push_attach_frame(tls, fr) + 1U) << 8) | static_cast<std::uint64_t>(fr.kind);
 }
 
 static inline bool pop_attach_frame(ThreadSlot* tls, std::uint64_t token, SavedOuterFrame& out) noexcept {
-    const std::size_t expected_idx = static_cast<std::size_t>(token >> 8) - 1U;
-    if (DCT8_LIKELY(expected_idx < 8U && tls->attach_frame_cnt == expected_idx + 1U)) {
-        out = tls->attach_frames[--tls->attach_frame_cnt];
-        return true;
-    }
-    if (expected_idx >= 8U && tls->attach_frame_cnt == 8U
-        && g_attach_overflow.size() == (expected_idx - 8U) + 1U) {
+    const std::size_t idx = static_cast<std::size_t>(token >> 8) - 1U;
+    if (DCT8_LIKELY(idx < 8U && tls->attach_frame_cnt == idx + 1U)) { out = tls->attach_frames[--tls->attach_frame_cnt]; return true; }
+    if (idx >= 8U && tls->attach_frame_cnt == 8U && g_attach_overflow.size() == (idx - 8U) + 1U) {
         out = g_attach_overflow.back();
         g_attach_overflow.pop_back();
         return true;
@@ -171,25 +164,20 @@ static std::pair<std::uint32_t, std::uint32_t> find_free_slot_run(BlockMeta* m) 
     }
 
     const std::uint32_t min_run = (cap >= 8U) ? 2U : 1U;
-    std::uint32_t       s       = wi << 6;
-    while (s < cap) {
+    for (std::uint32_t s = wi << 6; s < cap;) {
         const std::uint64_t free_w = (~m->alloc_bits[s >> 6]) >> (s & 63U);
         if (free_w == 0ULL) { s = ((s >> 6) + 1U) << 6; continue; }
         const std::uint32_t s_beg = s + static_cast<std::uint32_t>(std::countr_zero(free_w));
         if (s_beg >= cap) break;
         std::uint32_t s_end = s_beg;
         while (s_end < cap) {
-            const std::uint64_t occ = m->alloc_bits[s_end >> 6] >> (s_end & 63U);
-            if (occ != 0ULL) {
+            if (const std::uint64_t occ = m->alloc_bits[s_end >> 6] >> (s_end & 63U); occ != 0ULL) {
                 s_end = std::min(cap, s_end + static_cast<std::uint32_t>(std::countr_zero(occ)));
                 break;
             }
             s_end = std::min(cap, ((s_end >> 6) + 1U) << 6);
         }
-        if (s_end - s_beg >= min_run) {
-            m->search_word = static_cast<std::uint16_t>(s_end >> 6);
-            return {s_beg, s_end};
-        }
+        if (s_end - s_beg >= min_run) { m->search_word = static_cast<std::uint16_t>(s_end >> 6); return {s_beg, s_end}; }
         s = s_end;
     }
     m->search_word = static_cast<std::uint16_t>(M);
@@ -197,8 +185,7 @@ static std::pair<std::uint32_t, std::uint32_t> find_free_slot_run(BlockMeta* m) 
 }
 
 static void configure_stride_block(BlockMeta* m, std::uint32_t heap_id, const BlockLayout& lay,
-                                   ManualLedger* manual_ledger, bool private_builder = false,
-                                   bool skip_zero_alloc_bits = false) noexcept {
+                                   bool private_builder = false, bool skip_zero_alloc_bits = false) noexcept {
     const std::uint16_t w      = static_cast<std::uint16_t>(lay.bstride >> 3);
     const std::uint16_t cap    = static_cast<std::uint16_t>(kBlockSize / lay.bstride);
     const std::uint16_t bwords = static_cast<std::uint16_t>((cap + 63U) >> 6);
@@ -207,53 +194,73 @@ static void configure_stride_block(BlockMeta* m, std::uint32_t heap_id, const Bl
     const bool same_layout = (m->mark_clean != 0U && m->byte_stride == lay.bstride && m->reclaim_mode == lay.reclaim_mode
                               && m->scan_kind == lay.scan_kind && m->slot_ptr_mask == lay.ptr_mask
                               && m->scan_aux == lay.scan_aux && m->trace_fn == lay.trace_fn
-                              && m->finalize_fn == lay.finalize_fn && m->manual_ledger == manual_ledger);
+                              && m->finalize_fn == lay.finalize_fn && m->manual_ledger == nullptr);
 
     if (m->mark_clean != 0U) {
-        const std::size_t uw = std::min<std::size_t>(m->used_alloc_words, kSlotWords);
-        for (std::size_t i = start; i < uw; ++i) m->alloc_bits[i] = 0ULL;
-    } else {
+        for (std::size_t i = start, uw = std::min<std::size_t>(m->used_alloc_words, kSlotWords); i < uw; ++i) {
+            m->alloc_bits[i] = 0ULL;
+        }
+    } else if (lay.reclaim_mode != DCT8_RECLAIM_MANUAL) {
         for (std::size_t i = start; i < kSlotWords; ++i) m->alloc_bits[i] = 0ULL;
         for (std::size_t i = 0; i < kSlotWords; ++i) { m->mark_bits[i] = 0ULL; m->pending_slots[i] = 0ULL; }
         m->mark_clean = 1U;
     }
+#if DCT8_MANUAL_AUDIT_DF
+    if (lay.reclaim_mode == DCT8_RECLAIM_MANUAL) {
+        for (std::size_t i = 0; i < bwords; ++i) m->mark_bits[i] = 0ULL;
+        m->mark_clean = 0U;
+    }
+#endif
 
-    if (!same_layout) {
-        m->span_bytes    = 0;
-        m->span_blocks   = 1;
-        m->word_stride   = w;
-        m->byte_stride   = lay.bstride;
-        m->bitmap_words  = bwords;
-        m->recip24       = kRecip24[w];
-        m->reclaim_mode  = lay.reclaim_mode;
-        m->scan_kind     = lay.scan_kind;
-        m->slot_ptr_mask = lay.ptr_mask;
-        m->scan_aux      = lay.scan_aux;
-        m->trace_fn      = lay.trace_fn;
-        m->finalize_fn   = lay.finalize_fn;
-        m->is_noscan     = lay.is_noscan;
-        m->manual_ledger = manual_ledger;
-        m->manual_state.store(0ULL, std::memory_order_relaxed);
+    if (!same_layout || lay.reclaim_mode == DCT8_RECLAIM_MANUAL) {
+        init_span_layout_meta(*m, lay, 0U, nullptr);
+        m->span_blocks  = 1U;
+        m->word_stride  = w;
+        m->byte_stride  = lay.bstride;
+        m->bitmap_words = bwords;
+        m->recip24      = kRecip24[w];
+        m->remote_state.store(0ULL, std::memory_order_relaxed);
+    } else {
+        m->needs_finalize.store((lay.reclaim_mode == DCT8_RECLAIM_TRACED && lay.finalize_fn != nullptr) ? 1U : 0U,
+                                std::memory_order_relaxed);
     }
 
-    m->capacity            = cap;
-    m->type_id             = lay.type_id;
-    m->ext_slot            = lay.ext_slot;
-    m->is_recycled         = 0U;
-    m->survive_age         = 0U;
-    m->live_slots          = 0U;
-    m->search_word         = 0U;
-    m->in_mark_queue       = 0U;
-    m->touched_epoch       = 0U;
-    m->needs_lazy_sweep    = 0U;
-    m->alloc_bits_deferred = 0U;
-    m->used_alloc_words    = 0U;
-    m->wp_state            = kWpNursery;
-    m->needs_finalize.store((lay.reclaim_mode == DCT8_RECLAIM_TRACED && lay.finalize_fn != nullptr) ? 1U : 0U,
-                            std::memory_order_relaxed);
-    const std::memory_order ord = private_builder ? std::memory_order_relaxed : std::memory_order_release;
-    m->block_kind.store(kBlockStride, ord);
-    m->owner_heap_id.store(heap_id, ord);
+    m->capacity = cap;
+    m->type_id  = lay.type_id;
+    m->ext_slot = lay.ext_slot;
+    m->live_slots = m->search_word = 0U;
+    m->is_recycled = m->survive_age = m->in_mark_queue = m->touched_epoch = 0U;
+    m->needs_lazy_sweep = m->alloc_bits_deferred = m->used_alloc_words = 0U;
+    m->wp_state                                                        = kWpNursery;
+    if (lay.reclaim_mode != DCT8_RECLAIM_MANUAL) {
+        const std::memory_order ord = private_builder ? std::memory_order_relaxed : std::memory_order_release;
+        m->block_kind.store(kBlockStride, ord);
+        m->owner_heap_id.store(heap_id, ord);
+    }
+}
+
+static void close_or_abandon_manual_block(ThreadSlot& tls, BlockMeta* m, std::uint32_t used) noexcept {
+    m->manual_bin_kind = MANUAL_BIN_NONE;
+    m->manual_bin_idx  = 0U;
+    if (m->local_freed >= used
+        || (m->remote_state.load(std::memory_order_acquire) & MANUAL_REMOTE_FREED_MASK) != 0ULL) {
+        abandon_manual_block(tls, m, used);
+        return;
+    }
+    if (tls.owned_manual_closed_count >= OWNED_MANUAL_CLOSED_CAP) {
+        for (BlockMeta* cm = tls.owned_manual_head; cm != nullptr;) {
+            BlockMeta* nxt = cm->manual_next;
+            if (cm->local_alloc_closed != 0U
+                && (cm->local_freed >= cm->local_alloc_closed
+                    || (cm->remote_state.load(std::memory_order_acquire) & MANUAL_REMOTE_FREED_MASK) != 0ULL)) {
+                abandon_manual_block(tls, cm, cm->local_alloc_closed);
+            }
+            cm = nxt;
+        }
+        if (tls.owned_manual_closed_count >= OWNED_MANUAL_CLOSED_CAP) { abandon_manual_block(tls, m, used); return; }
+    }
+    m->local_alloc_closed = used;
+    ++tls.owned_manual_closed_count;
 }
 
 static void run_all_allocated_finalizers(BlockMeta* m) noexcept {
@@ -274,28 +281,26 @@ static inline std::uint32_t slot_index_fast(const BlockMeta* m, std::uintptr_t c
     return static_cast<std::uint32_t>((static_cast<std::uint64_t>(word_off) * m->recip24) >> 24);
 }
 
-static void trim_one_traced_bin_raw(std::uintptr_t& cursor, std::uintptr_t& limit, BinMeta& bm) noexcept {
-    if (BlockMeta* m = bm.meta) {
-        const std::uintptr_t c = cursor, e = limit;
-        if (m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
-            retire_manual_block(m, slot_index_fast(m, c, e, bm.span_end));
-        } else if (m->alloc_bits_deferred != 0U) {
-            const std::uint32_t used = slot_index_fast(m, c, e, bm.span_end);
-            if (used > 0U) set_slot_range_bits(m->alloc_bits, 0U, used);
-            m->used_alloc_words    = static_cast<std::uint8_t>((used + 63U) >> 6);
-            m->alloc_bits_deferred = 0U;
-            m->fast_full_tag       = 0ULL;
-        } else if (c != 0 && c < e) {
-            const std::uint32_t cur_slot = slot_index_fast(m, c, e, bm.span_end);
-            clear_slot_range_bits(m->alloc_bits, cur_slot, bm.span_end);
-            if (m->mark_clean != 0U && m->is_recycled == 0U) m->used_alloc_words = static_cast<std::uint8_t>((cur_slot + 63U) >> 6);
-            m->fast_full_tag = 0ULL;
-        }
-        __atomic_store_n(&bm.meta, static_cast<BlockMeta*>(nullptr), __ATOMIC_RELAXED);
-        bm.span_end = 0;
+static void trim_one_traced_bin_raw(ThreadSlot& tls, std::uintptr_t& cursor, std::uintptr_t& limit, BinMeta& bm) noexcept {
+    BlockMeta* const     m        = std::exchange(bm.meta, nullptr);
+    const std::uint32_t  span_end = std::exchange(bm.span_end, 0U);
+    const std::uintptr_t c        = std::exchange(cursor, std::uintptr_t{0});
+    const std::uintptr_t e        = std::exchange(limit, std::uintptr_t{0});
+    if (!m) return;
+    if (m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
+        close_or_abandon_manual_block(tls, m, slot_index_fast(m, c, e, span_end));
+    } else if (m->alloc_bits_deferred != 0U) {
+        const std::uint32_t used = slot_index_fast(m, c, e, span_end);
+        if (used > 0U) set_slot_range_bits(m->alloc_bits, 0U, used);
+        m->used_alloc_words    = static_cast<std::uint8_t>((used + 63U) >> 6);
+        m->alloc_bits_deferred = 0U;
+        m->fast_full_tag       = 0ULL;
+    } else if (c != 0U && c < e) {
+        const std::uint32_t cur_slot = slot_index_fast(m, c, e, span_end);
+        clear_slot_range_bits(m->alloc_bits, cur_slot, span_end);
+        if (m->mark_clean != 0U && m->is_recycled == 0U) m->used_alloc_words = static_cast<std::uint8_t>((cur_slot + 63U) >> 6);
+        m->fast_full_tag = 0ULL;
     }
-    __atomic_store_n(&cursor, std::uintptr_t{0}, __ATOMIC_RELAXED);
-    limit = 0;
 }
 
 template <typename Fn>
@@ -311,34 +316,28 @@ static inline void for_each_dirty_bin(ThreadSlot& tls, Fn&& fn) noexcept {
 }
 
 void ThreadSlot::trim_all_bins() noexcept {
-    for_each_dirty_bin(*this, [](std::uintptr_t& c, std::uintptr_t& l, std::uint64_t* tag, BinMeta& bm) noexcept {
-        trim_one_traced_bin_raw(c, l, bm);
+    for_each_dirty_bin(*this, [this](std::uintptr_t& c, std::uintptr_t& l, std::uint64_t* tag, BinMeta& bm) noexcept {
+        trim_one_traced_bin_raw(*this, c, l, bm);
         if (tag) *tag = 0ULL;
     });
 }
 
 void ThreadSlot::drop_all_traced_bins_fast() noexcept {
     for_each_dirty_bin(*this, [](std::uintptr_t& c, std::uintptr_t& l, std::uint64_t* tag, BinMeta& bm) noexcept {
-        if (bm.meta && bm.meta->reclaim_mode == DCT8_RECLAIM_MANUAL) {
-            trim_one_traced_bin_raw(c, l, bm);
-        } else {
-            __atomic_store_n(&c, std::uintptr_t{0}, __ATOMIC_RELAXED);
-            l = 0;
-            __atomic_store_n(&bm.meta, static_cast<BlockMeta*>(nullptr), __ATOMIC_RELEASE);
-            bm.span_end = 0;
-        }
+        c = l = 0U;
+        bm.meta     = nullptr;
+        bm.span_end = 0U;
         if (tag) *tag = 0ULL;
     });
 }
 
-struct BlockBatchFlusher {
-    BlockMeta*  buf[64];
-    std::size_t cnt         = 0;
-    bool        clear_cards = false;
-    void push(BlockMeta* m) noexcept { buf[cnt++] = m; if (cnt == 64U) flush(); }
-    void flush() noexcept { if (cnt > 0U) { pool_free_block_list(buf, cnt, clear_cards); cnt = 0U; } }
-    ~BlockBatchFlusher() { flush(); }
-};
+void ThreadSlot::abandon_owned_manual_blocks(ManualLedger* filter_ledger) noexcept {
+    for (BlockMeta* m = owned_manual_head; m != nullptr;) {
+        BlockMeta* nxt = m->manual_next;
+        if (!filter_ledger || m->manual_ledger == filter_ledger) abandon_manual_block(*this, m, m->local_alloc_closed);
+        m = nxt;
+    }
+}
 
 static LockFreeSlotPool<BlockMeta, 8> g_clean_batch_pool{};
 
@@ -378,13 +377,9 @@ static BlockMeta* tls_pop_clean_block(ThreadSlot* tls, std::uint32_t heap_id, bo
     return m;
 }
 
-static void tls_push_clean_block(ThreadSlot* tls, BlockMeta* m, BlockBatchFlusher* fallback,
-                                 bool clear_cards = false, bool from_parcel_drop = false) noexcept {
-    if (DCT8_UNLIKELY(!tls)) {
-        if (fallback) fallback->push(m);
-        else pool_free_blocks(m, 1U, clear_cards);
-        return;
-    }
+static void tls_push_clean_block(ThreadSlot* tls, BlockMeta* m, bool clear_cards = false,
+                                 bool from_parcel_drop = false) noexcept {
+    if (DCT8_UNLIKELY(!tls)) { pool_free_blocks(m, 1U, clear_cards); return; }
     if (clear_cards) std::memset(block_cards_ptr(m), 0, kCardsPerBlock);
     if (tls->block_mag_cnt >= TLS_BLOCK_MAG_CAP) {
         const std::size_t keep = tls->block_mag_cnt - 8U;
@@ -397,40 +392,17 @@ static void tls_push_clean_block(ThreadSlot* tls, BlockMeta* m, BlockBatchFlushe
         tls->block_mag[tls->block_mag_cnt++] = m;
         return;
     }
-    m->owner_heap_id.store(0U, std::memory_order_relaxed);
-    m->block_kind.store(kBlockFree, std::memory_order_relaxed);
-    m->finalize_fn         = nullptr;
-    m->trace_fn            = nullptr;
-    m->fast_full_tag       = 0ULL;
-    m->capacity            = 0U;
-    m->needs_lazy_sweep    = 0U;
-    m->alloc_bits_deferred = 0U;
-    if (m->mark_clean != 0U) {
-        for (std::size_t i = 0, uw = std::min<std::size_t>(m->used_alloc_words, kSlotWords); i < uw; ++i) {
-            m->alloc_bits[i] = 0ULL;
-        }
-    }
-    m->used_alloc_words                  = 0U;
-    m->next_block                        = nullptr;
-    m->next_gen                          = nullptr;
-    m->next_recycle                      = nullptr;
+    reset_block_meta_common(*m, /*full_reset=*/false);
     tls->block_mag[tls->block_mag_cnt++] = m;
+}
+
+void tls_recycle_local_manual_block(ThreadSlot* tls, BlockMeta* m) noexcept {
+    tls_push_clean_block(tls, m, /*clear_cards=*/false);
 }
 
 static void free_span(BlockMeta* sp, bool clear_cards) noexcept {
     if (sp->block_kind.load(std::memory_order_relaxed) == kBlockLargeSpan) pool_free_large_span(sp);
     else pool_free_blocks(sp, sp->span_blocks, clear_cards);
-}
-
-static void set_span_cards(const BlockMeta* sp, std::uint8_t val) noexcept {
-    if (sp->block_kind.load(std::memory_order_relaxed) == kBlockLargeSpan) {
-        chunk_layout_from_addr(sp->block_addr)->cards[LARGE_HEAD_CARD_IDX] = val;
-        return;
-    }
-    for (std::size_t k = 0; k < sp->span_blocks; ++k) {
-        if (val == 0U) simd_clear_block_cards(block_cards_ptr(sp + k));
-        else std::memset(block_cards_ptr(sp + k), val, kCardsPerBlock);
-    }
 }
 
 static bool is_span_dirty(const BlockMeta* sp) noexcept {
@@ -443,17 +415,18 @@ static bool is_span_dirty(const BlockMeta* sp) noexcept {
     return false;
 }
 
-static void seal_mature_block(BlockMeta* m, std::uint8_t card_val) noexcept {
+static void seal_mature(BlockMeta* m, std::uint8_t card_val) noexcept {
     if (m->is_noscan != 0U) { m->wp_state = kWpMatureNoScan; return; }
-    if (card_val == 0U) simd_clear_block_cards(block_cards_ptr(m));
-    else std::memset(block_cards_ptr(m), card_val, kCardsPerBlock);
+    if (m->recip24 == 0U && m->block_kind.load(std::memory_order_relaxed) == kBlockLargeSpan) {
+        chunk_layout_from_addr(m->block_addr)->cards[LARGE_HEAD_CARD_IDX] = card_val;
+    } else {
+        const std::size_t n = (m->recip24 == 0U) ? m->span_blocks : 1U;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (card_val == 0U) simd_clear_block_cards(block_cards_ptr(m + k));
+            else std::memset(block_cards_ptr(m + k), card_val, kCardsPerBlock);
+        }
+    }
     m->wp_state = kWpMatureClean;
-}
-
-static void seal_mature_span(BlockMeta* sp, std::uint8_t card_val) noexcept {
-    if (sp->is_noscan != 0U) { sp->wp_state = kWpMatureNoScan; return; }
-    set_span_cards(sp, card_val);
-    sp->wp_state = kWpMatureClean;
 }
 
 static void relabel_span_owner(BlockMeta* sp, std::uint32_t new_owner) noexcept {
@@ -596,6 +569,7 @@ struct dct8_heap {
             owner_tls_.store(nullptr, std::memory_order_release);
             attach_depth_ = 0;
         }
+        if (self_tls != nullptr && manual_ledger_ != nullptr) self_tls->abandon_owned_manual_blocks(manual_ledger_);
 
         const bool clear_cards = should_clear_cards();
         if (active_finalizable_blocks_ > 0) {
@@ -603,14 +577,18 @@ struct dct8_heap {
                 if (m->capacity > 0 && m->finalize_fn != nullptr) dct8::detail::run_all_allocated_finalizers(m);
             }
         }
-        {
-            dct8::detail::BlockBatchFlusher flusher{{}, 0U, clear_cards};
-            for (BlockMeta* m = all_blocks_; m != nullptr;) {
-                BlockMeta* nxt = m->next_block;
-                dct8::detail::tls_push_clean_block(self_tls, m, &flusher, clear_cards);
-                m = nxt;
+        BlockMeta*  buf[64];
+        std::size_t cnt = 0U;
+        for (BlockMeta* m = all_blocks_; m != nullptr;) {
+            BlockMeta* nxt = m->next_block;
+            if (self_tls != nullptr) dct8::detail::tls_push_clean_block(self_tls, m, clear_cards);
+            else {
+                buf[cnt++] = m;
+                if (cnt == 64U) { dct8::detail::pool_free_block_list(buf, cnt, clear_cards); cnt = 0U; }
             }
+            m = nxt;
         }
+        if (cnt > 0U) dct8::detail::pool_free_block_list(buf, cnt, clear_cards);
         for (BlockMeta* sp = spans_head_; sp != nullptr;) {
             BlockMeta* nxt = sp->next_block;
             if (sp->finalize_fn != nullptr) dct8::detail::run_all_allocated_finalizers(sp);
@@ -619,7 +597,7 @@ struct dct8_heap {
         }
         for (std::uintptr_t* slab : root_slabs_) std::free(slab);
         if (auto* ml = std::exchange(manual_ledger_, nullptr)) {
-            dct8::detail::orphan_manual_ledger(ml);
+            ml->orphaned.store(1U, std::memory_order_release);
             dct8::detail::release_manual_ledger(ml);
         }
     }
@@ -628,6 +606,19 @@ struct dct8_heap {
     void update_bounds(std::uintptr_t lo, std::uintptr_t hi) noexcept {
         if (lo < min_addr_) min_addr_ = lo;
         if (hi > max_addr_) max_addr_ = hi;
+    }
+
+    void account_span_bounds(const BlockMeta* sp) noexcept {
+        if (sp->block_kind.load(std::memory_order_relaxed) == dct8::detail::kBlockSpanHead) {
+            const std::size_t sz = static_cast<std::size_t>(sp->span_blocks) * dct8::detail::kBlockSize;
+            update_bounds(sp->block_addr, sp->block_addr + sz);
+            bytes_since_gc_ += sz;
+        } else {
+            auto*                cl   = dct8::detail::chunk_layout_from_addr(sp->block_addr);
+            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(cl);
+            update_bounds(base, base + cl->header.mmap_bytes);
+            bytes_since_gc_ += cl->header.mmap_bytes;
+        }
     }
 
     void push_empty_block(std::uint16_t w, BlockMeta* m) noexcept {
@@ -641,12 +632,9 @@ struct dct8_heap {
 
     void reset_block_to_empty(BlockMeta* m) noexcept {
         if (m->needs_lazy_sweep != 0U) { m->fast_full_tag = 0ULL; m->needs_lazy_sweep = 0U; }
-        m->wp_state      = dct8::detail::kWpNursery;
-        m->capacity      = 0U;
-        m->live_slots    = 0U;
-        m->survive_age   = 0U;
-        m->is_recycled   = 0U;
-        m->in_mark_queue = 0U;
+        m->wp_state = dct8::detail::kWpNursery;
+        m->capacity = m->live_slots = 0U;
+        m->survive_age = m->is_recycled = m->in_mark_queue = 0U;
         push_empty_block(m->word_stride, m);
     }
 
@@ -699,21 +687,19 @@ struct dct8_heap {
     }
 
     BlockMeta* pop_recyclable_matching(const BlockLayout& lay) noexcept {
+        BlockMeta** head_p = nullptr;
         if (lay.type_id != 0U) {
-            for (BlockMeta** pp = &rec_by_type_[lay.type_id - 1U]; *pp != nullptr; pp = &(*pp)->next_recycle) {
-                if (BlockMeta* cand = *pp; cand->byte_stride == lay.bstride) {
-                    *pp = std::exchange(cand->next_recycle, nullptr);
-                    cand->survive_age = 0U;
-                    return cand;
-                }
-            }
+            head_p = &rec_by_type_[lay.type_id - 1U];
+        } else if (lay.ext_slot < dct8::detail::EXT_BIN_COUNT && (rec_dirty_ext_ & (1ULL << lay.ext_slot)) != 0ULL) {
+            head_p = &rec_ext_[lay.ext_slot];
+        } else {
             return nullptr;
         }
-        if (lay.ext_slot >= dct8::detail::EXT_BIN_COUNT || (rec_dirty_ext_ & (1ULL << lay.ext_slot)) == 0ULL) return nullptr;
-        for (BlockMeta** pp = &rec_ext_[lay.ext_slot]; *pp != nullptr; pp = &(*pp)->next_recycle) {
-            if (BlockMeta* cand = *pp; dct8::detail::matches_layout(cand, lay)) {
+        for (BlockMeta** pp = head_p; *pp != nullptr; pp = &(*pp)->next_recycle) {
+            BlockMeta* cand = *pp;
+            if ((lay.type_id != 0U) ? (cand->byte_stride == lay.bstride) : dct8::detail::matches_layout(cand, lay)) {
                 *pp = std::exchange(cand->next_recycle, nullptr);
-                if (!rec_ext_[lay.ext_slot]) rec_dirty_ext_ &= ~(1ULL << lay.ext_slot);
+                if (lay.type_id == 0U && !*head_p) rec_dirty_ext_ &= ~(1ULL << lay.ext_slot);
                 cand->survive_age = 0U;
                 return cand;
             }
@@ -752,13 +738,11 @@ struct dct8_heap {
         const std::uint16_t eff_align = (meta->align == 0) ? 8U : meta->align;
         std::uint32_t       stride    = 0;
         if (meta->byte_size > 0) {
-            const std::size_t raw = dct8::detail::align_up(
-                std::max<std::size_t>(meta->byte_size, dct8::detail::kMinStrideBytes), std::max<std::size_t>(eff_align, 8U));
-            const int ci = (raw > dct8::detail::kMaxSmallSize && raw <= dct8::detail::kMaxMediumBytes)
-                               ? dct8::detail::tier2_class_index(raw, eff_align)
-                               : -1;
-            stride = (ci >= 0) ? dct8::detail::TIER2_SIZE_CLASSES[static_cast<std::size_t>(ci)]
-                               : static_cast<std::uint32_t>(raw);
+            std::size_t   eb = 0, ea = 0;
+            std::uint16_t bs = 0;
+            int           mi = -1;
+            dct8::detail::resolve_size_tier(meta->byte_size, eff_align, eb, ea, bs, mi);
+            stride = (bs > 0U) ? bs : static_cast<std::uint32_t>(dct8::detail::align_up(eb, ea));
         }
         const bool want_hot = (meta->flags & DCT8_TYPE_HOT_BIN) != 0U;
         if (want_hot && (meta->byte_size == 0 || stride > dct8::detail::kMaxSmallSize || next_hot_bin_ >= DCT8_HOT_BIN_COUNT)) {
@@ -772,15 +756,15 @@ struct dct8_heap {
                                         || (meta->scan_kind == DCT8_SCAN_BITMAP64 && bm64 == 0ULL))
                                            ? 1U
                                            : 0U;
-        std::uint64_t scan_aux = 0ULL;
-        if (meta->scan_kind == DCT8_SCAN_CONTIGUOUS_RANGE) {
-            scan_aux = dct8::detail::pack_scan_range(
-                meta->scan.range.start_offset, meta->scan.range.count_offset, meta->scan.range.count_bytes);
-        } else if (meta->scan_kind == DCT8_SCAN_TAGGED_SLOTS) {
-            scan_aux = dct8::detail::pack_scan_tagged(
-                meta->scan.tagged.tag_offset, meta->scan.tagged.slots_offset, meta->scan.tagged.bits_per_slot,
-                meta->scan.tagged.ptr_tag, meta->scan.tagged.max_slots);
-        }
+        const std::uint64_t scan_aux =
+            (meta->scan_kind == DCT8_SCAN_CONTIGUOUS_RANGE)
+                ? dct8::detail::pack_scan_range(meta->scan.range.start_offset, meta->scan.range.count_offset,
+                                                meta->scan.range.count_bytes)
+                : ((meta->scan_kind == DCT8_SCAN_TAGGED_SLOTS)
+                       ? dct8::detail::pack_scan_tagged(meta->scan.tagged.tag_offset, meta->scan.tagged.slots_offset,
+                                                        meta->scan.tagged.bits_per_slot, meta->scan.tagged.ptr_tag,
+                                                        meta->scan.tagged.max_slots)
+                       : 0ULL);
         const TypeDesc td{static_cast<dct8_type_id>(types_.size() + 1U),
                           hot_bin, meta->byte_size, stride, eff_align, meta->reclaim_mode, meta->scan_kind,
                           meta->flags, noscan, bm64, scan_aux, meta->trace_fn, meta->finalize_fn};
@@ -876,6 +860,7 @@ struct dct8_heap {
             if (all_blocks_ != nullptr || spans_head_ != nullptr) fast_reset_all();
         } else {
             tls->trim_all_bins();
+            if (manual_ledger_ != nullptr) tls->abandon_owned_manual_blocks(manual_ledger_);
             tls->hot.active_heap = nullptr;
         }
         attach_depth_ = 0U;
@@ -888,7 +873,8 @@ struct dct8_heap {
         if (DCT8_UNLIKELY(bytes_since_gc_ >= effective_collect_bytes_)) collect_attached(tls, /*force_major=*/false);
     }
 
-    void evict_bin(std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag, dct8::detail::BinMeta& bm) noexcept {
+    void evict_bin(ThreadSlot& tls, std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag,
+                   dct8::detail::BinMeta& bm) noexcept {
         BlockMeta* m = bm.meta;
         if (!m) { cursor = 0U; limit = 0U; if (tag) *tag = 0ULL; return; }
         const bool          is_traced = (m->reclaim_mode != DCT8_RECLAIM_MANUAL);
@@ -899,7 +885,7 @@ struct dct8_heap {
         const std::uint32_t rem_slots = (span_end > cur_slot) ? (span_end - cur_slot) : 0U;
         const bool          was_rec   = (m->is_recycled != 0U);
 
-        dct8::detail::trim_one_traced_bin_raw(cursor, limit, bm);
+        dct8::detail::trim_one_traced_bin_raw(tls, cursor, limit, bm);
         if (tag) *tag = 0ULL;
         if (!is_traced || m->capacity == 0U || m->wp_state != dct8::detail::kWpNursery) return;
 
@@ -921,16 +907,14 @@ struct dct8_heap {
         if (DCT8_LIKELY(is_parcel_builder_ && all_blocks_ == nullptr)) {
             BlockMeta* m = dct8::detail::tls_pop_clean_block(&tls, heap_id_, /*skip_owner_store=*/true);
             if (!m) return nullptr;
-            dct8::detail::configure_stride_block(m, heap_id_, lay, nullptr, /*private_builder=*/true);
+            dct8::detail::configure_stride_block(m, heap_id_, lay, /*private_builder=*/true);
             m->fast_full_tag = 0ULL;
             m->in_heap_list  = 1U;
-            m->next_block    = nullptr;
-            m->next_gen      = nullptr;
-            all_blocks_      = m;
-            nursery_head_    = m;
-            min_addr_        = m->block_addr;
-            max_addr_        = m->block_addr + dct8::detail::kBlockSize;
-            bytes_since_gc_  = dct8::detail::kBlockSize;
+            m->next_block = m->next_gen = nullptr;
+            all_blocks_ = nursery_head_ = m;
+            min_addr_                   = m->block_addr;
+            max_addr_                   = m->block_addr + dct8::detail::kBlockSize;
+            bytes_since_gc_             = dct8::detail::kBlockSize;
             if (lay.finalize_fn != nullptr) ++active_finalizable_blocks_;
             return m;
         }
@@ -940,15 +924,12 @@ struct dct8_heap {
         auto prep_empty = [&](BlockMeta* m) noexcept {
             if (want_tag != 0ULL && m->fast_full_tag == want_tag && m->slot_ptr_mask == lay.ptr_mask
                 && m->scan_kind == lay.scan_kind && m->needs_lazy_sweep == 0U) {
-                m->capacity      = static_cast<std::uint16_t>(dct8::detail::kBlockSize / lay.bstride);
-                m->ext_slot      = lay.ext_slot;
-                m->is_recycled   = 0U;
-                m->survive_age   = 0U;
-                m->live_slots    = 0U;
-                m->search_word   = 0U;
-                m->in_mark_queue = 0U;
+                m->capacity   = static_cast<std::uint16_t>(dct8::detail::kBlockSize / lay.bstride);
+                m->ext_slot   = lay.ext_slot;
+                m->live_slots = m->search_word = 0U;
+                m->is_recycled = m->survive_age = m->in_mark_queue = 0U;
             } else {
-                dct8::detail::configure_stride_block(m, heap_id_, lay, nullptr, is_parcel_builder_, !is_parcel_builder_);
+                dct8::detail::configure_stride_block(m, heap_id_, lay, is_parcel_builder_, !is_parcel_builder_);
                 m->fast_full_tag = 0ULL;
             }
             m->next_gen   = nursery_head_;
@@ -970,14 +951,27 @@ struct dct8_heap {
         return m;
     }
 
-    BlockMeta* acquire_manual_stride_block(std::uint16_t bstride, dct8_type_id type_id) noexcept {
-        BlockMeta* m = dct8::detail::pool_alloc_blocks(heap_id_, 1U);
+    BlockMeta* acquire_manual_stride_block(ThreadSlot& tls, std::uint16_t bstride, dct8_type_id type_id,
+                                           std::uint8_t bin_kind, std::uint8_t bin_idx) noexcept {
+        BlockMeta* m = dct8::detail::tls_pop_clean_block(&tls, heap_id_, /*skip_owner_store=*/true);
         if (!m) return nullptr;
         auto* ml = ensure_manual_ledger();
         ++manual_blocks_ever_;
-        ml->active_refs.fetch_add(1U, std::memory_order_relaxed);
+        m->block_kind.store(dct8::detail::kBlockFree, std::memory_order_relaxed);
         dct8::detail::configure_stride_block(
-            m, heap_id_, dct8::detail::make_layout(bstride, type_id, DCT8_RECLAIM_MANUAL, DCT8_SCAN_POINTER_FREE, 0ULL, 0ULL, nullptr, nullptr), ml);
+            m, heap_id_,
+            dct8::detail::make_layout(bstride, type_id, DCT8_RECLAIM_MANUAL, DCT8_SCAN_POINTER_FREE, 0ULL, 0ULL,
+                                      nullptr, nullptr, dct8::detail::EXT_BIN_NONE),
+            /*private_builder=*/false, /*skip_zero_alloc_bits=*/false);
+        m->fast_full_tag      = 0ULL;
+        m->manual_ledger      = ml;
+        m->local_freed = m->local_alloc_closed = 0U;
+        m->manual_bin_kind                     = bin_kind;
+        m->manual_bin_idx                      = bin_idx;
+        m->owner_tls.store(&tls, std::memory_order_relaxed);
+        dct8::detail::manual_list_push(tls.owned_manual_head, m);
+        m->owner_heap_id.store(heap_id_, std::memory_order_release);
+        m->block_kind.store(dct8::detail::kBlockStride, std::memory_order_release);
         return m;
     }
 
@@ -990,7 +984,6 @@ struct dct8_heap {
         if (lay.reclaim_mode == DCT8_RECLAIM_MANUAL) {
             ml = ensure_manual_ledger();
             ml->active_refs.fetch_add(1U, std::memory_order_relaxed);
-            ml->live_bytes.fetch_add(static_cast<std::int64_t>(bytes), std::memory_order_relaxed);
         }
 
         BlockMeta*  sp    = nullptr;
@@ -1002,42 +995,21 @@ struct dct8_heap {
             sp = dct8::detail::pool_alloc_large_span(heap_id_, bytes, al, lay, ml);
         }
         if (!sp) {
-            if (ml != nullptr) {
-                ml->live_bytes.fetch_sub(static_cast<std::int64_t>(bytes), std::memory_order_relaxed);
-                dct8::detail::release_manual_ledger(ml);
-            }
+            if (ml != nullptr) dct8::detail::release_manual_ledger(ml);
             return nullptr;
         }
         if (is_tier3) {
+            if (ml != nullptr) sp->block_kind.store(dct8::detail::kBlockFree, std::memory_order_relaxed);
             sp->span_blocks = static_cast<std::uint8_t>(nblks);
-            sp->span_bytes  = bytes;
-            sp->type_id     = lay.type_id;
-            sp->reclaim_mode = lay.reclaim_mode;
-            sp->scan_kind    = lay.scan_kind;
-            sp->is_noscan    = lay.is_noscan;
-            sp->slot_ptr_mask = lay.ptr_mask;
-            sp->scan_aux      = lay.scan_aux;
-            sp->trace_fn      = lay.trace_fn;
-            sp->finalize_fn   = lay.finalize_fn;
-            sp->needs_finalize.store((lay.reclaim_mode == DCT8_RECLAIM_TRACED && lay.finalize_fn != nullptr) ? 1U : 0U,
-                                     std::memory_order_relaxed);
+            dct8::detail::init_span_layout_meta(*sp, lay, bytes, ml);
             if (ml != nullptr) {
-                sp->manual_ledger = ml;
-                sp->manual_state.store((1ULL << dct8::detail::kManualAllocShift) | dct8::detail::kManualRetired,
-                                       std::memory_order_release);
+                dct8::detail::link_abandoned_manual_span(ml, sp);
+                sp->block_kind.store(dct8::detail::kBlockSpanHead, std::memory_order_release);
             }
         }
         if (ml != nullptr) { ++manual_blocks_ever_; return reinterpret_cast<void*>(sp->block_addr); }
 
-        if (is_tier3) {
-            update_bounds(sp->block_addr, sp->block_addr + nblks * dct8::detail::kBlockSize);
-            bytes_since_gc_ += nblks * dct8::detail::kBlockSize;
-        } else {
-            auto*                cl   = dct8::detail::chunk_layout_from_addr(sp->block_addr);
-            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(cl);
-            update_bounds(base, base + cl->header.mmap_bytes);
-            bytes_since_gc_ += cl->header.mmap_bytes;
-        }
+        account_span_bounds(sp);
         if (lay.finalize_fn != nullptr) ++active_finalizable_blocks_;
         sp->touched_epoch = epoch_;
         sp->next_block    = spans_head_;
@@ -1068,13 +1040,13 @@ struct dct8_heap {
 
         if (BlockMeta* cur_m = bm.meta) {
             if (!dct8::detail::matches_layout(cur_m, lay)) {
-                evict_bin(bin_cursor, bin_limit, bin_tag, bm);
+                evict_bin(tls, bin_cursor, bin_limit, bin_tag, bm);
             } else if (bin_cursor != 0U && bin_cursor + lay.bstride <= bin_limit) {
                 return bin_cursor; // Equivalent BlockLayout (only tag differed): reuse in-place!
             } else if (cur_m->is_recycled != 0U && cur_m->search_word < cur_m->bitmap_words) {
                 if (const std::uintptr_t p0 = claim_recycled_run(cur_m, bin_cursor, bin_limit, bm, lay.bstride)) return p0;
             } else if (cur_m->alloc_bits_deferred != 0U) {
-                dct8::detail::trim_one_traced_bin_raw(bin_cursor, bin_limit, bm);
+                dct8::detail::trim_one_traced_bin_raw(tls, bin_cursor, bin_limit, bm);
                 if (bin_tag) *bin_tag = 0ULL;
             }
         }
@@ -1104,40 +1076,66 @@ struct dct8_heap {
         }
     }
 
-    void* alloc_traced_in_ext_bin(ThreadSlot& tls, std::uint8_t slot, std::uint64_t tag, const BlockLayout& lay) noexcept {
-        dct8::detail::ExtBin&  bin = tls.ext_bins[slot];
-        dct8::detail::BinMeta& bm  = tls.ext_meta[slot];
-        if (bin.tag == tag && bin.cursor != 0U && bin.cursor + lay.bstride <= bin.limit) {
-            const std::uintptr_t p = bin.cursor;
-            bin.cursor             = p + lay.bstride;
+    void* alloc_traced_in_bin(ThreadSlot& tls, std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag,
+                              dct8::detail::BinMeta& bm, std::uint64_t want_tag, const BlockLayout& lay) noexcept {
+        const bool hit = tag ? (*tag == want_tag)
+                             : (bm.meta != nullptr && bm.meta->type_id == lay.type_id && bm.meta->byte_stride == lay.bstride);
+        if (hit && cursor != 0U && cursor + lay.bstride <= limit) {
+            const std::uintptr_t p = cursor;
+            cursor                 = p + lay.bstride;
             return reinterpret_cast<void*>(p);
         }
-        const std::uintptr_t p = refill_traced_bin_raw(tls, bin.cursor, bin.limit, &bin.tag, bm, lay);
+        const std::uintptr_t p = refill_traced_bin_raw(tls, cursor, limit, tag, bm, lay);
         if (!p) return nullptr;
-        tls.dirty_ext_bins |= (1ULL << slot);
-        bin.tag    = tag;
-        bin.cursor = p + lay.bstride;
+        if (tag) *tag = want_tag;
+        cursor = p + lay.bstride;
         return reinterpret_cast<void*>(p);
     }
 
-    void* alloc_manual_in_bin(std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag,
+    void* alloc_traced_in_ext_bin(ThreadSlot& tls, std::uint8_t slot, std::uint64_t tag, const BlockLayout& lay) noexcept {
+        void* p = alloc_traced_in_bin(tls, tls.ext_bins[slot].cursor, tls.ext_bins[slot].limit, &tls.ext_bins[slot].tag,
+                                      tls.ext_meta[slot], tag, lay);
+        if (p) tls.dirty_ext_bins |= (1ULL << slot);
+        return p;
+    }
+
+    void* alloc_manual_in_bin(ThreadSlot& tls, std::uintptr_t& cursor, std::uintptr_t& limit, std::uint64_t* tag,
                               dct8::detail::BinMeta& bm, std::uint16_t bstride, dct8_type_id type_id,
-                              std::uint64_t want_tag) noexcept {
-        if (bm.meta && bm.meta->reclaim_mode == DCT8_RECLAIM_MANUAL && bm.meta->byte_stride == bstride
-            && (!tag || *tag == want_tag) && cursor != 0U && cursor + bstride <= limit) {
-            const std::uintptr_t p = cursor;
-            __atomic_store_n(&cursor, p + bstride, __ATOMIC_RELAXED);
-            return reinterpret_cast<void*>(p);
+                              std::uint64_t want_tag, std::uint8_t bin_kind, std::uint8_t bin_idx) noexcept {
+        auto reset_cursor = [&](BlockMeta* m) noexcept {
+            cursor      = m->block_addr + bstride;
+            limit       = m->block_addr + static_cast<std::size_t>(m->capacity) * bstride;
+            bm.span_end = m->capacity;
+            return reinterpret_cast<void*>(m->block_addr);
+        };
+        if (BlockMeta* cur_m = bm.meta) {
+            if (cur_m->reclaim_mode == DCT8_RECLAIM_MANUAL && cur_m->byte_stride == bstride
+                && cur_m->type_id == type_id && (!tag || *tag == want_tag)) {
+                if (cursor != 0U && cursor + bstride <= limit) {
+                    const std::uintptr_t p = cursor;
+                    cursor                 = p + bstride;
+                    return reinterpret_cast<void*>(p);
+                }
+                const std::uint32_t used = dct8::detail::slot_index_fast(cur_m, cursor, limit, bm.span_end);
+                if (cur_m->local_freed == used && cur_m->remote_state.load(std::memory_order_relaxed) == 0ULL) {
+                    cur_m->local_freed = 0U;
+#if DCT8_MANUAL_AUDIT_DF
+                    for (std::size_t i = 0; i < cur_m->bitmap_words; ++i) cur_m->mark_bits[i] = 0ULL;
+#endif
+                    return reset_cursor(cur_m);
+                }
+                bm.meta = nullptr; bm.span_end = 0U; cursor = limit = 0U;
+                if (tag) *tag = 0ULL;
+                dct8::detail::close_or_abandon_manual_block(tls, cur_m, used);
+            } else {
+                evict_bin(tls, cursor, limit, tag, bm);
+            }
         }
-        if (bm.meta) evict_bin(cursor, limit, tag, bm);
-        BlockMeta* m = acquire_manual_stride_block(bstride, type_id);
+        BlockMeta* m = acquire_manual_stride_block(tls, bstride, type_id, bin_kind, bin_idx);
         if (!m) return nullptr;
         if (tag) *tag = want_tag;
-        __atomic_store_n(&cursor, m->block_addr + bstride, __ATOMIC_RELAXED);
-        limit       = m->block_addr + static_cast<std::size_t>(m->capacity) * bstride;
-        bm.span_end = m->capacity;
-        __atomic_store_n(&bm.meta, m, __ATOMIC_RELEASE);
-        return reinterpret_cast<void*>(m->block_addr);
+        bm.meta       = m;
+        return reset_cursor(m);
     }
 
     void* alloc_from_spec(ThreadSlot& tls, const TypeSpec* spec, std::size_t dyn_bytes, std::size_t dyn_align = 0) noexcept {
@@ -1194,43 +1192,31 @@ struct dct8_heap {
                 eff_bytes, eff_align);
         }
 
-        const bool use_hot = (td->hot_bin < DCT8_HOT_BIN_COUNT && dyn_bytes == 0 && bstride == td->stride_bytes);
-        if (td->reclaim_mode == DCT8_RECLAIM_MANUAL) {
-            if (use_hot) {
-                void* p = alloc_manual_in_bin(tls.hot.bins[td->hot_bin].cursor, tls.hot.bins[td->hot_bin].limit,
-                                              nullptr, tls.hot_meta[td->hot_bin], bstride, td->type_id, 0ULL);
-                if (p) tls.dirty_hot |= (1U << td->hot_bin);
-                return p;
-            }
-            const std::uint8_t slot = (med_idx >= 0) ? static_cast<std::uint8_t>(med_idx)
-                                                     : dct8::detail::ext_small_slot(bstride >> 3, DCT8_SCAN_POINTER_FREE, false, td->type_id);
-            void* p = alloc_manual_in_bin(tls.ext_bins[slot].cursor, tls.ext_bins[slot].limit, &tls.ext_bins[slot].tag,
-                                          tls.ext_meta[slot], bstride, td->type_id,
-                                          dct8::detail::layer1_ext_tag(td->type_id, bstride, med_idx));
-            if (p) tls.dirty_ext_bins |= (1ULL << slot);
-            return p;
-        }
-
+        const bool         use_hot   = (td->hot_bin < DCT8_HOT_BIN_COUNT && dyn_bytes == 0 && bstride == td->stride_bytes);
+        const bool         is_manual = (td->reclaim_mode == DCT8_RECLAIM_MANUAL);
         const std::uint8_t slot =
             (med_idx >= 0) ? static_cast<std::uint8_t>(med_idx)
-                           : dct8::detail::ext_small_slot(bstride >> 3, td->scan_kind, td->finalize_fn != nullptr, td->bitmap64);
+                           : dct8::detail::ext_small_slot(bstride >> 3, is_manual ? DCT8_SCAN_POINTER_FREE : td->scan_kind,
+                                                          td->finalize_fn != nullptr, is_manual ? td->type_id : td->bitmap64);
+        if (is_manual) {
+            void* p = use_hot
+                          ? alloc_manual_in_bin(tls, tls.hot.bins[td->hot_bin].cursor, tls.hot.bins[td->hot_bin].limit,
+                                                nullptr, tls.hot_meta[td->hot_bin], bstride, td->type_id, 0ULL,
+                                                dct8::detail::MANUAL_BIN_HOT, static_cast<std::uint8_t>(td->hot_bin))
+                          : alloc_manual_in_bin(tls, tls.ext_bins[slot].cursor, tls.ext_bins[slot].limit, &tls.ext_bins[slot].tag,
+                                                tls.ext_meta[slot], bstride, td->type_id,
+                                                dct8::detail::layer1_ext_tag(td->type_id, bstride, med_idx),
+                                                dct8::detail::MANUAL_BIN_EXT, slot);
+            if (p) { if (use_hot) tls.dirty_hot |= (1U << td->hot_bin); else tls.dirty_ext_bins |= (1ULL << slot); }
+            return p;
+        }
         const auto lay = dct8::detail::make_layout(
             bstride, td->type_id, td->reclaim_mode, td->scan_kind, td->bitmap64, td->scan_aux, td->trace_fn, td->finalize_fn, slot);
-
         if (use_hot) {
-            dct8_bump_bin&         bin = tls.hot.bins[td->hot_bin];
-            dct8::detail::BinMeta& bm  = tls.hot_meta[td->hot_bin];
-            if (bm.meta && bm.meta->type_id == td->type_id && bm.meta->byte_stride == bstride && bin.cursor != 0U
-                && bin.cursor + bstride <= bin.limit) {
-                const std::uintptr_t p = bin.cursor;
-                bin.cursor             = p + bstride;
-                return reinterpret_cast<void*>(p);
-            }
-            const std::uintptr_t p = refill_traced_bin_raw(tls, bin.cursor, bin.limit, nullptr, bm, lay);
-            if (!p) return nullptr;
-            tls.dirty_hot |= (1U << td->hot_bin);
-            bin.cursor = p + bstride;
-            return reinterpret_cast<void*>(p);
+            void* p = alloc_traced_in_bin(tls, tls.hot.bins[td->hot_bin].cursor, tls.hot.bins[td->hot_bin].limit,
+                                          nullptr, tls.hot_meta[td->hot_bin], 0ULL, lay);
+            if (p) tls.dirty_hot |= (1U << td->hot_bin);
+            return p;
         }
         return alloc_traced_in_ext_bin(tls, slot, dct8::detail::layer1_ext_tag(td->type_id, bstride, med_idx), lay);
     }
@@ -1256,7 +1242,7 @@ struct dct8_heap {
             BlockMeta* nxt = m->next_gen;
             if (m->capacity > 0U && m->live_slots > 0U) {
                 m->next_gen = mature_head_; mature_head_ = m; ++mature_count_;
-                dct8::detail::seal_mature_block(m, 0U);
+                dct8::detail::seal_mature(m, 0U);
                 if (m->finalize_fn && m->needs_finalize.load(std::memory_order_acquire) != 0U) has_mature_finalizers_ = true;
             } else {
                 reset_block_to_empty(m);
@@ -1265,8 +1251,8 @@ struct dct8_heap {
         }
         nursery_head_ = nullptr;
         clear_all_recyclable();
-        for (BlockMeta* m = mature_head_; m != nullptr; m = m->next_gen) dct8::detail::seal_mature_block(m, 0U);
-        for (BlockMeta* sp = spans_head_; sp != nullptr; sp = sp->next_block) dct8::detail::seal_mature_span(sp, 0U);
+        for (BlockMeta* m = mature_head_; m != nullptr; m = m->next_gen) dct8::detail::seal_mature(m, 0U);
+        for (BlockMeta* sp = spans_head_; sp != nullptr; sp = sp->next_block) dct8::detail::seal_mature(sp, 0U);
     }
 
     void run_collection_core(const std::uintptr_t* jb_lo, const std::uintptr_t* jb_hi,
@@ -1283,10 +1269,8 @@ struct dct8_heap {
         clear_all_recyclable();
 
         bool has_mat_span = false;
-        if (mature_count_ == 0U) {
-            for (const BlockMeta* sp = spans_head_; sp != nullptr && !has_mat_span; sp = sp->next_block) {
-                has_mat_span = (sp->wp_state != dct8::detail::kWpNursery);
-            }
+        for (const BlockMeta* sp = spans_head_; mature_count_ == 0U && sp != nullptr && !has_mat_span; sp = sp->next_block) {
+            has_mat_span = (sp->wp_state != dct8::detail::kWpNursery);
         }
         const bool gen_mode   = (cfg_.barrier_mode == DCT8_BARRIER_CARD_TABLE);
         const bool want_major = !gen_mode || force_major || has_mature_finalizers_
@@ -1319,7 +1303,7 @@ struct dct8_heap {
                 for (BlockMeta* m = mature_head_; m != nullptr; m = m->next_gen) {
                     if (m->is_noscan == 0U && dct8::detail::simd_has_dirty_cards(dct8::detail::block_cards_ptr(m)) != 0U
                         && !dct8::detail::simd_scan_dirty_mature_block(root_ctx, m)) {
-                        dct8::detail::seal_mature_block(m, 0U);
+                        dct8::detail::seal_mature(m, 0U);
                     }
                 }
                 for (BlockMeta* sp = spans_head_; sp != nullptr; sp = sp->next_block) {
@@ -1329,7 +1313,7 @@ struct dct8_heap {
                     span_ctx.saw_young    = &saw_young;
                     dct8::detail::simd_scan_object_payload(span_ctx, sp->block_addr, sp->span_bytes, sp->scan_kind,
                                                            sp->slot_ptr_mask, sp->scan_aux, sp->trace_fn);
-                    if (!saw_young) dct8::detail::seal_mature_span(sp, 0U);
+                    if (!saw_young) dct8::detail::seal_mature(sp, 0U);
                 }
             }
 
@@ -1380,16 +1364,15 @@ struct dct8_heap {
                 if (DCT8_UNLIKELY(is_fin)) {
                     live = dct8::detail::simd_sweep_block(m, /*run_finalizers=*/true);
                 } else {
-                    m->needs_lazy_sweep = 1U;
-                    m->is_recycled      = 1U;
-                    m->fast_full_tag    = 0ULL;
-                    m->search_word      = 0U;
+                    m->needs_lazy_sweep = m->is_recycled = 1U;
+                    m->fast_full_tag                     = 0ULL;
+                    m->search_word                       = 0U;
                 }
                 if (m->survive_age < 250U) ++m->survive_age;
 
                 if (gen_mode && (old_wp != dct8::detail::kWpNursery || (m->survive_age >= 3U && live > ((m->capacity * 3U) / 5U)))) {
                     if (is_fin) any_mature_fin = true;
-                    if (old_wp == dct8::detail::kWpNursery) dct8::detail::seal_mature_block(m, 1U);
+                    if (old_wp == dct8::detail::kWpNursery) dct8::detail::seal_mature(m, 1U);
                     m->next_gen = new_mature; new_mature = m; ++new_mat_cnt;
                 } else {
                     m->next_gen = new_nursery; new_nursery = m;
@@ -1413,8 +1396,8 @@ struct dct8_heap {
             const bool alive = (is_minor && sp->wp_state != dct8::detail::kWpNursery) || (sp->touched_epoch == epoch_);
             if (alive) {
                 if (!is_minor && gen_mode) {
-                    if (nursery_head_ == nullptr) dct8::detail::seal_mature_span(sp, 0U);
-                    else if (sp->wp_state == dct8::detail::kWpNursery) dct8::detail::seal_mature_span(sp, 1U);
+                    if (nursery_head_ == nullptr) dct8::detail::seal_mature(sp, 0U);
+                    else if (sp->wp_state == dct8::detail::kWpNursery) dct8::detail::seal_mature(sp, 1U);
                 }
                 if (sp->finalize_fn && sp->needs_finalize.load(std::memory_order_acquire) != 0U
                     && sp->wp_state != dct8::detail::kWpNursery) {
@@ -1504,35 +1487,41 @@ struct dct8_heap {
         if (tls && tls->hot.active_heap == this) { collect_attached(*tls, /*force_major=*/true); return; }
         ThreadSlot* self     = tls ? tls : dct8::detail::current_thread_slot_get();
         ThreadSlot* expected = nullptr;
-        if (!owner_tls_.compare_exchange_strong(expected, self, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            if (expected != self) std::abort();
-            run_collection_core(nullptr, nullptr, nullptr, nullptr, /*force_major=*/true);
-            return;
-        }
+        const bool  claimed  = owner_tls_.compare_exchange_strong(expected, self, std::memory_order_acq_rel, std::memory_order_acquire);
+        if (!claimed && expected != self) std::abort();
         run_collection_core(nullptr, nullptr, nullptr, nullptr, /*force_major=*/true);
-        owner_tls_.store(nullptr, std::memory_order_release);
+        if (claimed) owner_tls_.store(nullptr, std::memory_order_release);
     }
 
     void read_stats(dct8_heap_stats* out) const noexcept {
         if (!out) return;
         dct8_heap_stats st  = stats_;
-        std::int64_t    man = manual_ledger_ ? manual_ledger_->live_bytes.load(std::memory_order_relaxed) : 0;
+        std::uint64_t   man = 0ULL;
         if (manual_ledger_ != nullptr) {
-            if (ThreadSlot* t = owner_tls_.load(std::memory_order_acquire); t && t->hot.active_heap == this) {
-                auto add_bin = [&](const std::uintptr_t* cp, const dct8::detail::BinMeta& bm) noexcept {
-                    BlockMeta* m = __atomic_load_n(&bm.meta, __ATOMIC_ACQUIRE);
-                    if (m && m->owner_heap_id.load(std::memory_order_relaxed) == heap_id_ && m->reclaim_mode == DCT8_RECLAIM_MANUAL) {
-                        const std::uintptr_t cur = __atomic_load_n(cp, __ATOMIC_RELAXED);
+            man += dct8::detail::sum_abandoned_manual_bytes(manual_ledger_);
+            if (ThreadSlot* t = owner_tls_.load(std::memory_order_acquire); t != nullptr) {
+                for (BlockMeta* m = t->owned_manual_head; m != nullptr; m = m->manual_next) {
+                    if (m->manual_ledger != manual_ledger_) continue;
+                    const std::uint32_t rf = static_cast<std::uint32_t>(
+                        m->remote_state.load(std::memory_order_acquire) & dct8::detail::MANUAL_REMOTE_FREED_MASK);
+                    const std::uint64_t freed_bytes =
+                        (static_cast<std::uint64_t>(m->local_freed) + rf) * m->byte_stride;
+                    std::uint64_t used_bytes = 0ULL;
+                    if (m->local_alloc_closed != 0U) {
+                        used_bytes = static_cast<std::uint64_t>(m->local_alloc_closed) * m->byte_stride;
+                    } else if (m->manual_bin_kind != dct8::detail::MANUAL_BIN_NONE) {
+                        const std::uintptr_t cur = (m->manual_bin_kind == dct8::detail::MANUAL_BIN_HOT)
+                                                       ? t->hot.bins[m->manual_bin_idx].cursor
+                                                       : t->ext_bins[m->manual_bin_idx].cursor;
                         if (cur >= m->block_addr && cur <= m->block_addr + dct8::detail::kBlockSize) {
-                            man += static_cast<std::int64_t>(cur - m->block_addr);
+                            used_bytes = static_cast<std::uint64_t>(cur - m->block_addr);
                         }
                     }
-                };
-                for (std::size_t i = 0; i < DCT8_HOT_BIN_COUNT; ++i) add_bin(&t->hot.bins[i].cursor, t->hot_meta[i]);
-                for (std::size_t i = 0; i < dct8::detail::EXT_BIN_COUNT; ++i) add_bin(&t->ext_bins[i].cursor, t->ext_meta[i]);
+                    if (used_bytes > freed_bytes) man += (used_bytes - freed_bytes);
+                }
             }
         }
-        st.manual_live_bytes = (man > 0) ? static_cast<std::uint64_t>(man) : 0ULL;
+        st.manual_live_bytes = man;
         *out                 = st;
     }
 
@@ -1618,9 +1607,13 @@ struct dct8_heap {
         for (BlockMeta* sp = spans_head_; sp != nullptr;) {
             BlockMeta* nxt = sp->next_block;
             dct8::detail::relabel_span_owner(sp, dct8::detail::PARCEL_OWNER_ID);
-            sp->type_id = 0U; sp->wp_state = dct8::detail::kWpNursery; sp->touched_epoch = 0U; sp->in_mark_queue = 0U;
-            sp->next_gen = nullptr; sp->next_recycle = nullptr; sp->next_block = parcel_head; parcel_head = sp;
-            sp = nxt;
+            sp->type_id = 0U;
+            sp->wp_state = dct8::detail::kWpNursery;
+            sp->touched_epoch = sp->in_mark_queue = 0U;
+            sp->next_gen = sp->next_recycle = nullptr;
+            sp->next_block = parcel_head;
+            parcel_head    = sp;
+            sp             = nxt;
         }
 
         all_blocks_ = spans_head_ = nursery_head_ = mature_head_ = nullptr;
@@ -1644,23 +1637,15 @@ struct dct8_heap {
         }
         for (BlockMeta* m = head; m != nullptr;) {
             BlockMeta* nxt = m->next_block;
-            m->touched_epoch = 0U; m->wp_state = dct8::detail::kWpNursery; m->survive_age = 0U;
-            m->in_mark_queue = 0U; m->needs_lazy_sweep = 0U; m->fast_full_tag = 0ULL;
-            m->next_gen = nullptr; m->next_recycle = nullptr;
+            m->touched_epoch = m->survive_age = m->in_mark_queue = m->needs_lazy_sweep = 0U;
+            m->wp_state      = dct8::detail::kWpNursery;
+            m->fast_full_tag = 0ULL;
+            m->next_gen = m->next_recycle = nullptr;
             if (m->finalize_fn != nullptr) ++active_finalizable_blocks_;
 
             if (m->recip24 == 0U) {
                 dct8::detail::relabel_span_owner(m, heap_id_);
-                if (m->block_kind.load(std::memory_order_relaxed) == dct8::detail::kBlockSpanHead) {
-                    const std::size_t sz = m->span_blocks * dct8::detail::kBlockSize;
-                    update_bounds(m->block_addr, m->block_addr + sz);
-                    bytes_since_gc_ += sz;
-                } else {
-                    auto* cl = dct8::detail::chunk_layout_from_addr(m->block_addr);
-                    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(cl);
-                    update_bounds(base, base + cl->header.mmap_bytes);
-                    bytes_since_gc_ += cl->header.mmap_bytes;
-                }
+                account_span_bounds(m);
                 m->next_block = spans_head_; spans_head_ = m;
             } else {
                 m->owner_heap_id.store(heap_id_, std::memory_order_release);
@@ -1691,16 +1676,10 @@ struct ParcelHeapPool : LockFreeSlotPool<dct8_heap, 8> {
 
 ParcelHeapPool& parcel_heap_pool() noexcept { static ParcelHeapPool pool; return pool; }
 
-void* alloc_heap_storage() noexcept {
-    if constexpr (alignof(dct8_heap) <= alignof(std::max_align_t)) return std::malloc(sizeof(dct8_heap));
-    void* mem = nullptr;
-    return (::posix_memalign(&mem, alignof(dct8_heap), sizeof(dct8_heap)) == 0) ? mem : nullptr;
-}
-
 dct8_heap* acquire_parcel_builder(ThreadSlot* tls) noexcept {
     if (dct8_heap* cached = std::exchange(tls->parcel_heap_cache, nullptr)) return cached;
     if (dct8_heap* pooled = parcel_heap_pool().pop()) return pooled;
-    void* mem = alloc_heap_storage();
+    void* mem = aligned_malloc_raw(sizeof(dct8_heap), alignof(dct8_heap));
     return mem ? ::new (mem) dct8_heap(nullptr, /*parcel_builder=*/true) : nullptr;
 }
 
@@ -1717,6 +1696,8 @@ void on_thread_exit(ThreadSlot* tls) noexcept {
     if (!tls) return;
     tls->trim_all_bins();
     if (dct8_heap* h = tls->hot.active_heap) { h->attach_depth_ = 1U; h->detach_owner(tls); }
+    // Strictly clear owner_tls and abandon ALL owned MANUAL blocks BEFORE Apple ARM64 g_tls_pool reuse!
+    tls->abandon_owned_manual_blocks(nullptr);
     if (dct8_heap* ph = std::exchange(tls->parcel_heap_cache, nullptr)) {
         if (!parcel_heap_pool().push(ph)) { ph->~dct8_heap(); std::free(ph); }
     }
@@ -1726,11 +1707,12 @@ void on_thread_exit(ThreadSlot* tls) noexcept {
 void init_thread_slot(ThreadSlot* tls) noexcept {
     tls->hot.chunk_bitmap          = global_chunk_bitmap();
     tls->hot.active_heap           = nullptr;
-    tls->hot.has_multi_chunk_spans = global_has_multi_chunk_spans_ptr();
-    tls->stack_top                 = 0;
+    tls->hot.has_multi_chunk_spans = &g_has_multi_chunk_spans_raw;
+    tls->stack_top                 = 0U;
     tls->parcel_heap_cache         = nullptr;
-    tls->block_mag_cnt             = 0;
-    tls->attach_frame_cnt          = 0;
+    tls->owned_manual_head         = nullptr;
+    tls->owned_manual_closed_count = 0U;
+    tls->block_mag_cnt = tls->attach_frame_cnt = 0U;
 }
 
 } // namespace
@@ -1765,8 +1747,8 @@ DCT8_NOINLINE ThreadSlot* current_thread_slot_get() noexcept {
     if (auto* existing = static_cast<ThreadSlot*>(reinterpret_cast<void**>(tsd_base)[k])) return existing;
     ThreadSlot* st = g_tls_pool.pop();
     if (DCT8_UNLIKELY(!st)) {
-        void* mem = nullptr;
-        if (::posix_memalign(&mem, alignof(ThreadSlot), sizeof(ThreadSlot)) != 0) std::abort();
+        void* mem = aligned_malloc_raw(sizeof(ThreadSlot), alignof(ThreadSlot));
+        if (!mem) std::abort();
         st = ::new (mem) ThreadSlot{};
     }
     init_thread_slot(st);
@@ -1794,6 +1776,7 @@ void heap_atfork_child(dct8_heap* heap) noexcept {
     ThreadSlot* owner = heap->owner_tls_.load(std::memory_order_relaxed);
     if (owner != nullptr && owner != current_thread_slot_try()) {
         owner->trim_all_bins();
+        owner->abandon_owned_manual_blocks(nullptr);
         owner->drain_block_mag();
         heap->owner_tls_.store(nullptr, std::memory_order_relaxed);
         heap->attach_depth_ = 0U;
@@ -1804,11 +1787,7 @@ void heap_atfork_child(dct8_heap* heap) noexcept {
 DCT8_NOINLINE void* interpose_alloc_slow(std::size_t bytes, std::size_t align) noexcept {
     ThreadSlot* tls = current_thread_slot_try();
     if (DCT8_LIKELY(!tls || !tls->hot.active_heap || tls->in_gc_internal)) {
-        if (align > alignof(std::max_align_t)) {
-            void* p = nullptr;
-            return (::posix_memalign(&p, align, std::max<std::size_t>(bytes, 8U)) == 0) ? p : nullptr;
-        }
-        return std::malloc(std::max<std::size_t>(bytes, 1U));
+        return aligned_malloc_raw(bytes, align);
     }
     return tls->hot.active_heap->alloc_from_spec(*tls, &INTERPOSE_SPEC, bytes, std::max<std::size_t>(align, 8U));
 }
@@ -1864,17 +1843,15 @@ static std::uint64_t attach_with_tls(ThreadSlot* tls, dct8_heap_t* heap, std::ui
 std::uint64_t cpp_scope_enter(dct8_heap_t* heap, std::uintptr_t stack_hi_hint,
                               dct8_thread_hot** tls_out, ExtBin** ext_bins_out) noexcept {
     if (DCT8_UNLIKELY(!heap)) std::abort();
-    ThreadSlot* tls = current_thread_slot_try();
-    if (DCT8_UNLIKELY(!tls)) tls = current_thread_slot_get();
-    *tls_out      = &tls->hot;
-    *ext_bins_out = tls->ext_bins;
+    ThreadSlot* tls = ensure_thread_slot();
+    *tls_out        = &tls->hot;
+    *ext_bins_out   = tls->ext_bins;
     return attach_with_tls(tls, heap, stack_hi_hint);
 }
 
 dct8_heap_t* cpp_parcel_scope_enter(dct8_thread_hot** tls_out, ExtBin** ext_bins_out, std::uint64_t* token_out) noexcept {
-    ThreadSlot* tls = current_thread_slot_try();
-    if (DCT8_UNLIKELY(!tls)) tls = current_thread_slot_get();
-    dct8_heap* builder = acquire_parcel_builder(tls);
+    ThreadSlot* tls     = ensure_thread_slot();
+    dct8_heap*  builder = acquire_parcel_builder(tls);
     if (DCT8_UNLIKELY(!builder)) return nullptr;
     *token_out = push_switch_frame(tls);
     builder->owner_tls_.store(tls, std::memory_order_relaxed);
@@ -1910,7 +1887,7 @@ dct8_parcel cpp_parcel_scope_seal(dct8_heap_t* builder, std::uint64_t token, voi
 extern "C" {
 
 dct8_heap_t* dct8_heap_create(const dct8_heap_config* cfg) {
-    void* mem = dct8::detail::alloc_heap_storage();
+    void* mem = dct8::detail::aligned_malloc_raw(sizeof(dct8_heap), alignof(dct8_heap));
     return mem ? ::new (mem) dct8_heap(cfg, false) : nullptr;
 }
 void dct8_heap_destroy(dct8_heap_t* heap) { if (heap) { heap->~dct8_heap(); std::free(heap); } }
@@ -1924,15 +1901,9 @@ void dct8_heap_stats_read(const dct8_heap_t* heap, dct8_heap_stats* out) {
 dct8_type_handle dct8_register_type(dct8_heap_t* heap, const dct8_type_meta* meta) {
     return heap ? heap->register_type(meta) : dct8_type_handle{DCT8_INVALID_TYPE, DCT8_NO_HOT_BIN, 0};
 }
-dct8_thread_hot* dct8_tls_hot(void) {
-    if (auto* tls = dct8::detail::current_thread_slot_try()) return &tls->hot;
-    return &dct8::detail::current_thread_slot_get()->hot;
-}
+dct8_thread_hot* dct8_tls_hot(void) { return &dct8::detail::ensure_thread_slot()->hot; }
 uint64_t dct8_thread_attach(dct8_heap_t* heap, uintptr_t stack_hi_hint) {
-    if (!heap) return 0ULL;
-    dct8::detail::ThreadSlot* tls = dct8::detail::current_thread_slot_try();
-    if (DCT8_UNLIKELY(!tls)) tls = dct8::detail::current_thread_slot_get();
-    return dct8::detail::attach_with_tls(tls, heap, stack_hi_hint);
+    return heap ? dct8::detail::attach_with_tls(dct8::detail::ensure_thread_slot(), heap, stack_hi_hint) : 0ULL;
 }
 void dct8_thread_detach(uint64_t attach_token) {
     if (attach_token == 0ULL) return;
@@ -1949,11 +1920,7 @@ void dct8_thread_detach(uint64_t attach_token) {
     }
     if (fr.kind == 3 && fr.prev_heap != nullptr) tls->hot.active_heap = fr.prev_heap;
 }
-dct8_heap_t* dct8_parcel_begin(void) {
-    dct8::detail::ThreadSlot* tls = dct8::detail::current_thread_slot_try();
-    if (DCT8_UNLIKELY(!tls)) tls = dct8::detail::current_thread_slot_get();
-    return dct8::detail::acquire_parcel_builder(tls);
-}
+dct8_heap_t* dct8_parcel_begin(void) { return dct8::detail::acquire_parcel_builder(dct8::detail::ensure_thread_slot()); }
 dct8_parcel dct8_parcel_seal(dct8_heap_t* builder, void* root) {
     if (!builder) return {nullptr, nullptr};
     if (builder->owner_tls_.load(std::memory_order_acquire) != nullptr) std::abort();
@@ -1966,8 +1933,7 @@ void dct8_parcel_drop(dct8_parcel* parcel) {
     parcel->root = nullptr;
     auto* head   = static_cast<dct8::detail::BlockMeta*>(std::exchange(parcel->blocks, nullptr));
     if (DCT8_UNLIKELY(!head)) return;
-    dct8::detail::ThreadSlot* tls = dct8::detail::current_thread_slot_try();
-    if (DCT8_UNLIKELY(!tls)) tls = dct8::detail::current_thread_slot_get();
+    dct8::detail::ThreadSlot* tls = dct8::detail::ensure_thread_slot();
     for (dct8::detail::BlockMeta* m = head; m != nullptr;) {
         dct8::detail::BlockMeta* nxt = m->next_block;
         if (DCT8_UNLIKELY(m->finalize_fn != nullptr)) dct8::detail::run_all_allocated_finalizers(m);
@@ -1975,7 +1941,7 @@ void dct8_parcel_drop(dct8_parcel* parcel) {
         if (DCT8_UNLIKELY(bk == dct8::detail::kBlockLargeSpan || bk == dct8::detail::kBlockSpanHead)) {
             dct8::detail::free_span(m, /*clear_cards=*/false);
         } else {
-            dct8::detail::tls_push_clean_block(tls, m, nullptr, /*clear_cards=*/false, /*from_parcel_drop=*/true);
+            dct8::detail::tls_push_clean_block(tls, m, /*clear_cards=*/false, /*from_parcel_drop=*/true);
         }
         m = nxt;
     }

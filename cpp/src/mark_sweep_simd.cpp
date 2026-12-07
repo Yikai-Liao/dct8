@@ -20,33 +20,15 @@ namespace hn = hwy::HWY_NAMESPACE;
 
 inline constexpr std::uint64_t SWAR_EVEN_BITS_2B = 0x5555555555555555ULL;
 
-HWY_INLINE std::uint64_t swar_valid_lanes_2b(std::size_t lim) noexcept {
-    if (lim == 0U) return 0ULL;
-    if (lim >= 32U) return SWAR_EVEN_BITS_2B;
-    return SWAR_EVEN_BITS_2B & ((1ULL << (lim * 2U)) - 1ULL);
-}
-
-HWY_INLINE std::uint64_t swar_match_2b(std::uint64_t tags,
-                                       std::uint64_t rep_tag_2b,
-                                       std::uint64_t valid_lanes_mask) noexcept {
-    const std::uint64_t x = tags ^ rep_tag_2b;
-    return (~x & (~x >> 1U)) & valid_lanes_mask;
-}
-
-HWY_INLINE std::size_t decode_range_count(std::uintptr_t slot_base,
-                                          std::size_t    slot_bytes,
-                                          std::uint16_t  count_off,
-                                          std::uint8_t   count_bytes,
-                                          std::size_t    max_words) noexcept {
+HWY_INLINE std::size_t decode_range_count(std::uintptr_t slot_base, std::size_t slot_bytes,
+                                          std::uint16_t count_off, std::uint8_t count_bytes, std::size_t max_words) noexcept {
     if (count_off == 0xFFFFU || static_cast<std::size_t>(count_off) + count_bytes > slot_bytes) return max_words;
     if (count_bytes == 4U) {
-        std::uint32_t c32 = 0;
-        std::memcpy(&c32, reinterpret_cast<const void*>(slot_base + count_off), sizeof(c32));
+        std::uint32_t c32 = 0; std::memcpy(&c32, reinterpret_cast<const void*>(slot_base + count_off), sizeof(c32));
         return std::min<std::size_t>(c32, max_words);
     }
     if (count_bytes == 8U) {
-        std::uint64_t c64 = 0;
-        std::memcpy(&c64, reinterpret_cast<const void*>(slot_base + count_off), sizeof(c64));
+        std::uint64_t c64 = 0; std::memcpy(&c64, reinterpret_cast<const void*>(slot_base + count_off), sizeof(c64));
         return std::min<std::size_t>(static_cast<std::size_t>(c64), max_words);
     }
     return max_words;
@@ -72,8 +54,10 @@ struct TaggedScanDesc {
             (static_cast<std::size_t>(toff) + 8U <= slot_bytes && soff < slot_bytes && bps > 0U)
                 ? std::min<std::size_t>(msl, (slot_bytes - soff) / 8U)
                 : 0U;
-        return {toff, soff, bps, ptag, lim, static_cast<std::uint64_t>(ptag & 3U) * SWAR_EVEN_BITS_2B,
-                swar_valid_lanes_2b(lim), (bps > 0U && bps < 64U) ? ((1ULL << bps) - 1ULL) : ~0ULL};
+        const std::uint64_t valid2b =
+            (lim == 0U) ? 0ULL : ((lim >= 32U) ? SWAR_EVEN_BITS_2B : (SWAR_EVEN_BITS_2B & ((1ULL << (lim * 2U)) - 1ULL)));
+        return {toff, soff, bps, ptag, lim, static_cast<std::uint64_t>(ptag & 3U) * SWAR_EVEN_BITS_2B, valid2b,
+                (bps > 0U && bps < 64U) ? ((1ULL << bps) - 1ULL) : ~0ULL};
     }
 
     template <typename Emit>
@@ -83,7 +67,8 @@ struct TaggedScanDesc {
         std::memcpy(&tags, reinterpret_cast<const void*>(slot_base + tag_off), sizeof(tags));
         const auto* slots = reinterpret_cast<const std::uint64_t*>(slot_base + slots_off);
         if (bits_per_slot == 2U) {
-            for (std::uint64_t pm = swar_match_2b(tags, rep_tag_2b, valid_lanes_2b); pm != 0ULL; pm &= (pm - 1ULL)) {
+            const std::uint64_t x = tags ^ rep_tag_2b;
+            for (std::uint64_t pm = (~x & (~x >> 1U)) & valid_lanes_2b; pm != 0ULL; pm &= (pm - 1ULL)) {
                 emit(slots[static_cast<std::size_t>(std::countr_zero(pm)) >> 1U]);
             }
         } else {
@@ -212,12 +197,8 @@ struct BatchMarkAcc {
     }
 };
 
-struct CallbackMarkSink {
-    BatchMarkAcc* acc;
-};
-
 void callback_mark_trampoline(void* mark_ctx, const void* child_ptr) {
-    if (child_ptr) static_cast<CallbackMarkSink*>(mark_ctx)->acc->resolve_candidate(reinterpret_cast<std::uintptr_t>(child_ptr));
+    if (child_ptr) static_cast<BatchMarkAcc*>(mark_ctx)->resolve_candidate(reinterpret_cast<std::uintptr_t>(child_ptr));
 }
 
 DCT8_NO_ASAN void ScanRawRangeImpl(const MarkContext& ctx, const std::uintptr_t* lo, const std::uintptr_t* hi) {
@@ -316,8 +297,7 @@ void ScanObjectPayloadImpl(const MarkContext& ctx,
             acc.resolve_candidate(static_cast<std::uintptr_t>(v));
         });
     } else if (scan_kind == DCT8_SCAN_CALLBACK && trace_fn != nullptr) {
-        CallbackMarkSink sink{&acc};
-        trace_fn(reinterpret_cast<const void*>(slot_base), &callback_mark_trampoline, &sink);
+        trace_fn(reinterpret_cast<const void*>(slot_base), &callback_mark_trampoline, &acc);
     }
     acc.flush();
 }
@@ -414,25 +394,17 @@ void ScanStrideWavefrontImpl(const MarkContext& ctx, BlockMeta* m) {
         for (std::uint64_t pm = pmask_tmpl; pm != 0ULL; pm &= (pm - 1ULL)) {
             ptr_offs[n_ptrs++] = static_cast<std::uint8_t>(std::countr_zero(pm));
         }
-        if (n_ptrs == 1) {
-            const std::size_t o0 = ptr_offs[0];
-            while (intra_sp > 0) inspect_word(payload_words[static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride + o0]);
-        } else if (n_ptrs == 2) {
-            const std::size_t o0 = ptr_offs[0], o1 = ptr_offs[1];
+        auto scan_fixed = [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+            const std::size_t offs[] = {ptr_offs[Is]...};
             while (intra_sp > 0) {
                 const std::uint64_t* obj_w = payload_words + static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride;
-                inspect_word(obj_w[o0]);
-                inspect_word(obj_w[o1]);
+                (inspect_word(obj_w[offs[Is]]), ...);
             }
-        } else if (n_ptrs == 3) {
-            const std::size_t o0 = ptr_offs[0], o1 = ptr_offs[1], o2 = ptr_offs[2];
-            while (intra_sp > 0) {
-                const std::uint64_t* obj_w = payload_words + static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride;
-                inspect_word(obj_w[o0]);
-                inspect_word(obj_w[o1]);
-                inspect_word(obj_w[o2]);
-            }
-        } else {
+        };
+        if (n_ptrs == 1) scan_fixed(std::make_index_sequence<1>{});
+        else if (n_ptrs == 2) scan_fixed(std::make_index_sequence<2>{});
+        else if (n_ptrs == 3) scan_fixed(std::make_index_sequence<3>{});
+        else {
             while (intra_sp > 0) {
                 const std::uint64_t* obj_w = payload_words + static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride;
                 for (std::size_t k = 0; k < n_ptrs; ++k) inspect_word(obj_w[ptr_offs[k]]);
@@ -456,11 +428,10 @@ void ScanStrideWavefrontImpl(const MarkContext& ctx, BlockMeta* m) {
             desc.visit_slot(slot_base, inspect_word);
         }
     } else if (skind == DCT8_SCAN_CALLBACK && m->trace_fn != nullptr) {
-        BatchMarkAcc     cb_acc{nullptr, 0, 0, &ctx};
-        CallbackMarkSink sink{&cb_acc};
+        BatchMarkAcc cb_acc{nullptr, 0, 0, &ctx};
         while (intra_sp > 0) {
             const std::uintptr_t slot_base = blk_addr + static_cast<std::size_t>(intra_stack[--intra_sp]) * bstride;
-            m->trace_fn(reinterpret_cast<const void*>(slot_base), &callback_mark_trampoline, &sink);
+            m->trace_fn(reinterpret_cast<const void*>(slot_base), &callback_mark_trampoline, &cb_acc);
         }
         cb_acc.flush();
     } else {
@@ -525,15 +496,11 @@ bool ScanDirtyMatureBlockImpl(const MarkContext& ctx, BlockMeta* m) {
             const std::size_t slot_off = ((sw << 6) + std::countr_zero(amask)) * bstride;
             const std::size_t c0       = slot_off >> kCardShift;
             const std::size_t c1       = (slot_off + bstride - 1U) >> kCardShift;
-            if (HWY_LIKELY(c0 == c1)) {
-                if (cards[c0] == 0U) continue;
-            } else if (HWY_LIKELY(c1 == c0 + 1U)) {
-                if ((cards[c0] | cards[c1]) == 0U) continue;
-            } else {
-                std::uint8_t any_card = 0U;
-                for (std::size_t c = c0; c <= c1; ++c) any_card |= cards[c];
-                if (any_card == 0U) continue;
+            std::uint8_t any_card = cards[c0];
+            if (HWY_UNLIKELY(c0 != c1)) {
+                for (std::size_t c = c0 + 1U; c <= c1; ++c) any_card |= cards[c];
             }
+            if (any_card == 0U) continue;
             const std::uintptr_t slot_base = m->block_addr + slot_off;
             if (scan_all_words) {
                 const auto* obj_w = reinterpret_cast<const std::uint64_t*>(slot_base);
@@ -542,9 +509,7 @@ bool ScanDirtyMatureBlockImpl(const MarkContext& ctx, BlockMeta* m) {
                 const auto* obj_w = reinterpret_cast<const std::uint64_t*>(slot_base);
                 for (std::size_t k = 0; k < n_ptrs; ++k) acc.resolve_candidate(static_cast<std::uintptr_t>(obj_w[ptr_offs[k]]));
             } else if (m->scan_kind == DCT8_SCAN_TAGGED_SLOTS) {
-                tagged_desc.visit_slot(slot_base, [&](std::uint64_t v) noexcept {
-                    acc.resolve_candidate(static_cast<std::uintptr_t>(v));
-                });
+                tagged_desc.visit_slot(slot_base, [&](std::uint64_t v) noexcept { acc.resolve_candidate(static_cast<std::uintptr_t>(v)); });
             } else {
                 ScanObjectPayloadImpl(local_ctx, slot_base, bstride, m->scan_kind, m->slot_ptr_mask, m->scan_aux, m->trace_fn);
             }

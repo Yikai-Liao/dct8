@@ -22,13 +22,12 @@ namespace {
 inline constexpr std::size_t FALLBACK_L2_BYTES = 4ULL << 20;
 
 int mmap_anon_flags(bool noreserve) noexcept {
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(MAP_NORESERVE)
-    if (noreserve) flags |= MAP_NORESERVE;
+    return MAP_PRIVATE | MAP_ANONYMOUS | (noreserve ? MAP_NORESERVE : 0);
 #else
     (void)noreserve;
+    return MAP_PRIVATE | MAP_ANONYMOUS;
 #endif
-    return flags;
 }
 
 #if defined(__APPLE__)
@@ -65,13 +64,11 @@ std::size_t query_l2_bytes() noexcept {
 
 CacheSizing probe_cache_sizing() noexcept {
     const std::size_t l2 = query_l2_bytes();
-    CacheSizing       s{};
-    s.l2_bytes           = l2;
-    s.default_eden_bytes = align_block_size(
-        std::clamp<std::size_t>(l2 >> 1, std::size_t{512ULL << 10}, std::size_t{2ULL << 20}));
-    s.default_collect_bytes = align_block_size(
-        std::clamp<std::size_t>(l2 * 2U, std::size_t{16ULL << 20}, std::size_t{64ULL << 20}));
-    return s;
+    return {
+        l2,
+        align_block_size(std::clamp<std::size_t>(l2 >> 1, std::size_t{512ULL << 10}, std::size_t{2ULL << 20})),
+        align_block_size(std::clamp<std::size_t>(l2 * 2U, std::size_t{16ULL << 20}, std::size_t{64ULL << 20})),
+    };
 }
 
 } // namespace
@@ -101,16 +98,8 @@ void* os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve
     {
         mach_vm_address_t   addr = 0;
         const kern_return_t kr   = ::mach_vm_map(
-            mach_task_self(),
-            &addr,
-            static_cast<mach_vm_size_t>(eff_bytes),
-            static_cast<mach_vm_offset_t>(eff_align - 1U),
-            VM_FLAGS_ANYWHERE,
-            MEMORY_OBJECT_NULL,
-            0,
-            FALSE,
-            VM_PROT_READ | VM_PROT_WRITE,
-            VM_PROT_READ | VM_PROT_WRITE,
+            mach_task_self(), &addr, static_cast<mach_vm_size_t>(eff_bytes), static_cast<mach_vm_offset_t>(eff_align - 1U),
+            VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE,
             VM_INHERIT_COPY);
         if (kr == KERN_SUCCESS && addr != 0U) {
             const std::uintptr_t got = static_cast<std::uintptr_t>(addr);
@@ -120,30 +109,22 @@ void* os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve
     }
 #elif defined(__linux__)
     {
-        const std::size_t step = align_up(eff_bytes, eff_align);
-        std::uintptr_t    top  = g_linux_aligned_hint.load(std::memory_order_relaxed);
-        if (top > step) {
-            const std::uintptr_t aligned_top = top & ~(eff_align - 1U);
-            if (aligned_top > step) {
-                const std::uintptr_t cand = aligned_top - step;
-                if (cand >= LINUX_HINT_MIN_ADDR) {
-                    (void)g_linux_aligned_hint.compare_exchange_strong(
-                        top, cand, std::memory_order_relaxed, std::memory_order_relaxed);
-                    void* p = ::mmap(reinterpret_cast<void*>(cand), eff_bytes,
-                                     PROT_READ | PROT_WRITE, flags, -1, 0);
-                    if (p != MAP_FAILED) {
-                        const std::uintptr_t got = reinterpret_cast<std::uintptr_t>(p);
-                        if ((got & (eff_align - 1U)) == 0U) {
-                            if (got != cand) g_linux_aligned_hint.store(got, std::memory_order_relaxed);
-                            return p;
-                        }
-                        ::munmap(p, eff_bytes);
-                        g_linux_aligned_hint.store(0U, std::memory_order_relaxed);
-                    } else {
-                        g_linux_aligned_hint.store(0U, std::memory_order_relaxed);
-                    }
+        const std::size_t    step        = align_up(eff_bytes, eff_align);
+        std::uintptr_t       top         = g_linux_aligned_hint.load(std::memory_order_relaxed);
+        const std::uintptr_t aligned_top = top & ~(eff_align - 1U);
+        if (aligned_top > step && (aligned_top - step) >= LINUX_HINT_MIN_ADDR) {
+            const std::uintptr_t cand = aligned_top - step;
+            (void)g_linux_aligned_hint.compare_exchange_strong(top, cand, std::memory_order_relaxed, std::memory_order_relaxed);
+            void* p = ::mmap(reinterpret_cast<void*>(cand), eff_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+            if (p != MAP_FAILED) {
+                const std::uintptr_t got = reinterpret_cast<std::uintptr_t>(p);
+                if ((got & (eff_align - 1U)) == 0U) {
+                    if (got != cand) g_linux_aligned_hint.store(got, std::memory_order_relaxed);
+                    return p;
                 }
+                ::munmap(p, eff_bytes);
             }
+            g_linux_aligned_hint.store(0U, std::memory_order_relaxed);
         }
     }
 #endif
@@ -170,20 +151,16 @@ void* os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve
 }
 
 void os_vm_release(void* ptr, std::size_t bytes) noexcept {
-    if (ptr && bytes > 0) {
-        ::munmap(ptr, bytes);
+    if (!ptr || bytes == 0U) return;
+    ::munmap(ptr, bytes);
 #if defined(__linux__)
-        if (bytes >= kChunkSize) {
-            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr);
-            if ((base & kChunkMask) == 0U) {
-                std::uintptr_t expected = base;
-                (void)g_linux_aligned_hint.compare_exchange_strong(
-                    expected, base + align_up(bytes, kChunkSize),
-                    std::memory_order_relaxed, std::memory_order_relaxed);
-            }
-        }
-#endif
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr);
+    if (bytes >= kChunkSize && (base & kChunkMask) == 0U) {
+        std::uintptr_t expected = base;
+        (void)g_linux_aligned_hint.compare_exchange_strong(expected, base + align_up(bytes, kChunkSize),
+                                                           std::memory_order_relaxed, std::memory_order_relaxed);
     }
+#endif
 }
 
 void os_vm_discard_pages(void* ptr, std::size_t bytes) noexcept {

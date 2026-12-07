@@ -923,13 +923,20 @@ void run_manual_mirror_oracle(std::uint64_t seed) {
                     assert(!same_blk.empty());
                     const std::size_t to_free =
                         ((step & 1U) == 0U) ? same_blk.size() : std::max<std::size_t>(1U, same_blk.size() / 2U);
+                    std::vector<void*> batch_ptrs;
+                    batch_ptrs.reserve(to_free + 2U);
                     for (std::size_t k = 0; k < to_free; ++k) {
-                        auto       mit = model.find(same_blk[k]);
-                        const auto& me = mit->second;
+                        auto        mit = model.find(same_blk[k]);
+                        const auto& me  = mit->second;
                         assert(std::memcmp(same_blk[k], me.expected.data(), me.payload_bytes) == 0);
                         expected_live_bytes -= me.stride_bytes;
                         model.erase(mit);
-                        ::dct8_manual_free(same_blk[k]);
+                        if ((step & 2U) == 0U) batch_ptrs.push_back(same_blk[k]);
+                        else ::dct8_manual_free(same_blk[k]);
+                    }
+                    if (!batch_ptrs.empty()) {
+                        batch_ptrs.push_back(nullptr);
+                        ::dct8_manual_free_n(batch_ptrs.data(), batch_ptrs.size());
                     }
                 }
             } else {
@@ -1090,17 +1097,27 @@ void run_manual_mirror_oracle(std::uint64_t seed) {
         producer.join();
         live_consumer.join();
 
-        // Free all orphaned objects concurrently across 4 threads!
+        // Free all orphaned objects concurrently across 4 threads (mixing dct8_manual_free & dct8_manual_free_n)!
         std::vector<std::thread> orphan_freers;
         for (int t = 0; t < 4; ++t) {
             orphan_freers.emplace_back([&, t] {
+                std::vector<void*> batch_buf;
                 for (std::size_t i = static_cast<std::size_t>(t); i < orphan_items.size(); i += 4U) {
                     const auto& item = orphan_items[i];
                     const auto* w    = static_cast<const std::uint64_t*>(item.ptr);
                     assert(w[0] == item.pattern);
                     assert(w[(item.stride / 8U) - 1U] == (item.pattern ^ 0xA5A55A5AULL));
-                    ::dct8_manual_free(item.ptr);
+                    if ((t & 1) == 0) {
+                        ::dct8_manual_free(item.ptr);
+                    } else {
+                        batch_buf.push_back(item.ptr);
+                        if (batch_buf.size() == 32U) {
+                            ::dct8_manual_free_n(batch_buf.data(), batch_buf.size());
+                            batch_buf.clear();
+                        }
+                    }
                 }
+                if (!batch_buf.empty()) ::dct8_manual_free_n(batch_buf.data(), batch_buf.size());
             });
         }
         for (auto& th : orphan_freers) th.join();
