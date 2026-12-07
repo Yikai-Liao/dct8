@@ -18,21 +18,22 @@ Keep raw outputs in `target/` or `bench/results/` (both gitignored); never commi
 
 ## Workloads and physical metrics
 
-[`bench/catalog.toml`](../../bench/catalog.toml) defines the 11 benchmark regimes (14 scenarios) implemented in `bench/cpp/worker.cpp`. Synthetic `ops/s` metrics are forbidden: every case reports a physical latency unit.
+[`bench/catalog.toml`](../../bench/catalog.toml) defines the 12 benchmark regimes (15 scenarios) implemented in `bench/cpp/worker.cpp`. Synthetic `ops/s` metrics are forbidden: every case reports a physical latency unit.
 
 | Operation | Execution | Unit & Display | What it measures |
 |---|---|---|---|
 | `lexical_arena` | `serial` | `items` (`ns/item`) | 4 MiB per-thread lexical arena: 64 nested LIFO frames × 64 identical 64 B slots + `in_cage` classification vs `mi_malloc_small`/`mi_free_size` and `malloc`/`free` |
 | `ephemeral_ast` | `serial`, `t4` | `items` (`ns/item`) | Homogeneous depth-9 binary trees (24 B `TreeNode`) with 0% escape |
-| `gcbench` | `serial`, `t4` | `items` (`ns/item`) | Boehm GCBench / CLBG BinaryTrees (stretch + resident + tiered depths 4, 6, 8) |
+| `gcbench` | `serial`, `t4` | `items` (`ns/item`) + `max_pause_us` | Boehm GCBench / CLBG BinaryTrees (stretch + resident + tiered depths 4, 6, 8) with in-heap `max_pause_us` reporting |
 | `write_barrier` | `serial` | `calls` (latency) | Mature 64-slot ring promoted via `gc.collect()` and mutated 384 times with young depth-4 trees under MMU `PROT_READ` write-watch |
-| `sliding_window` | `t4` | `calls` (latency) | 4-thread sliding LRU window of cyclic multi-parent diamond DAGs vs `std::allocate_shared` (`mimalloc`) and `std::make_shared` |
+| `sliding_window` | `t4` | `calls` (latency) + `max_pause_us` | 4-thread sliding LRU window of cyclic multi-parent diamond DAGs vs `std::allocate_shared` (`mimalloc`) and `std::make_shared`, with in-heap `max_pause_us` reporting |
 | `hetero_noscan` | `t4` | `calls` (latency) | Heterogeneous graph mixing 24 B `TermNode`, 128 B `NOSCAN` `Embedding128`, and RAII `DocRecord` with verified destructor counts |
 | `xthread_pipe` | `t4` | `calls` (latency) | Cross-thread producer-consumer SPSC ring handoff (`mimalloc-bench` `xmalloc` analog) |
 | `realtime_isolation` | `t4` | `calls` (latency) + `rt_p99_us`, `rt_max_us` | 3 parallel GC churn workers alongside an unmanaged real-time thread measuring tick tail latency |
 | `jit_manual_hotbin` | `serial`, `t4` | `items` (`ns/item`) | Layer-1 `<dct8/jit_abi.h>` `DCT8_RECLAIM_MANUAL` hot bump bins (`bins[0..7]`, 96 B SWAR-sized + 16–128 B mixed slots), `dct8_in_managed_pool_hot()`, `dct8_manual_free()`, and 4-thread producer-consumer remote-free / orphan-chunk reclamation |
 | `jit_card_barrier` | `serial` | `calls` (latency) | Layer-1 `DCT8_BARRIER_CARD_TABLE` 3-instruction zero-TLS card mark (`dct8_write_barrier_unchecked` / `dct8_write_barrier`), `DCT8_SCAN_TAGGED_SLOTS` 2-bit tagged-slot layout (mixed scalar + managed pointers, zero false retention), and `DCT8_RECLAIM_TRACED_LAZY_FIN` O(0) `needs_finalize == 0` sweep under young-gen churn |
 | `medium_large_rss` | `serial` | `calls` (latency) + `rss_delta_bytes`, `peak_rss_bytes` | Tier-2 geometric Immix (`320 B – 8 KiB`), Tier-3 `128 KiB` span, and `> 4 MiB` multi-chunk `kLargeSpan` allocations (verifying `dct8_in_managed_pool_hot` continuation bitmap queries) plus sweep/release `madvise` physical page return |
+| `large_live_pause` | `serial` | `calls` (latency) + `minor_max_pause_us`, `major_max_pause_us`, `peak_rss_bytes` | 64.0 MiB resident persistent pointer graph (`1,048,512 × 64 B` `dct8::edge<T>` nodes) promoted to mature, followed by 12 MiB nursery churn with mature edge mutations (measuring Minor GC pause) and explicit Major GC (measuring `O(Live)` Major mark pause) |
 
 ## Anti-cheat and fairness rules
 

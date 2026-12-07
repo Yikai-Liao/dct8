@@ -90,3 +90,7 @@ int main() {
 ## Opt-in generational card-table GC, cross-thread `parcel<T>`, and `dct8::interpose`
 
 Pass `dct8::heap_options{.mode = dct8::collection_mode::generational}` to opt into signal-free, `mprotect`-free generational Minor GC backed by per-chunk 512 B software card tables, and either use `dct8::edge<T>` member fields (automatic card barrier on assignment) or route mature-to-young writes through `s.write(owner, &Owner::field, val)`. Each `dct8::heap` is single-owner (`Send + !Sync`): move an unattached `heap` between threads or ship self-contained graphs zero-copy with `dct8::pack(...) -> dct8::parcel<T>` and `s.adopt(std::move(parcel))`. Link `dct8::interpose` instead of `dct8::dct8` only in executables that want unmodified `new`/`delete` inside `dct8::scope` routed into the active heap.
+
+## Sharding heaps for low pause latency
+
+Prefer L2-sized per-thread, per-request, per-session, or per-compiler-pass `dct8::heap` instances (transferring subgraphs across threads zero-copy via `dct8::parcel<T>` / `scope::adopt`) or Layer-1 `DCT8_RECLAIM_MANUAL` for large static caches rather than placing a monolithic global cache inside one `dct8::heap`. See [architecture v1](../design/architecture-v1.md) for the exact per-heap sizing crossover, Minor vs Major GC pause-time profile, and benchmark tracking.

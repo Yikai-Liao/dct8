@@ -353,6 +353,12 @@ public:
     }
 
     void run_batch(std::size_t batch) override {
+        struct WorkerPauseSample {
+            std::uint64_t max_pause_ns = 0ULL;
+            std::uint64_t collections  = 0ULL;
+        };
+        std::uint64_t batch_max_pause_ns = 0ULL;
+        std::uint64_t total_collections  = 0ULL;
         if (workers_ == 1) {
 #if DCT8_BENCH_V1
             dct8::heap gc({.collect_bytes = 2ULL << 20});
@@ -363,8 +369,19 @@ public:
                 last_ = run_one(0, gc);
                 benchkit::do_not_optimize(last_);
             }
+#if DCT8_BENCH_V1
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                dct8_heap_stats st{};
+                ::dct8_heap_stats_read(gc.raw_handle(), &st);
+                batch_max_pause_ns = st.max_pause_ns;
+                total_collections  = st.collections;
+            }
+#endif
+            collections_seen_ = total_collections;
+            max_pause_us_     = static_cast<double>(batch_max_pause_ns) / 1000.0;
             return;
         }
+        std::vector<WorkerPauseSample> worker_pauses(static_cast<std::size_t>(workers_));
         for (std::size_t b = 0; b < batch; ++b) {
 #if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
             std::atomic<std::int64_t> total{0};
@@ -374,12 +391,22 @@ public:
                 ts.emplace_back([&, w] {
                     dct8::heap local_gc({.collect_bytes = 2ULL << 20});
                     total.fetch_add(run_one(w, local_gc), std::memory_order_relaxed);
+                    if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                        dct8_heap_stats st{};
+                        ::dct8_heap_stats_read(local_gc.raw_handle(), &st);
+                        worker_pauses[static_cast<std::size_t>(w)] = {st.max_pause_ns, st.collections};
+                    }
                 });
             }
             for (auto& t : ts) t.join();
+            for (const WorkerPauseSample& wp : worker_pauses) {
+                batch_max_pause_ns = std::max(batch_max_pause_ns, wp.max_pause_ns);
+                total_collections += wp.collections;
+            }
             last_ = total.load(std::memory_order_relaxed);
             benchkit::do_not_optimize(last_);
 #else
+            (void)worker_pauses;
 #if DCT8_BENCH_V1
             dct8::heap shared_gc({.collect_bytes = 6ULL << 20});
 #else
@@ -392,15 +419,37 @@ public:
                 ts.emplace_back([&, w] { total.fetch_add(run_one(w, shared_gc), std::memory_order_relaxed); });
             }
             for (auto& t : ts) t.join();
+#if DCT8_BENCH_V1
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                dct8_heap_stats st{};
+                ::dct8_heap_stats_read(shared_gc.raw_handle(), &st);
+                batch_max_pause_ns = std::max(batch_max_pause_ns, st.max_pause_ns);
+                total_collections += st.collections;
+            }
+#endif
             last_ = total.load(std::memory_order_relaxed);
             benchkit::do_not_optimize(last_);
 #endif
         }
+        collections_seen_ = total_collections;
+        max_pause_us_     = static_cast<double>(batch_max_pause_ns) / 1000.0;
     }
 
     benchkit::VerifyResult verify(std::size_t) override {
         if (last_ != expected_) return {.ok = false, .error = "GCBench checksum mismatch"};
-        return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
+        benchkit::VerifyResult res{
+            .ok     = true,
+            .digest = benchkit::mix64(static_cast<std::uint64_t>(last_)),
+        };
+#if DCT8_BENCH_V1
+        if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+            if (collections_seen_ == 0ULL) {
+                return {.ok = false, .error = "GCBench expected >= 1 GC collection for max_pause_us"};
+            }
+            res.aux = {{"max_pause_us", max_pause_us_}};
+        }
+#endif
+        return res;
     }
 
 private:
@@ -428,6 +477,7 @@ private:
                         local += walk_tree(a) + walk_tree(b);
                     }
                 }
+                if (gc.stats().collections == 0ULL) sc.collect();
                 local += walk_tree(resident.get());
                 return local;
             });
@@ -487,11 +537,13 @@ private:
         return acc;
     }
 
-    Engine       eng_;
-    int          workers_;
-    std::int64_t base_seed_;
-    std::int64_t expected_ = 0;
-    std::int64_t last_     = 0;
+    Engine        eng_;
+    int           workers_;
+    std::int64_t  base_seed_;
+    std::int64_t  expected_         = 0;
+    std::int64_t  last_             = 0;
+    std::uint64_t collections_seen_ = 0ULL;
+    double        max_pause_us_     = 0.0;
 };
 
 // 4. Old-to-Young Write-Watch Barrier Stress (mature ring continuously mutated with young trees)
@@ -687,6 +739,12 @@ public:
     }
 
     void run_batch(std::size_t batch) override {
+        struct WorkerPauseSample {
+            std::uint64_t max_pause_ns = 0ULL;
+            std::uint64_t collections  = 0ULL;
+        };
+        std::uint64_t batch_max_pause_ns = 0ULL;
+        std::uint64_t total_collections  = 0ULL;
         for (std::size_t b = 0; b < batch; ++b) {
 #if !(DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2)
 #if DCT8_BENCH_V1
@@ -695,8 +753,9 @@ public:
             dct8::space shared_gc({.arena_bytes = 128ULL << 20, .collect_bytes = 2ULL << 20});
 #endif
 #endif
-            std::atomic<std::int64_t> total{0};
-            std::vector<std::thread>  ts;
+            std::atomic<std::int64_t>              total{0};
+            std::array<WorkerPauseSample, kWorkers> worker_pauses{};
+            std::vector<std::thread>               ts;
             ts.reserve(kWorkers);
             for (int w = 0; w < kWorkers; ++w) {
                 ts.emplace_back([&, w] {
@@ -723,12 +782,16 @@ public:
                                 top->self_cycle           = top;
                                 window[s & (kWindow - 1)] = top;
                             }
+                            if (local_gc.stats().collections == 0ULL) sc.collect();
                             std::int64_t sum = 0;
                             for (DagNode* d : window) {
                                 sum += d->val + (d->p0->val + d->p0->p0->val) + (d->p1->val + d->p1->p0->val);
                             }
                             return sum;
                         });
+                        dct8_heap_stats st{};
+                        ::dct8_heap_stats_read(local_gc.raw_handle(), &st);
+                        worker_pauses[static_cast<std::size_t>(w)] = {st.max_pause_ns, st.collections};
 #elif DCT8_BENCH_V1
                         local_sum = shared_gc.run([&](dct8::scope& sc) {
                             std::vector<DagNode*> window(kWindow, nullptr);
@@ -746,9 +809,10 @@ public:
                                 DagNode*           top  = (eng_ == Engine::kDct8Make)
                                                               ? sc.make<DagNode>(base + 3, l, r, nullptr).get()
                                                               : new DagNode{base + 3, l, r, nullptr};
-                                top->self_cycle         = top;
+                                top->self_cycle           = top;
                                 window[s & (kWindow - 1)] = top;
                             }
+                            if (shared_gc.stats().collections == 0ULL) sc.collect();
                             std::int64_t sum = 0;
                             for (DagNode* d : window) {
                                 sum += d->val + (d->p0->val + d->p0->p0->val) + (d->p1->val + d->p1->p0->val);
@@ -809,21 +873,53 @@ public:
                 });
             }
             for (auto& t : ts) t.join();
+#if DCT8_BENCH_V1 && defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+            for (const WorkerPauseSample& wp : worker_pauses) {
+                batch_max_pause_ns = std::max(batch_max_pause_ns, wp.max_pause_ns);
+                total_collections += wp.collections;
+            }
+#elif DCT8_BENCH_V1
+            (void)worker_pauses;
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                dct8_heap_stats st{};
+                ::dct8_heap_stats_read(shared_gc.raw_handle(), &st);
+                batch_max_pause_ns = std::max(batch_max_pause_ns, st.max_pause_ns);
+                total_collections += st.collections;
+            }
+#else
+            (void)worker_pauses;
+#endif
             last_ = total.load(std::memory_order_relaxed);
             benchkit::do_not_optimize(last_);
         }
+        collections_seen_ = total_collections;
+        max_pause_us_     = static_cast<double>(batch_max_pause_ns) / 1000.0;
     }
 
     benchkit::VerifyResult verify(std::size_t) override {
         if (last_ != expected_) return {.ok = false, .error = "SlidingWindow DAG mismatch"};
-        return {.ok = true, .digest = benchkit::mix64(static_cast<std::uint64_t>(last_))};
+        benchkit::VerifyResult res{
+            .ok     = true,
+            .digest = benchkit::mix64(static_cast<std::uint64_t>(last_)),
+        };
+#if DCT8_BENCH_V1
+        if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+            if (collections_seen_ == 0ULL) {
+                return {.ok = false, .error = "SlidingWindow expected >= 1 GC collection for max_pause_us"};
+            }
+            res.aux = {{"max_pause_us", max_pause_us_}};
+        }
+#endif
+        return res;
     }
 
 private:
-    Engine       eng_;
-    std::int64_t base_seed_;
-    std::int64_t expected_ = 0;
-    std::int64_t last_     = 0;
+    Engine        eng_;
+    std::int64_t  base_seed_;
+    std::int64_t  expected_         = 0;
+    std::int64_t  last_             = 0;
+    std::uint64_t collections_seen_ = 0ULL;
+    double        max_pause_us_     = 0.0;
 };
 
 // 6. Heterogeneous Sizes + 128B NOSCAN Embeddings + RAII ~T() Destructor Verification
@@ -2795,6 +2891,399 @@ private:
     std::int64_t  last_rss_bytes_  = -1;
 };
 
+#if defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+
+// 12. Large Persistent Live Graph Pause Profile (~64 MiB resident + nursery churn + Minor/Major GC)
+struct PauseNode64 {
+    dct8::edge<PauseNode64> left;
+    dct8::edge<PauseNode64> right;
+    dct8::edge<PauseNode64> churn_child;
+    std::uint64_t           key;
+    std::uint64_t           p0;
+    std::uint64_t           p1;
+    std::uint64_t           p2;
+    std::uint64_t           p3;
+};
+static_assert(sizeof(PauseNode64) == 64);
+
+struct PauseRootTable {
+    static constexpr std::size_t SLOTS = 64;
+    dct8::edge<PauseNode64>      roots[SLOTS]{};
+};
+static_assert(sizeof(PauseRootTable) == 512);
+
+struct RawPauseNode64 {
+    RawPauseNode64* left;
+    RawPauseNode64* right;
+    RawPauseNode64* churn_child;
+    std::uint64_t   key;
+    std::uint64_t   p0;
+    std::uint64_t   p1;
+    std::uint64_t   p2;
+    std::uint64_t   p3;
+};
+static_assert(sizeof(RawPauseNode64) == 64);
+
+class LargeLivePauseKernel final : public benchkit::Kernel {
+public:
+    static constexpr std::size_t   ROOT_COUNT            = PauseRootTable::SLOTS;
+    static constexpr int           TREE_DEPTH            = 13; // 16,383 nodes/tree -> 1,048,512 nodes = 64.0 MiB
+    static constexpr std::size_t   HOPS_PER_ROOT         = 4;
+    static constexpr std::size_t   CHURN_ROUNDS          = 32;
+    static constexpr std::size_t   TRANSIENT_PER_ROUND   = 12;
+    static constexpr int           TRANSIENT_DEPTH       = 8;  // 511 nodes (~32 KiB) * 12 = ~384 KiB/round
+    static constexpr int           MUTATED_SUBTREE_DEPTH = 4;  // 31 young nodes (~2 KiB) retained per mutation
+    static constexpr std::size_t   COLLECT_BYTES         = 2ULL << 20;
+    static constexpr std::uint64_t PAYLOAD_XOR           = 0x55AA55AA55AA55AAULL;
+
+    LargeLivePauseKernel(Engine eng, std::uint64_t seed)
+        : eng_(eng), base_seed_((seed % 65521ULL) + 13ULL) {
+        std::uint64_t base_sum = 0ULL;
+        for (std::size_t i = 0; i < ROOT_COUNT; ++i) {
+            base_sum += oracle_pure_tree(TREE_DEPTH, root_key(i));
+        }
+
+        struct TargetState {
+            bool          touched       = false;
+            std::uint64_t key           = 0ULL;
+            std::uint64_t orig_p0       = 0ULL;
+            std::uint64_t curr_p0       = 0ULL;
+            std::uint64_t curr_churn    = 0ULL;
+        };
+        std::array<TargetState, ROOT_COUNT * HOPS_PER_ROOT> targets{};
+
+        for (std::size_t r = 0; r < CHURN_ROUNDS; ++r) {
+            std::uint64_t round_transient_xor = 0ULL;
+            for (std::size_t t = 0; t < TRANSIENT_PER_ROUND; ++t) {
+                round_transient_xor ^= oracle_pure_tree(TRANSIENT_DEPTH, transient_key(r, t));
+            }
+            const std::uint64_t churn_sum = oracle_pure_tree(MUTATED_SUBTREE_DEPTH, mutated_key(r));
+            const std::size_t   idx       = (r * 7U) & (ROOT_COUNT - 1U);
+            const std::size_t   hop       = r & (HOPS_PER_ROOT - 1U);
+            TargetState&        ts        = targets[idx * HOPS_PER_ROOT + hop];
+            if (!ts.touched) {
+                ts.touched = true;
+                ts.key     = target_key(idx, hop);
+                ts.orig_p0 = ts.key ^ PAYLOAD_XOR;
+                ts.curr_p0 = ts.orig_p0;
+            }
+            ts.curr_p0 ^= round_transient_xor;
+            ts.curr_churn = churn_sum;
+        }
+
+        std::uint64_t total = base_sum;
+        for (const TargetState& ts : targets) {
+            if (!ts.touched) continue;
+            const std::uint64_t p3       = ts.key + 3ULL;
+            const std::uint64_t orig_val = ts.key ^ ts.orig_p0 ^ p3;
+            const std::uint64_t new_val  = (ts.key ^ ts.curr_p0 ^ p3) + (ts.curr_churn * 3ULL);
+            total                        = total - orig_val + new_val;
+        }
+        expected_ = total;
+    }
+
+    void run_batch(std::size_t batch) override {
+        std::uint64_t peak_rss          = 0ULL;
+        std::uint64_t after_rss         = 0ULL;
+        std::uint64_t minor_max_ns      = 0ULL;
+        std::uint64_t major_max_ns      = 0ULL;
+        minor_gc_seen_                  = true;
+        major_gc_seen_                  = true;
+
+        for (std::size_t b = 0; b < batch; ++b) {
+            std::uint64_t acc = 0ULL;
+
+            if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+                const bool use_make = (eng_ == Engine::kDct8Make);
+                {
+                    dct8::heap gc({.collect_bytes = COLLECT_BYTES,
+                                   .eden_bytes    = COLLECT_BYTES,
+                                   .mode          = dct8::collection_mode::generational});
+
+                    // Phase 1: Build ~64 MiB persistent live pointer graph and promote to mature.
+                    auto table = gc.run([&](dct8::scope& sc) {
+                        PauseRootTable* tbl =
+                            use_make ? sc.make<PauseRootTable>().get() : new PauseRootTable{};
+                        for (std::size_t i = 0; i < ROOT_COUNT; ++i) {
+                            PauseNode64* root_node = use_make
+                                                         ? build_gc_make(sc, TREE_DEPTH, root_key(i))
+                                                         : build_gc_raw(TREE_DEPTH, root_key(i));
+                            tbl->roots[i]          = dct8::gc<PauseNode64>(root_node);
+                        }
+                        return dct8::gc<PauseRootTable>(tbl);
+                    });
+
+                    gc.collect(); // Promote entire 64 MiB graph to mature and record Major GC pause.
+                    dct8_heap_stats st_p1{};
+                    ::dct8_heap_stats_read(gc.raw_handle(), &st_p1);
+                    major_max_ns                 = std::max(major_max_ns, st_p1.last_pause_ns);
+                    std::uint64_t prev_minor     = st_p1.minor_collections;
+                    std::uint64_t prev_major     = st_p1.major_collections;
+                    std::uint64_t minor_observed = 0ULL;
+
+                    // Phase 2: Repeated nursery churn + mature edge<Node> mutations triggering Minor GCs.
+                    gc.run([&](dct8::scope& sc) {
+                        for (std::size_t r = 0; r < CHURN_ROUNDS; ++r) {
+                            std::uint64_t round_transient_xor = 0ULL;
+                            for (std::size_t t = 0; t < TRANSIENT_PER_ROUND; ++t) {
+                                PauseNode64* tmp =
+                                    use_make ? build_gc_make(sc, TRANSIENT_DEPTH, transient_key(r, t))
+                                             : build_gc_raw(TRANSIENT_DEPTH, transient_key(r, t));
+                                round_transient_xor ^= walk_gc_tree(tmp);
+                            }
+                            PauseNode64* young_sub =
+                                use_make ? build_gc_make(sc, MUTATED_SUBTREE_DEPTH, mutated_key(r))
+                                         : build_gc_raw(MUTATED_SUBTREE_DEPTH, mutated_key(r));
+                            const std::size_t idx    = (r * 7U) & (ROOT_COUNT - 1U);
+                            const std::size_t hop    = r & (HOPS_PER_ROOT - 1U);
+                            PauseNode64*      target = select_gc_target(table->roots[idx].get(), hop);
+                            target->p0 ^= round_transient_xor;
+                            target->churn_child = dct8::gc<PauseNode64>(young_sub);
+
+                            dct8_heap_stats st_r{};
+                            ::dct8_heap_stats_read(gc.raw_handle(), &st_r);
+                            if (st_r.minor_collections > prev_minor) {
+                                minor_max_ns = std::max(minor_max_ns, st_r.last_pause_ns);
+                                minor_observed += (st_r.minor_collections - prev_minor);
+                                prev_minor = st_r.minor_collections;
+                            } else if (st_r.major_collections > prev_major) {
+                                major_max_ns = std::max(major_max_ns, st_r.last_pause_ns);
+                                prev_major   = st_r.major_collections;
+                            }
+                        }
+                    });
+
+                    peak_rss = std::max(peak_rss, current_rss_bytes());
+
+                    // Phase 3: Explicit Major GC over full resident graph + deterministic digest walk.
+                    gc.collect();
+                    dct8_heap_stats st_p3{};
+                    ::dct8_heap_stats_read(gc.raw_handle(), &st_p3);
+                    major_max_ns = std::max(major_max_ns, st_p3.last_pause_ns);
+                    if (minor_observed == 0ULL) minor_gc_seen_ = false;
+                    if (st_p3.major_collections <= prev_major) major_gc_seen_ = false;
+                    peak_rss = std::max(peak_rss, current_rss_bytes());
+
+                    acc = gc.run([&](dct8::scope&) {
+                        std::uint64_t sum = 0ULL;
+                        for (std::size_t i = 0; i < ROOT_COUNT; ++i) {
+                            sum += walk_gc_tree(table->roots[i].get());
+                        }
+                        return sum;
+                    });
+                }
+                after_rss = current_rss_bytes();
+            } else {
+                const bool use_mi = (eng_ == Engine::kMimalloc);
+                std::array<RawPauseNode64*, ROOT_COUNT> roots{};
+                for (std::size_t i = 0; i < ROOT_COUNT; ++i) {
+                    roots[i] = build_raw_tree(TREE_DEPTH, root_key(i), use_mi);
+                }
+
+                for (std::size_t r = 0; r < CHURN_ROUNDS; ++r) {
+                    std::uint64_t round_transient_xor = 0ULL;
+                    for (std::size_t t = 0; t < TRANSIENT_PER_ROUND; ++t) {
+                        RawPauseNode64* tmp =
+                            build_raw_tree(TRANSIENT_DEPTH, transient_key(r, t), use_mi);
+                        round_transient_xor ^= walk_raw_tree(tmp);
+                        free_raw_tree(tmp, use_mi);
+                    }
+                    RawPauseNode64* young_sub =
+                        build_raw_tree(MUTATED_SUBTREE_DEPTH, mutated_key(r), use_mi);
+                    const std::size_t idx    = (r * 7U) & (ROOT_COUNT - 1U);
+                    const std::size_t hop    = r & (HOPS_PER_ROOT - 1U);
+                    RawPauseNode64*   target = select_raw_target(roots[idx], hop);
+                    if (target->churn_child != nullptr) {
+                        free_raw_tree(target->churn_child, use_mi);
+                    }
+                    target->p0 ^= round_transient_xor;
+                    target->churn_child = young_sub;
+                }
+
+                peak_rss = std::max(peak_rss, current_rss_bytes());
+                for (std::size_t i = 0; i < ROOT_COUNT; ++i) {
+                    acc += walk_raw_tree(roots[i]);
+                }
+                for (std::size_t i = 0; i < ROOT_COUNT; ++i) {
+                    free_raw_tree(roots[i], use_mi);
+                }
+                after_rss = current_rss_bytes();
+            }
+
+            last_ = acc;
+            benchkit::do_not_optimize(last_);
+        }
+
+        minor_max_pause_us_ = static_cast<double>(minor_max_ns) / 1000.0;
+        major_max_pause_us_ = static_cast<double>(major_max_ns) / 1000.0;
+        peak_rss_bytes_     = static_cast<double>(peak_rss);
+        last_rss_bytes_     = static_cast<std::int64_t>(after_rss);
+    }
+
+    benchkit::VerifyResult verify(std::size_t) override {
+        if (!minor_gc_seen_) {
+            return {.ok = false, .error = "LargeLivePause expected >= 1 Minor GC during churn"};
+        }
+        if (!major_gc_seen_) {
+            return {.ok = false, .error = "LargeLivePause expected >= 1 explicit Major GC"};
+        }
+        if (last_ != expected_) {
+            return {.ok = false, .error = "LargeLivePause persistent-graph digest mismatch"};
+        }
+        benchkit::VerifyResult res{
+            .ok        = true,
+            .digest    = benchkit::mix64(last_),
+            .rss_bytes = last_rss_bytes_,
+        };
+        if (eng_ == Engine::kDct8Raw || eng_ == Engine::kDct8Make) {
+            res.aux = {
+                {"minor_max_pause_us", minor_max_pause_us_},
+                {"major_max_pause_us", major_max_pause_us_},
+                {"peak_rss_bytes", peak_rss_bytes_},
+            };
+        } else {
+            res.aux = {{"peak_rss_bytes", peak_rss_bytes_}};
+        }
+        return res;
+    }
+
+private:
+    [[nodiscard]] std::uint64_t root_key(std::size_t i) const noexcept {
+        return base_seed_ + (static_cast<std::uint64_t>(i) * 101ULL) + 1ULL;
+    }
+
+    [[nodiscard]] std::uint64_t transient_key(std::size_t r, std::size_t t) const noexcept {
+        return base_seed_ + 500000ULL + (static_cast<std::uint64_t>(r) * 97ULL)
+               + static_cast<std::uint64_t>(t);
+    }
+
+    [[nodiscard]] std::uint64_t mutated_key(std::size_t r) const noexcept {
+        return base_seed_ + 1000000ULL + (static_cast<std::uint64_t>(r) * 37ULL);
+    }
+
+    [[nodiscard]] std::uint64_t target_key(std::size_t idx, std::size_t hop) const noexcept {
+        const std::uint64_t rk = root_key(idx);
+        switch (hop) {
+            case 0: return rk;
+            case 1: return rk * 2ULL + 1ULL;
+            case 2: return rk * 2ULL + 2ULL;
+            default: return (rk * 2ULL + 1ULL) * 2ULL + 1ULL;
+        }
+    }
+
+    static std::uint64_t oracle_pure_tree(int depth, std::uint64_t key) noexcept {
+        const std::uint64_t self = key ^ (key ^ PAYLOAD_XOR) ^ (key + 3ULL);
+        if (depth == 0) return self;
+        return self + oracle_pure_tree(depth - 1, key * 2ULL + 1ULL)
+               + oracle_pure_tree(depth - 1, key * 2ULL + 2ULL);
+    }
+
+    static PauseNode64* build_gc_raw(int depth, std::uint64_t key) {
+        if (depth == 0) {
+            return new PauseNode64{dct8::edge<PauseNode64>{}, dct8::edge<PauseNode64>{},
+                                   dct8::edge<PauseNode64>{}, key, key ^ PAYLOAD_XOR, key + 1ULL,
+                                   key + 2ULL, key + 3ULL};
+        }
+        PauseNode64* l = build_gc_raw(depth - 1, key * 2ULL + 1ULL);
+        PauseNode64* r = build_gc_raw(depth - 1, key * 2ULL + 2ULL);
+        return new PauseNode64{dct8::edge<PauseNode64>(l), dct8::edge<PauseNode64>(r),
+                               dct8::edge<PauseNode64>{}, key, key ^ PAYLOAD_XOR, key + 1ULL,
+                               key + 2ULL, key + 3ULL};
+    }
+
+    static PauseNode64* build_gc_make(dct8::scope& sc, int depth, std::uint64_t key) {
+        if (depth == 0) {
+            return sc
+                .make<PauseNode64>(dct8::edge<PauseNode64>{}, dct8::edge<PauseNode64>{},
+                                   dct8::edge<PauseNode64>{}, key, key ^ PAYLOAD_XOR, key + 1ULL,
+                                   key + 2ULL, key + 3ULL)
+                .get();
+        }
+        PauseNode64* l = build_gc_make(sc, depth - 1, key * 2ULL + 1ULL);
+        PauseNode64* r = build_gc_make(sc, depth - 1, key * 2ULL + 2ULL);
+        return sc
+            .make<PauseNode64>(dct8::edge<PauseNode64>(l), dct8::edge<PauseNode64>(r),
+                               dct8::edge<PauseNode64>{}, key, key ^ PAYLOAD_XOR, key + 1ULL,
+                               key + 2ULL, key + 3ULL)
+            .get();
+    }
+
+    static std::uint64_t walk_gc_tree(const PauseNode64* n) noexcept {
+        std::uint64_t sum = n->key ^ n->p0 ^ n->p3;
+        if (const PauseNode64* c = n->churn_child.get()) {
+            sum += walk_gc_tree(c) * 3ULL;
+        }
+        if (const PauseNode64* l = n->left.get()) {
+            sum += walk_gc_tree(l) + walk_gc_tree(n->right.get());
+        }
+        return sum;
+    }
+
+    static PauseNode64* select_gc_target(PauseNode64* root, std::size_t hop) noexcept {
+        switch (hop) {
+            case 0: return root;
+            case 1: return root->left.get();
+            case 2: return root->right.get();
+            default: return root->left->left.get();
+        }
+    }
+
+    static RawPauseNode64* build_raw_tree(int depth, std::uint64_t key, bool use_mi) {
+        auto* mem = static_cast<RawPauseNode64*>(
+            use_mi ? mi_fast_alloc<sizeof(RawPauseNode64)>() : std::malloc(sizeof(RawPauseNode64)));
+        if (depth == 0) {
+            return ::new (mem) RawPauseNode64{nullptr, nullptr, nullptr, key, key ^ PAYLOAD_XOR,
+                                              key + 1ULL, key + 2ULL, key + 3ULL};
+        }
+        RawPauseNode64* l = build_raw_tree(depth - 1, key * 2ULL + 1ULL, use_mi);
+        RawPauseNode64* r = build_raw_tree(depth - 1, key * 2ULL + 2ULL, use_mi);
+        return ::new (mem) RawPauseNode64{l, r, nullptr, key, key ^ PAYLOAD_XOR, key + 1ULL,
+                                          key + 2ULL, key + 3ULL};
+    }
+
+    static std::uint64_t walk_raw_tree(const RawPauseNode64* n) noexcept {
+        std::uint64_t sum = n->key ^ n->p0 ^ n->p3;
+        if (n->churn_child != nullptr) {
+            sum += walk_raw_tree(n->churn_child) * 3ULL;
+        }
+        if (n->left != nullptr) {
+            sum += walk_raw_tree(n->left) + walk_raw_tree(n->right);
+        }
+        return sum;
+    }
+
+    static RawPauseNode64* select_raw_target(RawPauseNode64* root, std::size_t hop) noexcept {
+        switch (hop) {
+            case 0: return root;
+            case 1: return root->left;
+            case 2: return root->right;
+            default: return root->left->left;
+        }
+    }
+
+    static void free_raw_tree(RawPauseNode64* n, bool use_mi) noexcept {
+        if (!n) return;
+        free_raw_tree(n->churn_child, use_mi);
+        free_raw_tree(n->left, use_mi);
+        free_raw_tree(n->right, use_mi);
+        if (use_mi) mi_fast_free<sizeof(RawPauseNode64)>(n);
+        else std::free(n);
+    }
+
+    Engine        eng_;
+    std::uint64_t base_seed_;
+    std::uint64_t expected_           = 0ULL;
+    std::uint64_t last_               = 0ULL;
+    double        minor_max_pause_us_ = 0.0;
+    double        major_max_pause_us_ = 0.0;
+    double        peak_rss_bytes_     = 0.0;
+    std::int64_t  last_rss_bytes_     = -1;
+    bool          minor_gc_seen_      = true;
+    bool          major_gc_seen_      = true;
+};
+
+#endif // DCT8_ABI_VERSION >= 2
+
 #endif // DCT8_BENCH_V1
 
 } // namespace
@@ -2969,6 +3458,19 @@ int main(int argc, char** argv) {
             return std::make_unique<MediumLargeRssKernel>(parse_engine(col), seed);
         },
     });
+#if defined(DCT8_ABI_VERSION) && DCT8_ABI_VERSION >= 2
+    reg.add_case({
+        .id         = "large_live_pause/persistent_graph_64m@serial",
+        .operation  = "large_live_pause",
+        .axes       = {{"profile", "persistent_graph_64m"}},
+        .work_units = 1,
+        .unit       = "calls",
+        .columns    = serial_cols,
+        .prepare    = [](std::string_view col, std::uint64_t seed) {
+            return std::make_unique<LargeLivePauseKernel>(parse_engine(col), seed);
+        },
+    });
+#endif
 #endif
 
     return reg.run_cli(argc, argv);
