@@ -191,7 +191,8 @@ static void configure_stride_block(BlockMeta* m, std::uint32_t heap_id, const Bl
     const std::uint16_t bwords = static_cast<std::uint16_t>((cap + 63U) >> 6);
     const std::size_t   start  = skip_zero_alloc_bits ? bwords : 0U;
 
-    const bool same_layout = (m->mark_clean != 0U && m->byte_stride == lay.bstride && m->reclaim_mode == lay.reclaim_mode
+    const bool same_layout = (m->mark_clean != 0U && m->byte_stride == lay.bstride && m->recip24 != 0U
+                              && m->span_blocks == 1U && m->reclaim_mode == lay.reclaim_mode
                               && m->scan_kind == lay.scan_kind && m->slot_ptr_mask == lay.ptr_mask
                               && m->scan_aux == lay.scan_aux && m->trace_fn == lay.trace_fn
                               && m->finalize_fn == lay.finalize_fn && m->manual_ledger == nullptr);

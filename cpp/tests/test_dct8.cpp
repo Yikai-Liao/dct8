@@ -2517,6 +2517,56 @@ int main() {
 #endif
             dct8_heap_destroy(h);
         }
+
+        // (d) Regression: >128 clean stride blocks overflowing TLS mag + CleanBatchPool into
+        // GlobalChunkPool (full_reset=true) must restore recip24 & span_blocks on reclaim!
+        {
+            struct BigStrideNode {
+                dct8::edge<BigStrideNode> next;
+                std::uint64_t             magic;
+                std::uint64_t             pad[6]{};
+            };
+            static_assert(sizeof(BigStrideNode) == 64U);
+            constexpr std::size_t NODE_COUNT = 80000U; // ~5.1 MiB -> ~160 x 32 KiB blocks (>80 mag+pool)
+
+            // Batch 1: fill ~160 never-marked blocks, then destroy heap so >80 hit full_reset=true.
+            {
+                dct8::heap h1({.collect_bytes = 64ULL << 20});
+                h1.run([&](dct8::scope& s) {
+                    dct8::gc<BigStrideNode> head{};
+                    for (std::size_t i = 0; i < NODE_COUNT; ++i) {
+                        head = s.make<BigStrideNode>(dct8::edge<BigStrideNode>{head}, 0xC0FFEE0000000000ULL ^ i);
+                    }
+                    assert(head && head->magic == (0xC0FFEE0000000000ULL ^ (NODE_COUNT - 1U)));
+                });
+            }
+
+            // Batch 2: reclaim those full_reset blocks, run Major GC + churn, assert 100% survival.
+            {
+                dct8::heap h2({.collect_bytes = 64ULL << 20, .mode = dct8::collection_mode::generational});
+                auto       root_head = h2.run([&](dct8::scope& s) {
+                    dct8::gc<BigStrideNode> head{};
+                    for (std::size_t i = 0; i < NODE_COUNT; ++i) {
+                        head = s.make<BigStrideNode>(dct8::edge<BigStrideNode>{head}, 0xBEEF000000000000ULL ^ i);
+                    }
+                    return head;
+                });
+                h2.collect();
+                h2.run([&](dct8::scope& s) {
+                    for (std::size_t k = 0; k < 20000U; ++k) {
+                        (void)s.make<BigStrideNode>(dct8::edge<BigStrideNode>{}, k);
+                    }
+                });
+                h2.collect();
+                std::size_t seen = 0;
+                for (const BigStrideNode* cur = root_head.get(); cur != nullptr; cur = cur->next.get()) {
+                    const std::size_t expected_idx = NODE_COUNT - 1U - seen;
+                    assert(cur->magic == (0xBEEF000000000000ULL ^ expected_idx));
+                    ++seen;
+                }
+                assert(seen == NODE_COUNT);
+            }
+        }
     }
 
     std::printf("[16/16] ALL DCT8 v2 Layers 0/1/2 tests PASSED!\n");

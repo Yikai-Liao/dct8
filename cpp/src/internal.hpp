@@ -448,6 +448,7 @@ DCT8_INLINE void reset_block_meta_common(BlockMeta& m, bool full_reset) noexcept
         m.reclaim_mode = DCT8_RECLAIM_TRACED;
         if (full_reset) {
             m.span_bytes = 0U; m.recip24 = 0U; m.live_slots = 0U;
+            m.byte_stride = 0U; m.word_stride = 0U;
             m.span_blocks = m.in_heap_list = m.touched_epoch = m.in_mark_queue = m.survive_age = m.is_recycled = 0U;
             m.wp_state = kWpNursery; m.ext_slot = EXT_BIN_NONE;
             m.needs_finalize.store(0U, std::memory_order_relaxed);
