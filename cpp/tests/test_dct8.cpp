@@ -2017,11 +2017,19 @@ int main() {
                 dst.collect(); // Partially-live adopted LAZY_FIN block (type_id == 0, needs_finalize == 0) -> rec_fin_!
 
                 // Now allocate an EAGER `DCT8_RECLAIM_TRACED` object (`type_id == 0`, same stride & finalize_fn)!
+                static const dct8::detail::TypeSpec EAGER_SPEC{
+                    static_cast<std::uint32_t>(sizeof(SharedFinObj)),
+                    static_cast<std::uint16_t>(alignof(SharedFinObj)),
+                    DCT8_SCAN_POINTER_FREE,
+                    dct8::detail::ext_small_slot(
+                        static_cast<std::uint32_t>(sizeof(SharedFinObj) >> 3), DCT8_SCAN_POINTER_FREE, true, 0ULL),
+                    0ULL,
+                    shared_fin,
+                    nullptr,
+                };
                 dst.run([&](dct8::scope& s) {
                     (void)s;
-                    void* eager = dct8::detail::cpp_alloc_fin_slow(
-                        tls, sizeof(SharedFinObj), alignof(SharedFinObj), DCT8_SCAN_POINTER_FREE, 0ULL, shared_fin,
-                        reinterpret_cast<const void*>(shared_fin));
+                    void* eager = dct8::detail::cpp_alloc_slow(tls, &EAGER_SPEC);
                     assert(eager != nullptr);
                 });
                 dst.collect(); // Eager object is dead -> MUST have finalized deterministically!
@@ -2030,6 +2038,153 @@ int main() {
                 dct8_root_free(dst.raw_handle(), keep);
                 dst.collect(); // Unlatched LAZY_FIN object dies -> finalizer stays 1!
                 assert(shared_fin_calls.load(std::memory_order_relaxed) == 1);
+            }
+
+            // (f4) ExtBin[64] hash-collision eviction recycling (zero 31.9 KiB strand leak) + TypeSpec + Tier-2 + nothrow/throwing ctor!
+            {
+                static std::atomic<int> col_dtor_a{0};
+                static std::atomic<int> col_dtor_b{0};
+                col_dtor_a.store(0, std::memory_order_relaxed);
+                col_dtor_b.store(0, std::memory_order_relaxed);
+                struct CollideRaiiA {
+                    std::uint64_t x;
+                    std::uint64_t y;
+                    ~CollideRaiiA() { col_dtor_a.fetch_add(1, std::memory_order_relaxed); }
+                };
+                struct CollideRaiiB {
+                    std::uint64_t x;
+                    std::uint64_t y;
+                    ~CollideRaiiB() { col_dtor_b.fetch_add(1, std::memory_order_relaxed); }
+                };
+                static_assert(sizeof(CollideRaiiA) == 16 && sizeof(CollideRaiiB) == 16);
+                static_assert(dct8::detail::TypeSpecHolder<CollideRaiiA>::SPEC.fast_slot
+                              == dct8::detail::TypeSpecHolder<CollideRaiiB>::SPEC.fast_slot);
+                static_assert(dct8::detail::is_nothrow_in_place<CollideRaiiA, std::uint64_t, std::uint64_t>());
+
+                // With a 512 KiB collect threshold, alternating 1,500 pairs (48 KiB payload total!)
+                // would allocate 3,000 * 32 KiB = 96 MiB and trigger ~190 GCs WITHOUT eviction recycling!
+                // With eviction recycling, total blocks consumed is 2 blocks (64 KiB) -> 0 automatic GCs!
+                dct8::heap h_col({.collect_bytes = 512ULL << 10, .mode = dct8::collection_mode::full});
+                h_col.run([&](dct8::scope& sc) {
+                    for (std::uint64_t i = 0; i < 1500U; ++i) {
+                        auto a = sc.make<CollideRaiiA>(i, i + 1U);
+                        auto b = sc.make<CollideRaiiB>(i + 2U, i + 3U);
+                        assert(a->x == i && b->y == i + 3U);
+                    }
+                });
+                assert(h_col.stats().collections == 0U);
+                h_col.collect();
+                assert(col_dtor_a.load(std::memory_order_relaxed) == 1500);
+                assert(col_dtor_b.load(std::memory_order_relaxed) == 1500);
+
+                // Tier-2 direct-mapped ExtBin[0..19] make<T> fast path + runtime non-consteval TypeSpec + throwing ctor rollback!
+                static std::atomic<int> t2_dtors{0};
+                t2_dtors.store(0, std::memory_order_relaxed);
+                struct Tier2Raii512 {
+                    std::uint64_t words[64]{};
+                    explicit Tier2Raii512(bool should_throw) {
+                        words[0] = 0x512ULL;
+                        if (should_throw) throw 42;
+                    }
+                    ~Tier2Raii512() { t2_dtors.fetch_add(1, std::memory_order_relaxed); }
+                };
+                static_assert(!dct8::detail::is_nothrow_in_place<Tier2Raii512, bool>());
+                static_assert(dct8::detail::TypeSpecHolder<Tier2Raii512>::SPEC.fast_slot == 3U);
+                h_col.run([&](dct8::scope& sc) {
+                    auto ok = sc.make<Tier2Raii512>(false);
+                    assert(ok->words[0] == 0x512ULL);
+                    bool caught = false;
+                    try {
+                        (void)sc.make<Tier2Raii512>(true);
+                    } catch (int v) {
+                        caught = (v == 42);
+                    }
+                    assert(caught);
+                });
+                h_col.collect();
+                assert(t2_dtors.load(std::memory_order_relaxed) == 1);
+
+                // (f5) Equivalent BlockLayout with distinct TypeSpec* tags:
+                //   (a) Alternating Tier-2 BITMAP64 (320 B) and vec<gc<int>>/vec<gc<double>> MUST reuse in-place (0 GCs)!
+                struct NodeA320 {
+                    dct8::gc<NodeA320> next;
+                    std::uint64_t      tag;
+                    std::uint64_t      payload[38]{};
+                };
+                struct NodeB320 {
+                    dct8::gc<NodeB320> next;
+                    std::uint64_t      tag;
+                    std::uint64_t      payload[38]{};
+                };
+                static_assert(sizeof(NodeA320) == 320 && sizeof(NodeB320) == 320);
+                static_assert(dct8::detail::TypeSpecHolder<NodeA320>::SPEC.fast_slot == 0U);
+                static_assert(dct8::detail::TypeSpecHolder<NodeB320>::SPEC.fast_slot == 0U);
+                {
+                    dct8::heap h_t2({.collect_bytes = 2ULL << 20, .mode = dct8::collection_mode::full});
+                    h_t2.run([&](dct8::scope& sc) {
+                        for (std::uint64_t i = 0; i < 1500U; ++i) {
+                            auto a = sc.make<NodeA320>(nullptr, i);
+                            auto b = sc.make<NodeB320>(nullptr, i + 1U);
+                            assert(a->tag == i && b->tag == i + 1U);
+                        }
+                    });
+                    assert(h_t2.stats().collections == 0U);
+                }
+                {
+                    dct8::heap h_vec({.collect_bytes = 1ULL << 20, .mode = dct8::collection_mode::full});
+                    h_vec.run([&](dct8::scope& sc) {
+                        for (std::uint64_t i = 0; i < 1500U; ++i) {
+                            auto vi = dct8::vec<dct8::gc<int>>::with_capacity(sc, 4U);
+                            auto vd = dct8::vec<dct8::gc<double>>::with_capacity(sc, 4U);
+                            assert(vi.capacity() == 4U && vd.capacity() == 4U);
+                        }
+                    });
+                    assert(h_vec.stats().collections == 0U);
+                }
+
+                //   (b) Recycled matching-layout / different-tag RAII block MUST NOT leak unconstructed alloc_bits
+                //       (zero double-destruction when SPEC_1 and SPEC_2 share finalize_fn on a split recycled block)!
+                {
+                    static std::atomic<int> split_fin_calls{0};
+                    split_fin_calls.store(0, std::memory_order_relaxed);
+                    auto shared_split_fin = +[](void*) { split_fin_calls.fetch_add(1, std::memory_order_relaxed); };
+                    static const dct8::detail::TypeSpec SPEC_1{
+                        16U, 8U, DCT8_SCAN_POINTER_FREE,
+                        dct8::detail::ext_small_slot(2U, DCT8_SCAN_POINTER_FREE, true, 0ULL),
+                        0ULL, shared_split_fin, nullptr,
+                    };
+                    static const dct8::detail::TypeSpec SPEC_2{
+                        16U, 8U, DCT8_SCAN_POINTER_FREE,
+                        dct8::detail::ext_small_slot(2U, DCT8_SCAN_POINTER_FREE, true, 0ULL),
+                        0ULL, shared_split_fin, nullptr,
+                    };
+                    dct8::heap                h_split({.collect_bytes = 4ULL << 20, .mode = dct8::collection_mode::full});
+                    dct8::root<std::uint64_t> pin64;
+                    h_split.run([&](dct8::scope& sc) {
+                        dct8_thread_hot* tls = ::dct8_tls_hot();
+                        for (int i = 0; i < 65; ++i) {
+                            void* p = dct8::detail::cpp_alloc_slow(tls, &SPEC_1);
+                            assert(p != nullptr);
+                            if (i == 64) pin64 = sc.pin(dct8::gc<std::uint64_t>(static_cast<std::uint64_t*>(p)));
+                        }
+                    });
+                    // GC frees slots 0..63 (64 dtors), keeps slot 64 alive -> block recycled with runs [0..64) & [65..2048)!
+                    h_split.collect();
+                    assert(split_fin_calls.load(std::memory_order_relaxed) == 64);
+                    split_fin_calls.store(0, std::memory_order_relaxed);
+
+                    h_split.run([&](dct8::scope& sc) {
+                        (void)sc;
+                        dct8_thread_hot* tls = ::dct8_tls_hot();
+                        void*            p1  = dct8::detail::cpp_alloc_slow(tls, &SPEC_1);
+                        void*            p2  = dct8::detail::cpp_alloc_slow(tls, &SPEC_2);
+                        assert(p1 != nullptr && p2 != nullptr && p1 != p2);
+                    });
+                    pin64.reset();
+                    // Only slot 64 + p1 + p2 were live -> MUST invoke finalize_fn exactly 3 times (NEVER 66)!
+                    h_split.collect();
+                    assert(split_fin_calls.load(std::memory_order_relaxed) == 3);
+                }
             }
 
             // (f3) Sealing an attached parcel builder MUST trap cleanly via SIGABRT!

@@ -22,10 +22,12 @@ DCT8_INLINE void* fast_interpose_alloc(std::size_t sz, std::size_t align) noexce
             const std::size_t aligned_sz = (sz <= kMinStrideBytes) ? kMinStrideBytes : ((sz + 7U) & ~std::size_t{7});
             const std::size_t w          = aligned_sz >> 3;
             if (DCT8_LIKELY(w <= kMaxSmallWords)) {
-                dct8_bump_bin&       bin  = tls->cpp_bins.untyped[w];
+                const std::uint64_t expected_tag =
+                    ext_trivial_tag(static_cast<std::uint32_t>(w), DCT8_SCAN_CONSERVATIVE, 0ULL);
+                ExtBin&              bin  = tls->ext_bins[EXT_INTERPOSE_BASE + w];
                 const std::uintptr_t p    = bin.cursor;
                 const std::uintptr_t next = p + aligned_sz;
-                if (DCT8_LIKELY(next <= bin.limit)) {
+                if (DCT8_LIKELY(next <= bin.limit && bin.tag == expected_tag)) {
                     bin.cursor = next;
                     return reinterpret_cast<void*>(p);
                 }
@@ -35,104 +37,41 @@ DCT8_INLINE void* fast_interpose_alloc(std::size_t sz, std::size_t align) noexce
     }
     if (align > alignof(std::max_align_t)) {
         void* p = nullptr;
-        if (::posix_memalign(&p, align, sz < 8U ? 8U : sz) != 0) return nullptr;
-        return p;
+        return (::posix_memalign(&p, align, sz < 8U ? 8U : sz) == 0) ? p : nullptr;
     }
     return std::malloc(sz == 0 ? 1U : sz);
 }
 
+DCT8_INLINE void* checked_interpose_alloc(std::size_t sz, std::size_t align) {
+    void* p = fast_interpose_alloc(sz, align);
+    if (DCT8_UNLIKELY(!p)) throw_bad_alloc_cold();
+    return p;
+}
+
 DCT8_INLINE void fast_interpose_free(void* p) noexcept {
-    if (!p) return;
-    if (::dct8_in_managed_pool(p) != 0U) return;
-    std::free(p);
+    if (p != nullptr && ::dct8_in_managed_pool(p) == 0U) std::free(p);
 }
 
 } // namespace
 
-void* operator new(std::size_t sz) {
-    void* p = fast_interpose_alloc(sz, 8U);
-    if (DCT8_UNLIKELY(!p)) throw_bad_alloc_cold();
-    return p;
-}
+void* operator new(std::size_t sz) { return checked_interpose_alloc(sz, 8U); }
+void* operator new[](std::size_t sz) { return checked_interpose_alloc(sz, 8U); }
+void* operator new(std::size_t sz, const std::nothrow_t&) noexcept { return fast_interpose_alloc(sz, 8U); }
+void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept { return fast_interpose_alloc(sz, 8U); }
+void* operator new(std::size_t sz, std::align_val_t al) { return checked_interpose_alloc(sz, static_cast<std::size_t>(al)); }
+void* operator new[](std::size_t sz, std::align_val_t al) { return checked_interpose_alloc(sz, static_cast<std::size_t>(al)); }
+void* operator new(std::size_t sz, std::align_val_t al, const std::nothrow_t&) noexcept { return fast_interpose_alloc(sz, static_cast<std::size_t>(al)); }
+void* operator new[](std::size_t sz, std::align_val_t al, const std::nothrow_t&) noexcept { return fast_interpose_alloc(sz, static_cast<std::size_t>(al)); }
 
-void* operator new[](std::size_t sz) {
-    void* p = fast_interpose_alloc(sz, 8U);
-    if (DCT8_UNLIKELY(!p)) throw_bad_alloc_cold();
-    return p;
-}
-
-void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
-    return fast_interpose_alloc(sz, 8U);
-}
-
-void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
-    return fast_interpose_alloc(sz, 8U);
-}
-
-void* operator new(std::size_t sz, std::align_val_t al) {
-    void* p = fast_interpose_alloc(sz, static_cast<std::size_t>(al));
-    if (DCT8_UNLIKELY(!p)) throw_bad_alloc_cold();
-    return p;
-}
-
-void* operator new[](std::size_t sz, std::align_val_t al) {
-    void* p = fast_interpose_alloc(sz, static_cast<std::size_t>(al));
-    if (DCT8_UNLIKELY(!p)) throw_bad_alloc_cold();
-    return p;
-}
-
-void* operator new(std::size_t sz, std::align_val_t al, const std::nothrow_t&) noexcept {
-    return fast_interpose_alloc(sz, static_cast<std::size_t>(al));
-}
-
-void* operator new[](std::size_t sz, std::align_val_t al, const std::nothrow_t&) noexcept {
-    return fast_interpose_alloc(sz, static_cast<std::size_t>(al));
-}
-
-void operator delete(void* p) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete[](void* p) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete(void* p, std::size_t) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete[](void* p, std::size_t) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete(void* p, std::align_val_t) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete[](void* p, std::align_val_t) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete(void* p, const std::nothrow_t&) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete[](void* p, const std::nothrow_t&) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept {
-    fast_interpose_free(p);
-}
-
-void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept {
-    fast_interpose_free(p);
-}
+void operator delete(void* p) noexcept { fast_interpose_free(p); }
+void operator delete[](void* p) noexcept { fast_interpose_free(p); }
+void operator delete(void* p, std::size_t) noexcept { fast_interpose_free(p); }
+void operator delete[](void* p, std::size_t) noexcept { fast_interpose_free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { fast_interpose_free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { fast_interpose_free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { fast_interpose_free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { fast_interpose_free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { fast_interpose_free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { fast_interpose_free(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { fast_interpose_free(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { fast_interpose_free(p); }

@@ -191,32 +191,15 @@ struct GlobalChunkPool {
         ChunkHeader* ch     = &cl->header;
         ch->magic           = kChunkMagic;
         ch->kind            = kChunkNormal;
-        ch->pages_discarded = 0;
-        ch->in_warm_cache   = 0;
-        ch->in_discard_list = 0;
-        ch->owner_heap_id   = 0;
         ch->span_chunks     = 1;
         ch->mmap_bytes      = kChunkSize;
         ch->free_lo         = (~0ULL << kHeaderBlocks); // blocks 5..63 free
         ch->free_hi         = ~0ULL;                    // blocks 64..127 free
-        ch->alloc_count     = 0;
         for (std::size_t b = kHeaderBlocks; b < kBlocksPerChunk; ++b) {
-            BlockMeta& m       = cl->metas[b];
-            m.block_addr       = chunk_addr + (b << kBlockShift);
-            m.span_bytes       = 0;
-            m.owner_heap_id.store(0, std::memory_order_relaxed);
-            m.recip24          = 0;
-            m.block_kind.store(kBlockFree, std::memory_order_relaxed);
-            m.capacity         = 0;
-            m.wp_state         = kWpNursery;
-            m.touched_epoch    = 0;
-            m.in_mark_queue    = 0;
-            m.needs_lazy_sweep    = 0;
-            m.mark_clean          = 1;
-            m.alloc_bits_deferred = 0;
-            m.used_alloc_words    = 0;
-            m.needs_finalize.store(0, std::memory_order_relaxed);
-            m.manual_state.store(0, std::memory_order_relaxed);
+            BlockMeta& m = cl->metas[b];
+            m.block_addr = chunk_addr + (b << kBlockShift);
+            m.mark_clean = 1;
+            m.ext_slot   = EXT_BIN_NONE;
         }
         // Publish ChunkRadix entry BEFORE marking chunk_bitmap bit visible!
         if (!radix_set_range(chunk_addr, 1U, ch)) {
@@ -233,23 +216,20 @@ struct GlobalChunkPool {
         return ((ch->free_hi >> (b - 64U)) & 1ULL) != 0;
     }
 
-    static void clear_free_range(ChunkHeader* ch, std::size_t start, std::size_t count) noexcept {
+    template <bool Set>
+    static void update_free_range(ChunkHeader* ch, std::size_t start, std::size_t count) noexcept {
         for (std::size_t k = 0; k < count; ++k) {
             const std::size_t b = start + k;
-            if (b < 64) ch->free_lo &= ~(1ULL << b);
-            else ch->free_hi &= ~(1ULL << (b - 64U));
+            std::uint64_t&    w = (b < 64) ? ch->free_lo : ch->free_hi;
+            const std::uint64_t m = 1ULL << (b & 63U);
+            if constexpr (Set) w |= m; else w &= ~m;
         }
-        ch->alloc_count += static_cast<std::uint32_t>(count);
+        ch->alloc_count = Set ? (ch->alloc_count - static_cast<std::uint32_t>(count))
+                              : (ch->alloc_count + static_cast<std::uint32_t>(count));
     }
 
-    static void set_free_range(ChunkHeader* ch, std::size_t start, std::size_t count) noexcept {
-        for (std::size_t k = 0; k < count; ++k) {
-            const std::size_t b = start + k;
-            if (b < 64) ch->free_lo |= (1ULL << b);
-            else ch->free_hi |= (1ULL << (b - 64U));
-        }
-        ch->alloc_count -= static_cast<std::uint32_t>(count);
-    }
+    static void clear_free_range(ChunkHeader* ch, std::size_t s, std::size_t c) noexcept { update_free_range<false>(ch, s, c); }
+    static void set_free_range(ChunkHeader* ch, std::size_t s, std::size_t c) noexcept { update_free_range<true>(ch, s, c); }
 
     static int find_free_run(const ChunkHeader* ch, std::size_t count) noexcept {
         if (count == 0 || count > kDataBlocksPerChunk) return -1;
@@ -272,13 +252,10 @@ struct GlobalChunkPool {
         return -1;
     }
 
-    static void remove_from_vec(InternalVec<ChunkHeader*>& v, ChunkHeader* ch) noexcept {
+    template <typename T>
+    static void remove_from_vec(InternalVec<T>& v, T val) noexcept {
         for (std::size_t i = 0; i < v.size(); ++i) {
-            if (v[i] == ch) {
-                v[i] = v.back();
-                v.pop_back();
-                return;
-            }
+            if (v[i] == val) { v[i] = v.back(); v.pop_back(); return; }
         }
     }
 };
@@ -321,6 +298,7 @@ void reset_block_meta_free(BlockMeta& m) noexcept {
         for (std::size_t i = 0; i < uw; ++i) m.alloc_bits[i] = 0ULL;
     }
     m.used_alloc_words = 0;
+    m.ext_slot         = EXT_BIN_NONE;
     m.needs_finalize.store(0, std::memory_order_relaxed);
     m.manual_state.store(0, std::memory_order_relaxed);
 }
@@ -347,25 +325,6 @@ void atfork_child() noexcept {
         heap_atfork_child(gp.live_heaps[i - 1U]);
     }
     gp.heaps_mtx.unlock();
-}
-
-BlockMeta* resolve_from_chunk_header(std::uintptr_t addr, ChunkHeader* ch) noexcept {
-    if (!ch || ch->magic != kChunkMagic) return nullptr;
-    if (ch->kind == kChunkLargeSpan) {
-        auto*      head_cl = chunk_layout_from_addr(reinterpret_cast<std::uintptr_t>(ch));
-        BlockMeta* m       = &head_cl->metas[kHeaderBlocks];
-        return ((addr - m->block_addr) < m->span_bytes) ? m : nullptr;
-    }
-    if (ch->kind != kChunkNormal) return nullptr;
-    const std::size_t bi = block_idx_from_addr(addr);
-    if (DCT8_UNLIKELY(bi < kHeaderBlocks)) return nullptr;
-    auto*      cl = chunk_layout_from_addr(addr);
-    BlockMeta* m  = &cl->metas[bi];
-    if (m->block_kind.load(std::memory_order_acquire) == kBlockSpanFollower && m->span_blocks > 0
-        && bi >= kHeaderBlocks + m->span_blocks) {
-        m = &cl->metas[bi - m->span_blocks];
-    }
-    return m;
 }
 
 // Formal Bug #4: safely resolve a cross-thread candidate pointer to its owning BlockMeta
@@ -413,14 +372,11 @@ DCT8_INLINE BlockMeta* resolve_managed_block_guarded(std::uintptr_t        addr,
 ChunkHeader* acquire_empty_chunk_locked(GlobalChunkPool& gp) noexcept {
     ChunkHeader* chosen = nullptr;
     if (!gp.warm_empty_chunks.empty()) {
-        chosen                = gp.warm_empty_chunks.back();
+        chosen = gp.warm_empty_chunks.back();
         gp.warm_empty_chunks.pop_back();
-        chosen->in_warm_cache = 0;
     } else if (!gp.discarded_empty_chunks.empty()) {
-        chosen                  = gp.discarded_empty_chunks.back();
+        chosen = gp.discarded_empty_chunks.back();
         gp.discarded_empty_chunks.pop_back();
-        chosen->in_discard_list = 0;
-        chosen->pages_discarded = 0;
     } else {
         chosen = gp.reserve_fresh_normal_chunk_locked();
     }
@@ -429,19 +385,7 @@ ChunkHeader* acquire_empty_chunk_locked(GlobalChunkPool& gp) noexcept {
 }
 
 void init_claimed_stride_block(BlockMeta* m, std::uint32_t heap_id) noexcept {
-    m->span_blocks      = 1;
-    m->span_bytes       = 0;
-    m->wp_state         = kWpNursery;
-    m->touched_epoch    = 0;
-    m->in_mark_queue    = 0;
-    m->needs_lazy_sweep = 0;
-    m->in_heap_list     = 0;
-    m->next_block       = nullptr;
-    m->next_gen         = nullptr;
-    m->next_recycle     = nullptr;
-    m->manual_ledger    = nullptr;
-    m->needs_finalize.store(0, std::memory_order_relaxed);
-    m->manual_state.store(0, std::memory_order_relaxed);
+    m->span_blocks = 1;
     m->block_kind.store(kBlockStride, std::memory_order_release);
     m->owner_heap_id.store(heap_id, std::memory_order_release);
 }
@@ -455,15 +399,10 @@ void return_chunk_blocks_locked(GlobalChunkPool&               gp,
     GlobalChunkPool::set_free_range(ch, beg, count_blocks);
     if (ch->alloc_count == 0) {
         if (!was_full) GlobalChunkPool::remove_from_vec(gp.partial_chunks, ch);
-        ch->in_warm_cache = 1;
         gp.warm_empty_chunks.push_back(ch);
         if (gp.warm_empty_chunks.size() > WARM_EMPTY_CHUNKS_HIGH) {
             const std::size_t excess = gp.warm_empty_chunks.size() - WARM_EMPTY_CHUNKS_LOW;
-            for (std::size_t k = 0; k < excess; ++k) {
-                ChunkHeader* old_ch   = gp.warm_empty_chunks[k];
-                old_ch->in_warm_cache = 0;
-                to_discard.push_back(old_ch);
-            }
+            for (std::size_t k = 0; k < excess; ++k) to_discard.push_back(gp.warm_empty_chunks[k]);
             for (std::size_t k = 0; k < WARM_EMPTY_CHUNKS_LOW; ++k) {
                 gp.warm_empty_chunks[k] = gp.warm_empty_chunks[k + excess];
             }
@@ -479,8 +418,6 @@ void discard_empty_chunks_unlocked(GlobalChunkPool& gp, SmallInternalVec<ChunkHe
     for (ChunkHeader* ch : to_discard) {
         const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ch) & ~kChunkMask;
         os_vm_discard_pages(reinterpret_cast<void*>(base + kChunkHeaderBytes), kMaxSpanBytes);
-        ch->pages_discarded = 1;
-        ch->in_discard_list = 1;
     }
     std::lock_guard<std::mutex> lk(gp.pool_mtx);
     for (ChunkHeader* ch : to_discard) gp.discarded_empty_chunks.push_back(ch);
@@ -662,11 +599,11 @@ void pool_free_blocks(BlockMeta* head, std::size_t count_blocks, bool clear_card
     discard_empty_chunks_unlocked(gp, to_discard);
 }
 
-BlockMeta* pool_alloc_large_span(std::uint32_t   heap_id,
-                                 std::size_t     payload_bytes,
-                                 std::size_t     align,
-                                 const TypeDesc* td,
-                                 ManualLedger*   manual_ledger) noexcept {
+BlockMeta* pool_alloc_large_span(std::uint32_t      heap_id,
+                                 std::size_t        payload_bytes,
+                                 std::size_t        align,
+                                 const BlockLayout& lay,
+                                 ManualLedger*      manual_ledger) noexcept {
     // Enforce align <= 32 KiB (kBlockSize): kChunkHeaderBytes (160 KiB) is 32 KiB-aligned, so
     // payload_off == kChunkHeaderBytes < 4 MiB always holds and card marks never hit user payload!
     if (align > kBlockSize || (align != 0U && (align & (align - 1U)) != 0U)) return nullptr;
@@ -683,52 +620,29 @@ BlockMeta* pool_alloc_large_span(std::uint32_t   heap_id,
     ChunkHeader*         ch   = &cl->header;
     ch->magic                 = kChunkMagic;
     ch->kind                  = kChunkLargeSpan;
-    ch->pages_discarded       = 0;
     ch->owner_heap_id         = heap_id;
     ch->span_chunks           = static_cast<std::uint32_t>(span_chunks);
     ch->mmap_bytes            = total_bytes;
 
-    // Unified BlockMeta at metas[5] (recip24 == 0, 64-bit span_bytes) — fully initialized BEFORE publish!
-    BlockMeta& m       = cl->metas[kHeaderBlocks];
-    m.block_addr       = base + payload_off;
-    m.span_bytes       = payload_bytes;
-    m.recip24          = 0;
-    m.capacity         = 1;
-    m.bitmap_words     = 1;
-    m.alloc_bits[0]    = 1ULL;
-    m.mark_bits[0]     = 0ULL;
-    m.pending_slots[0] = 0ULL;
-    m.span_blocks      = 0;
-    m.wp_state         = kWpNursery;
-    m.touched_epoch    = 0;
-    m.in_mark_queue    = 0;
-    m.needs_lazy_sweep    = 0;
-    m.mark_clean          = 0;
-    m.alloc_bits_deferred = 0;
-    m.used_alloc_words    = 0;
-    m.survive_age         = 0;
-    m.is_recycled         = 0;
-    m.in_heap_list        = 0;
-    m.next_block       = nullptr;
-    m.next_gen         = nullptr;
-    m.next_recycle     = nullptr;
-    m.manual_ledger    = manual_ledger;
-    if (td != nullptr) {
-        m.type_id       = td->type_id;
-        m.reclaim_mode  = td->reclaim_mode;
-        m.scan_kind     = td->scan_kind;
-        m.is_noscan     = td->is_noscan;
-        m.slot_ptr_mask = td->bitmap64;
-        m.scan_aux      = td->scan_aux;
-        m.trace_fn      = td->trace_fn;
-        m.finalize_fn   = td->finalize_fn;
-        m.needs_finalize.store(
-            (td->reclaim_mode == DCT8_RECLAIM_TRACED && td->finalize_fn != nullptr) ? 1U : 0U,
-            std::memory_order_relaxed);
-    } else {
-        m.needs_finalize.store(0, std::memory_order_relaxed);
-    }
-    m.manual_state.store(0, std::memory_order_relaxed);
+    // Unified BlockMeta at metas[5] (OS anonymous pages are already zero-filled).
+    BlockMeta& m    = cl->metas[kHeaderBlocks];
+    m.block_addr    = base + payload_off;
+    m.span_bytes    = payload_bytes;
+    m.capacity      = 1;
+    m.bitmap_words  = 1;
+    m.alloc_bits[0] = 1ULL;
+    m.ext_slot      = EXT_BIN_NONE;
+    m.manual_ledger = manual_ledger;
+    m.type_id       = lay.type_id;
+    m.reclaim_mode  = lay.reclaim_mode;
+    m.scan_kind     = lay.scan_kind;
+    m.is_noscan     = lay.is_noscan;
+    m.slot_ptr_mask = lay.ptr_mask;
+    m.scan_aux      = lay.scan_aux;
+    m.trace_fn      = lay.trace_fn;
+    m.finalize_fn   = lay.finalize_fn;
+    m.needs_finalize.store((lay.reclaim_mode == DCT8_RECLAIM_TRACED && lay.finalize_fn != nullptr) ? 1U : 0U,
+                           std::memory_order_relaxed);
     m.block_kind.store(kBlockLargeSpan, std::memory_order_relaxed);
     m.owner_heap_id.store(heap_id, std::memory_order_relaxed);
 
@@ -786,13 +700,7 @@ void pool_register_heap(dct8_heap* heap) noexcept {
 void pool_unregister_heap(dct8_heap* heap) noexcept {
     GlobalChunkPool&            gp = global_pool();
     std::lock_guard<std::mutex> lk(gp.heaps_mtx);
-    for (std::size_t i = 0; i < gp.live_heaps.size(); ++i) {
-        if (gp.live_heaps[i] == heap) {
-            gp.live_heaps[i] = gp.live_heaps.back();
-            gp.live_heaps.pop_back();
-            return;
-        }
-    }
+    GlobalChunkPool::remove_from_vec(gp.live_heaps, heap);
 }
 
 // ----------------------------------------------------------------------------
@@ -845,7 +753,7 @@ std::uint64_t read_orphaned_manual_bytes() noexcept {
     return total;
 }
 
-void retire_manual_block(BlockMeta* m, std::uint32_t alloc_count, bool orphaned) noexcept {
+void retire_manual_block(BlockMeta* m, std::uint32_t alloc_count) noexcept {
     if (!m || m->reclaim_mode != DCT8_RECLAIM_MANUAL) return;
     ManualLedger* ledger = m->manual_ledger;
     if (ledger && alloc_count > 0) {
@@ -858,7 +766,6 @@ void retire_manual_block(BlockMeta* m, std::uint32_t alloc_count, bool orphaned)
     for (;;) {
         if ((cur & kManualRetired) != 0) return; // Already retired (e.g. by fork child)
         std::uint64_t next = cur | (static_cast<std::uint64_t>(alloc_count) << kManualAllocShift) | kManualRetired;
-        if (orphaned) next |= kManualOrphaned;
         const std::uint32_t freed       = static_cast<std::uint32_t>(cur & kManualFreedMask);
         const bool          reclaim_now = (freed >= alloc_count);
         if (reclaim_now) next |= kManualReclaimed;
@@ -885,27 +792,27 @@ DCT8_NOINLINE static void manual_free_reclaim_block(BlockMeta* m, std::uint8_t b
     }
 }
 
-DCT8_NOINLINE static void manual_free_span_or_follower(std::uintptr_t addr,
-                                                       ChunkLayout*   cl,
-                                                       std::size_t    bi,
-                                                       BlockMeta*     m,
-                                                       std::uint8_t   bk) noexcept {
-    if (bk == kBlockSpanFollower && m->span_blocks > 0 && bi >= kHeaderBlocks + m->span_blocks) {
-        m  = &cl->metas[bi - m->span_blocks];
-        bk = m->block_kind.load(std::memory_order_acquire);
-    }
-    if (bk != kBlockSpanHead || m->reclaim_mode != DCT8_RECLAIM_MANUAL) return;
-    if ((addr - m->block_addr) >= m->span_bytes) return;
+DCT8_INLINE void manual_free_decrement(BlockMeta* m, std::uint8_t bk, std::size_t obj_bytes) noexcept {
     ManualLedger* ledger = m->manual_ledger;
-    if (ledger) {
-        ledger->live_bytes.fetch_sub(static_cast<std::int64_t>(m->span_bytes), std::memory_order_relaxed);
+    if (DCT8_LIKELY(ledger != nullptr)) {
+        ledger->live_bytes.fetch_sub(static_cast<std::int64_t>(obj_bytes), std::memory_order_relaxed);
     }
     const std::uint64_t cur = m->manual_state.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-    if ((cur & kManualRetired) != 0ULL) {
+    if (DCT8_UNLIKELY((cur & kManualRetired) != 0ULL)) {
         const std::uint32_t freed = static_cast<std::uint32_t>(cur & kManualFreedMask);
         const std::uint32_t alloc = static_cast<std::uint32_t>((cur >> kManualAllocShift) & 0xFFFFU);
         if (freed >= alloc) manual_free_reclaim_block(m, bk, ledger);
     }
+}
+
+DCT8_NOINLINE static void manual_free_span_or_follower(std::uintptr_t addr, ChunkLayout* cl, std::size_t bi,
+                                                       BlockMeta* m, std::uint8_t bk) noexcept {
+    if (bk == kBlockSpanFollower && m->span_blocks > 0 && bi >= kHeaderBlocks + m->span_blocks) {
+        m  = &cl->metas[bi - m->span_blocks];
+        bk = m->block_kind.load(std::memory_order_acquire);
+    }
+    if (bk != kBlockSpanHead || m->reclaim_mode != DCT8_RECLAIM_MANUAL || (addr - m->block_addr) >= m->span_bytes) return;
+    manual_free_decrement(m, bk, m->span_bytes);
 }
 
 DCT8_NOINLINE static void manual_free_slow(void* ptr) noexcept {
@@ -914,32 +821,18 @@ DCT8_NOINLINE static void manual_free_slow(void* ptr) noexcept {
     std::uint8_t         bk = kBlockFree;
     BlockMeta*           m  = resolve_managed_block_guarded(addr, guard, bk);
     if (!m || bk == kBlockFree || m->reclaim_mode != DCT8_RECLAIM_MANUAL) return;
+    if (m->recip24 == 0U && (addr - m->block_addr) >= m->span_bytes) return;
 
     if (bk == kBlockLargeSpan) {
-        if ((addr - m->block_addr) >= m->span_bytes) return;
-        const std::uint64_t prev = m->manual_state.fetch_or(kManualReclaimed, std::memory_order_acq_rel);
-        if ((prev & kManualReclaimed) != 0ULL) return;
+        if ((m->manual_state.fetch_or(kManualReclaimed, std::memory_order_acq_rel) & kManualReclaimed) != 0ULL) return;
         ManualLedger* ledger = m->manual_ledger;
-        if (ledger) {
-            ledger->live_bytes.fetch_sub(static_cast<std::int64_t>(m->span_bytes), std::memory_order_relaxed);
-        }
+        if (ledger) ledger->live_bytes.fetch_sub(static_cast<std::int64_t>(m->span_bytes), std::memory_order_relaxed);
         guard.release();
         pool_free_large_span(m);
         release_manual_ledger(ledger);
         return;
     }
-    if (m->recip24 == 0U && (addr - m->block_addr) >= m->span_bytes) return;
-    ManualLedger*     ledger    = m->manual_ledger;
-    const std::size_t obj_bytes = (m->recip24 == 0U) ? m->span_bytes : m->byte_stride;
-    if (ledger) {
-        ledger->live_bytes.fetch_sub(static_cast<std::int64_t>(obj_bytes), std::memory_order_relaxed);
-    }
-    const std::uint64_t cur = m->manual_state.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-    if ((cur & kManualRetired) != 0ULL) {
-        const std::uint32_t freed = static_cast<std::uint32_t>(cur & kManualFreedMask);
-        const std::uint32_t alloc = static_cast<std::uint32_t>((cur >> kManualAllocShift) & 0xFFFFU);
-        if (freed >= alloc) manual_free_reclaim_block(m, bk, ledger);
-    }
+    manual_free_decrement(m, bk, (m->recip24 == 0U) ? m->span_bytes : m->byte_stride);
 }
 
 } // namespace dct8::detail
@@ -993,20 +886,7 @@ void dct8_manual_free(void* ptr) {
         return;
     }
     if (DCT8_UNLIKELY(m->reclaim_mode != DCT8_RECLAIM_MANUAL)) return;
-
-    dct8::detail::ManualLedger* ledger = m->manual_ledger;
-    if (DCT8_LIKELY(ledger != nullptr)) {
-        ledger->live_bytes.fetch_sub(static_cast<std::int64_t>(m->byte_stride), std::memory_order_relaxed);
-    }
-
-    const std::uint64_t cur = m->manual_state.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-    if (DCT8_UNLIKELY((cur & dct8::detail::kManualRetired) != 0ULL)) {
-        const std::uint32_t freed = static_cast<std::uint32_t>(cur & dct8::detail::kManualFreedMask);
-        const std::uint32_t alloc = static_cast<std::uint32_t>((cur >> dct8::detail::kManualAllocShift) & 0xFFFFU);
-        if (freed >= alloc) {
-            dct8::detail::manual_free_reclaim_block(m, bk, ledger);
-        }
-    }
+    dct8::detail::manual_free_decrement(m, bk, m->byte_stride);
 }
 
 void dct8_mark_block_finalizable(const void* ptr) {
