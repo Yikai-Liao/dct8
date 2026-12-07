@@ -369,7 +369,18 @@ template <typename T> class allocator; // Explicitly bound to `scope&`
 - **Phase 1 (link-only):** Linking `dct8::interpose` (`libdct8_interpose.a`, compiled from `cpp/src/interpose.cpp`) enables scoped global `::operator new`/`::operator delete` routing inside `dct8::scope` with zero overhead on threads outside any scope, requiring no separate public header.
 - **Phase 3 (production UAF audit):** Extends `dct8::interpose` with `<dct8/interpose.hpp>` providing `process_shield` and `freed_bits`-backed temporal memory safety auditing for C/C++ applications.
 
-## 8. Key Audit Resolutions
+## 8. Pause-Time Profile and the `~6–8 MiB` Sharding Crossover
+
+DCT8 is a **non-moving, single-owner, stop-the-local-thread** tracing collector with zero read barriers and zero cross-thread STW coordination. Its pause time is governed directly by how much live pointer graph sits inside a single `dct8::heap`:
+
+| Single-heap live working set | Typical pause & isolation profile | Recommended architecture |
+|---|---|---|
+| **`< ~6–8 MiB`** (L2-scale per-thread, per-request, per-actor, or per-compiler-pass heaps) | `~5–80 µs` local GC pauses, `0.00 ns` unmanaged RT-thread interference, `0 µs` `dct8::lexical_scope` LIFO rewind, zero read barriers | Ideal sweet spot for `dct8::heap` (either `collection_mode::full` or `collection_mode::generational`) and Layer 0 `dct8::lexical_scope` |
+| **`>= 32–64 MiB+`** (large persistent pointer graphs in one heap) | Minor GC (`collection_mode::generational` + `dct8::edge<T>` / card table) stays bounded to dirty 512 B cards + nursery (`~35–200 µs`), **but Major Mark scales linearly `O(Live)`** (milliseconds to tens of milliseconds for 64 MiB+ pointer-chasing graphs; sweep stays lazy / `O(1)` on dead blocks) | **Shard heaps per thread, session, or task** and transfer subgraphs zero-copy via `dct8::parcel<T>` / `scope::adopt`, or place large manually-owned caches in `DCT8_RECLAIM_MANUAL` rather than stuffing a multi-GB global cache into one `dct8::heap` |
+
+Both regimes are tracked continuously in [`bench/catalog.toml`](../../bench/catalog.toml): `gcbench/generational_trees@t4` and `sliding_window/cyclic_lru_dag@t4` expose `max_pause_us` for L2-scale heaps, while `large_live_pause/persistent_graph_64m@serial` exposes `minor_max_pause_us`, `major_max_pause_us`, and `peak_rss_bytes` on a resident 64 MiB live pointer graph.
+
+## 9. Key Audit Resolutions
 
 Two rounds of red-team/deep-module audits plus user architectural review locked the following structural invariants into DCT8 1.0:
 
@@ -381,7 +392,7 @@ Two rounds of red-team/deep-module audits plus user architectural review locked 
 | Cross-heap UB via ambient TLS `dct8::current_scope()` in `dct8::allocator<T>` | Deleted `dct8::current_scope()`; bound `allocator(scope&)` explicitly to `dct8_heap_t*`, compared `heap_` in `operator==`, and trapped wrong-heap calls via `std::abort()`. |
 | Process-shared VM heap deadlock when one thread blocks in foreign code (e.g., `time.sleep`) while another thread triggers STW GC, plus cross-thread `hot_bin` drift | Enabled per-thread `dct8_heap_t` over on-demand 4 MiB chunks with deterministic `dct8_register_type` bin indices and lock-free orphaned `MANUAL` block reclamation. |
 
-## 9. Retained-Copy Drift Registry
+## 10. Retained-Copy Drift Registry
 
 Every layout or constant duplicated across translation units or repositories is tracked here so drift fails deterministically at compile or test time.
 

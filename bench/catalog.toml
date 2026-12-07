@@ -64,6 +64,12 @@ reference = "mimalloc"
 unit = "items"
 primary_display = "latency"
 
+[[operations.aux_metrics]]
+id = "max_pause_us"
+label = "Max GC Pause"
+unit = "us"
+lower_is_better = true
+
 [[operations]]
 id = "write_barrier"
 label = "Old-to-Young Write-Watch Barrier"
@@ -77,6 +83,12 @@ label = "Cyclic LRU Window & Multi-Parent DAG"
 reference = "mimalloc"
 unit = "calls"
 primary_display = "latency"
+
+[[operations.aux_metrics]]
+id = "max_pause_us"
+label = "Max GC Pause"
+unit = "us"
+lower_is_better = true
 
 [[operations]]
 id = "hetero_noscan"
@@ -136,6 +148,31 @@ primary_display = "latency"
 id = "rss_delta_bytes"
 label = "Post-Sweep RSS Delta"
 unit = "bytes"
+lower_is_better = true
+
+[[operations.aux_metrics]]
+id = "peak_rss_bytes"
+label = "Peak Live RSS"
+unit = "bytes"
+lower_is_better = true
+
+[[operations]]
+id = "large_live_pause"
+label = "Large Live Graph Pause Profile (64 MiB)"
+reference = "mimalloc"
+unit = "calls"
+primary_display = "latency"
+
+[[operations.aux_metrics]]
+id = "minor_max_pause_us"
+label = "Minor GC Max Pause"
+unit = "us"
+lower_is_better = true
+
+[[operations.aux_metrics]]
+id = "major_max_pause_us"
+label = "Major GC Max Pause"
+unit = "us"
 lower_is_better = true
 
 [[operations.aux_metrics]]
