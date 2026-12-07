@@ -35,11 +35,7 @@ DCT8_INLINE void* fast_interpose_alloc(std::size_t sz, std::size_t align) noexce
         }
         return interpose_alloc_slow(sz, align);
     }
-    if (align > alignof(std::max_align_t)) {
-        void* p = nullptr;
-        return (::posix_memalign(&p, align, sz < 8U ? 8U : sz) == 0) ? p : nullptr;
-    }
-    return std::malloc(sz == 0 ? 1U : sz);
+    return aligned_malloc_raw(sz, align);
 }
 
 DCT8_INLINE void* checked_interpose_alloc(std::size_t sz, std::size_t align) {

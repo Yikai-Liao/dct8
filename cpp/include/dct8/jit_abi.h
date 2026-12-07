@@ -6,9 +6,9 @@
  * Caller contract: each dct8_heap_t is single-owner (Send + !Sync — attach from at most one thread
  *   at a time; concurrent second-thread attach traps via abort); register types deterministically
  *   before alloc; emit card marks for CARD_TABLE traced writes; transfer traced graphs across
- *   threads via dct8_parcel_{begin,seal,drop,adopt}; free MANUAL objects via dct8_manual_free.
+ *   threads via dct8_parcel_{begin,seal,drop,adopt}; free MANUAL objects via dct8_manual_free(_n).
  * Failure semantics: alloc returns NULL on OOM; invalid type configs return `DCT8_INVALID_TYPE` (0);
- *   `dct8_manual_free`/`dct8_mark_block_finalizable` safely no-op outside DCT8-managed chunks. */
+ *   `dct8_manual_free`/`dct8_manual_free_n`/`dct8_mark_block_finalizable` safely no-op outside DCT8 chunks. */
 #pragma once
 
 #include <stddef.h>
@@ -163,7 +163,33 @@ uint32_t         dct8_add_root_walker(dct8_heap_t* heap, dct8_root_walker_fn fn,
 void             dct8_remove_root_walker(dct8_heap_t* heap, uint32_t walker_id);
 
 /* Manual Reclamation, Finalizer Latch, Pool Membership & Slow Slot Barrier */
+/**
+ * Free one `DCT8_RECLAIM_MANUAL` object (0-atomic on owner thread, 1-atomic cross-thread).
+ *
+ * Parameters
+ * ----------
+ * ptr : void*
+ *     Object pointer (or NULL / non-DCT8 pointer, which safely no-ops).
+ *
+ * Notes
+ * -----
+ * Release builds require at-most-once freeing per stride object (single-object Tier-3 and
+ * >4 MiB spans are always double-free-idempotent). Debug builds and `DCT8_AUDIT_DOUBLE_FREE`
+ * enforce per-slot double-free idempotency across all MANUAL blocks.
+ */
 void             dct8_manual_free(void* ptr);
+
+/**
+ * Batch-free an array of `DCT8_RECLAIM_MANUAL` pointers with per-block run coalescing.
+ *
+ * Parameters
+ * ----------
+ * ptrs : void* const*
+ *     Array of pointers; NULL and non-DCT8 entries are skipped automatically.
+ * count : size_t
+ *     Number of entries in `ptrs`.
+ */
+void             dct8_manual_free_n(void* const* ptrs, size_t count);
 void             dct8_mark_block_finalizable(const void* ptr);
 void             dct8_write_barrier_slot_slow(const void* slot_addr);
 uint8_t          dct8_in_managed_pool(const void* ptr);      /* Process-global O(1) chunk_bitmap (+ ChunkRadix LA57) */

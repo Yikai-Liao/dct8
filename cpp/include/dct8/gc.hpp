@@ -144,19 +144,14 @@ inline constexpr std::uint64_t ext_trivial_tag(std::uint32_t code,
            | (static_cast<std::uint64_t>(code) << 1U);
 }
 
-inline std::uint64_t ext_bin_tag_for_spec(const TypeSpec* spec,
-                                          std::uint16_t   bstride,
-                                          int             med_idx) noexcept {
+inline std::uint64_t ext_bin_tag_for_spec(const TypeSpec* spec, std::uint16_t bstride, int med_idx) noexcept {
     if (spec->finalize_fn == nullptr && spec->trace_fn == nullptr) {
-        if (med_idx < 0 && bstride <= 256U) {
-            if (spec->scan_kind == DCT8_SCAN_POINTER_FREE || spec->scan_kind == DCT8_SCAN_CONSERVATIVE) {
-                return ext_trivial_tag(static_cast<std::uint32_t>(bstride >> 3), spec->scan_kind, 0ULL);
-            }
-            if (spec->scan_kind == DCT8_SCAN_BITMAP64) {
-                return ext_trivial_tag(static_cast<std::uint32_t>(bstride >> 3), DCT8_SCAN_BITMAP64, spec->ptr_mask);
-            }
-        } else if (med_idx >= 0
-                   && (spec->scan_kind == DCT8_SCAN_POINTER_FREE || spec->scan_kind == DCT8_SCAN_CONSERVATIVE)) {
+        const bool is_simple = (spec->scan_kind == DCT8_SCAN_POINTER_FREE || spec->scan_kind == DCT8_SCAN_CONSERVATIVE);
+        if (med_idx < 0 && bstride <= 256U && (is_simple || spec->scan_kind == DCT8_SCAN_BITMAP64)) {
+            return ext_trivial_tag(static_cast<std::uint32_t>(bstride >> 3), spec->scan_kind,
+                                   (spec->scan_kind == DCT8_SCAN_BITMAP64) ? spec->ptr_mask : 0ULL);
+        }
+        if (med_idx >= 0 && is_simple) {
             return ext_trivial_tag(64U + static_cast<std::uint32_t>(med_idx), spec->scan_kind, 0ULL);
         }
     }
@@ -327,19 +322,15 @@ consteval bool is_exact_word_aligned_aggregate() {
     if constexpr (!std::is_aggregate_v<T> || std::is_union_v<T> || !std::is_standard_layout_v<T>
                   || alignof(T) != sizeof(void*) || sizeof(T) > 512U || (sizeof(T) % sizeof(void*)) != 0U) {
         return false;
+    } else if constexpr (constexpr std::size_t N = detect_exact_arity<T>(); N < 1 || N > 32) {
+        return false;
     } else {
-        constexpr std::size_t N = detect_exact_arity<T>();
-        if constexpr (N < 1 || N > 32) {
-            return false;
-        } else {
-            return decltype([](T* p) {
-                return visit_aggregate_n<N>(*p, [](auto&... fs) {
-                    constexpr bool        ALL_OK = (field_supports_consteval_mask<decltype(fs)>() && ...);
-                    constexpr std::size_t SUM_SZ = (sizeof(std::remove_cvref_t<decltype(fs)>) + ...);
-                    return std::bool_constant<ALL_OK && (SUM_SZ == sizeof(T))>{};
-                });
-            }(nullptr))::value;
-        }
+        return decltype([](T* p) {
+            return visit_aggregate_n<N>(*p, [](auto&... fs) {
+                return std::bool_constant<(field_supports_consteval_mask<decltype(fs)>() && ...)
+                                          && ((sizeof(std::remove_cvref_t<decltype(fs)>) + ...) == sizeof(T))>{};
+            });
+        }(nullptr))::value;
     }
 }
 
@@ -534,7 +525,6 @@ public:
     using element_type = T;
     constexpr edge() noexcept = default;
     constexpr explicit edge(std::nullptr_t) noexcept : ptr_(nullptr) {}
-    constexpr explicit edge(gc<T> p) noexcept : ptr_(p.get()) {}
     constexpr explicit edge(T* raw) noexcept : ptr_(raw) {}
     template <typename U> requires std::is_convertible_v<U*, T*>
     constexpr explicit edge(gc<U> other) noexcept : ptr_(other.get()) {}

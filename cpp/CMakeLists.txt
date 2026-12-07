@@ -169,6 +169,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/dct8/jit_abi.h")
         set_target_properties(test_dct8 PROPERTIES CXX_EXTENSIONS OFF)
         target_link_libraries(test_dct8 PRIVATE dct8::dct8)
         target_compile_options(test_dct8 PRIVATE -O3 -UNDEBUG)
+        target_compile_definitions(test_dct8 PRIVATE $<$<CONFIG:Debug>:DCT8_LIB_HAS_MANUAL_AUDIT_DF=1>)
         dct8_apply_warnings(test_dct8)
         add_test(NAME test_dct8 COMMAND test_dct8)
 
