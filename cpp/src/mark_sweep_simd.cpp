@@ -394,17 +394,22 @@ void ScanStrideWavefrontImpl(const MarkContext& ctx, BlockMeta* m) {
         for (std::uint64_t pm = pmask_tmpl; pm != 0ULL; pm &= (pm - 1ULL)) {
             ptr_offs[n_ptrs++] = static_cast<std::uint8_t>(std::countr_zero(pm));
         }
-        auto scan_fixed = [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
-            const std::size_t offs[] = {ptr_offs[Is]...};
+        if (n_ptrs == 1) {
+            const std::size_t o0 = ptr_offs[0];
+            while (intra_sp > 0) inspect_word(payload_words[static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride + o0]);
+        } else if (n_ptrs == 2) {
+            const std::size_t o0 = ptr_offs[0], o1 = ptr_offs[1];
             while (intra_sp > 0) {
                 const std::uint64_t* obj_w = payload_words + static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride;
-                (inspect_word(obj_w[offs[Is]]), ...);
+                inspect_word(obj_w[o0]); inspect_word(obj_w[o1]);
             }
-        };
-        if (n_ptrs == 1) scan_fixed(std::make_index_sequence<1>{});
-        else if (n_ptrs == 2) scan_fixed(std::make_index_sequence<2>{});
-        else if (n_ptrs == 3) scan_fixed(std::make_index_sequence<3>{});
-        else {
+        } else if (n_ptrs == 3) {
+            const std::size_t o0 = ptr_offs[0], o1 = ptr_offs[1], o2 = ptr_offs[2];
+            while (intra_sp > 0) {
+                const std::uint64_t* obj_w = payload_words + static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride;
+                inspect_word(obj_w[o0]); inspect_word(obj_w[o1]); inspect_word(obj_w[o2]);
+            }
+        } else {
             while (intra_sp > 0) {
                 const std::uint64_t* obj_w = payload_words + static_cast<std::size_t>(intra_stack[--intra_sp]) * wstride;
                 for (std::size_t k = 0; k < n_ptrs; ++k) inspect_word(obj_w[ptr_offs[k]]);
@@ -496,11 +501,15 @@ bool ScanDirtyMatureBlockImpl(const MarkContext& ctx, BlockMeta* m) {
             const std::size_t slot_off = ((sw << 6) + std::countr_zero(amask)) * bstride;
             const std::size_t c0       = slot_off >> kCardShift;
             const std::size_t c1       = (slot_off + bstride - 1U) >> kCardShift;
-            std::uint8_t any_card = cards[c0];
-            if (HWY_UNLIKELY(c0 != c1)) {
-                for (std::size_t c = c0 + 1U; c <= c1; ++c) any_card |= cards[c];
+            if (HWY_LIKELY(c0 == c1)) {
+                if (cards[c0] == 0U) continue;
+            } else if (HWY_LIKELY(c1 == c0 + 1U)) {
+                if ((cards[c0] | cards[c1]) == 0U) continue;
+            } else {
+                std::uint8_t any_card = 0U;
+                for (std::size_t c = c0; c <= c1; ++c) any_card |= cards[c];
+                if (any_card == 0U) continue;
             }
-            if (any_card == 0U) continue;
             const std::uintptr_t slot_base = m->block_addr + slot_off;
             if (scan_all_words) {
                 const auto* obj_w = reinterpret_cast<const std::uint64_t*>(slot_base);

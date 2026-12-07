@@ -531,11 +531,8 @@ BlockMeta* pool_alloc_large_span(std::uint32_t      heap_id,
     const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(p);
     auto*                cl   = reinterpret_cast<ChunkLayout*>(base);
     ChunkHeader*         ch   = &cl->header;
-    ch->magic                 = kChunkMagic;
-    ch->kind                  = kChunkLargeSpan;
-    ch->owner_heap_id         = heap_id;
-    ch->span_chunks           = static_cast<std::uint32_t>(span_chunks);
-    ch->mmap_bytes            = total_bytes;
+    ch->magic = kChunkMagic; ch->kind = kChunkLargeSpan; ch->owner_heap_id = heap_id;
+    ch->span_chunks = static_cast<std::uint32_t>(span_chunks); ch->mmap_bytes = total_bytes;
 
     // Unified BlockMeta at metas[5] (OS anonymous pages are already zero-filled).
     BlockMeta& m    = cl->metas[kHeaderBlocks];
@@ -579,11 +576,11 @@ void drain_large_span_readers() noexcept {
 
 void pool_free_large_span(BlockMeta* m) noexcept {
     if (!m || m->block_kind.load(std::memory_order_acquire) != kBlockLargeSpan) return;
-    ChunkLayout*         cl          = chunk_layout_from_addr(m->block_addr);
-    ChunkHeader*         ch          = &cl->header;
+    ChunkLayout* cl = chunk_layout_from_addr(m->block_addr);
+    ChunkHeader* ch = &cl->header;
     if (ch->kind != kChunkLargeSpan) return;
-    const std::uintptr_t base        = reinterpret_cast<std::uintptr_t>(cl);
-    const std::size_t    mmap_bytes  = ch->mmap_bytes;
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(cl);
+    const std::size_t    mmap_bytes = ch->mmap_bytes;
     const std::uint32_t  span_chunks = ch->span_chunks;
 
     GlobalChunkPool& gp = global_pool();
@@ -597,15 +594,8 @@ void pool_free_large_span(BlockMeta* m) noexcept {
     g_large_span_state.fetch_sub(1ULL, std::memory_order_seq_cst);
 }
 
-void pool_register_heap(dct8_heap* heap) noexcept {
-    std::lock_guard<std::mutex> lk(global_pool().heaps_mtx);
-    global_pool().live_heaps.push_back(heap);
-}
-
-void pool_unregister_heap(dct8_heap* heap) noexcept {
-    std::lock_guard<std::mutex> lk(global_pool().heaps_mtx);
-    GlobalChunkPool::remove_from_vec(global_pool().live_heaps, heap);
-}
+void pool_register_heap(dct8_heap* heap) noexcept { std::lock_guard<std::mutex> lk(global_pool().heaps_mtx); global_pool().live_heaps.push_back(heap); }
+void pool_unregister_heap(dct8_heap* heap) noexcept { std::lock_guard<std::mutex> lk(global_pool().heaps_mtx); GlobalChunkPool::remove_from_vec(global_pool().live_heaps, heap); }
 
 // ----------------------------------------------------------------------------
 // Refcounted ManualLedger, Lazy Stats, & 0-Atomic Local / 1-Atomic Remote MANUAL
@@ -623,12 +613,10 @@ ManualLedger* alloc_manual_ledger() noexcept {
 void release_manual_ledger(ManualLedger* ledger) noexcept {
     if (!ledger || ledger->active_refs.fetch_sub(1U, std::memory_order_acq_rel) != 1U) return;
     {
-        GlobalChunkPool&            gp = global_pool();
-        std::lock_guard<std::mutex> lk(gp.ledger_mtx);
+        GlobalChunkPool& gp = global_pool(); std::lock_guard<std::mutex> lk(gp.ledger_mtx);
         intrusive_list_remove<ManualLedger, &ManualLedger::all_next, &ManualLedger::all_prev>(gp.all_ledgers_head, ledger);
     }
-    ledger->~ManualLedger();
-    std::free(ledger);
+    ledger->~ManualLedger(); std::free(ledger);
 }
 
 void link_abandoned_manual_span(ManualLedger* ledger, BlockMeta* sp) noexcept {
@@ -646,13 +634,10 @@ std::uint64_t sum_abandoned_manual_bytes(ManualLedger* ledger) noexcept {
     for (BlockMeta* m = ledger->abandoned_head; m != nullptr; m = m->manual_next) {
         const std::uint64_t rs = m->remote_state.load(std::memory_order_acquire);
         if ((rs & MANUAL_RECLAIMED) != 0ULL) continue;
-        if (m->recip24 == 0U) {
-            total += m->span_bytes;
-        } else {
-            const std::uint32_t rf     = static_cast<std::uint32_t>(rs & MANUAL_REMOTE_FREED_MASK);
-            const std::uint32_t needed = static_cast<std::uint32_t>((rs >> MANUAL_NEEDED_SHIFT) & MANUAL_NEEDED_MASK);
-            if (needed > rf) total += static_cast<std::uint64_t>(needed - rf) * m->byte_stride;
-        }
+        if (m->recip24 == 0U) { total += m->span_bytes; continue; }
+        const std::uint32_t rf     = static_cast<std::uint32_t>(rs & MANUAL_REMOTE_FREED_MASK);
+        const std::uint32_t needed = static_cast<std::uint32_t>((rs >> MANUAL_NEEDED_SHIFT) & MANUAL_NEEDED_MASK);
+        if (needed > rf) total += static_cast<std::uint64_t>(needed - rf) * m->byte_stride;
     }
     return total;
 }

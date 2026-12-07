@@ -64,11 +64,8 @@ std::size_t query_l2_bytes() noexcept {
 
 CacheSizing probe_cache_sizing() noexcept {
     const std::size_t l2 = query_l2_bytes();
-    return {
-        l2,
-        align_block_size(std::clamp<std::size_t>(l2 >> 1, std::size_t{512ULL << 10}, std::size_t{2ULL << 20})),
-        align_block_size(std::clamp<std::size_t>(l2 * 2U, std::size_t{16ULL << 20}, std::size_t{64ULL << 20})),
-    };
+    return {l2, align_block_size(std::clamp<std::size_t>(l2 >> 1, 512ULL << 10, 2ULL << 20)),
+            align_block_size(std::clamp<std::size_t>(l2 * 2U, 16ULL << 20, 64ULL << 20))};
 }
 
 } // namespace
@@ -86,10 +83,7 @@ void* os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve
     const std::size_t eff_bytes = align_up(bytes, page);
     const int         flags     = mmap_anon_flags(noreserve);
 
-    if (eff_align <= page) {
-        void* direct = ::mmap(nullptr, eff_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
-        return (direct == MAP_FAILED) ? nullptr : direct;
-    }
+    if (eff_align <= page) return os_vm_reserve(eff_bytes, noreserve);
 
     // Super-page aligned requests (e.g. 4 MiB chunks):
     // - macOS: single zero-munmap mach_vm_map with exact alignment mask.
@@ -143,9 +137,7 @@ void* os_vm_reserve_aligned(std::size_t bytes, std::size_t align, bool noreserve
     if (lead > 0) ::munmap(reinterpret_cast<void*>(raw_addr), lead);
     if (trail > 0) ::munmap(reinterpret_cast<void*>(aligned_addr + eff_bytes), trail);
 #if defined(__linux__)
-    if (aligned_addr >= LINUX_HINT_MIN_ADDR) {
-        g_linux_aligned_hint.store(aligned_addr, std::memory_order_relaxed);
-    }
+    if (aligned_addr >= LINUX_HINT_MIN_ADDR) g_linux_aligned_hint.store(aligned_addr, std::memory_order_relaxed);
 #endif
     return reinterpret_cast<void*>(aligned_addr);
 }
