@@ -62,6 +62,17 @@ jobs:
           cmake --build build --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           ctest --test-dir build --output-on-failure -V
           ./build/dct8_bench_worker
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format, Lint & Test (Rust)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+          cargo test --workspace --no-default-features
+          cargo test --workspace --all-features
 
   ci-ok:
     if: always()

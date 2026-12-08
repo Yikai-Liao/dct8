@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[workspace]
+members = ["rust/dct8"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/Yikai-Liao/dct8"
+authors = ["Yikai Liao <lyk-boya@outlook.com>"]
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

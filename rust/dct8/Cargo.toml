@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "dct8"
+version = "0.1.0"
+description = "Demand-paged virtual-cage lexical arena and dual-bank region substrate"
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["std"]
+std = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+
+[lints]
+workspace = true

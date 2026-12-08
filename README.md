@@ -93,7 +93,7 @@ Each language package is versioned and released independently ([`RELEASING.md`](
 
 | Capability | C++20 (`cpp/`) | Rust (`rust/dct8/`) |
 |---|---|---|
-| 4 GiB virtual-cage `lexical_arena` | Implemented | Planned |
+| 4 GiB virtual-cage `lexical_arena` | Implemented | Implemented (`LexicalCage` + `DualBank`) |
 | Signal-free card-table generational `heap` | Implemented | Planned |
 | Compile-time `NOSCAN` projection & finalizers | Implemented | Planned |
 | Unmanaged real-time thread isolation | Implemented | Planned |

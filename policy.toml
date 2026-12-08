@@ -16,6 +16,10 @@ include = [
   "bench/plans/*.toml",
   ".github/workflows/*.yml",
   "CMakeLists.txt",
+  "Cargo.toml",
+  "rust/dct8/Cargo.toml",
+  "rust/dct8/src/**/*.rs",
+  "rust/dct8/tests/**/*.rs",
   "policy.toml",
 ]
 exclude = ["bench/cpp/benchkit.hpp"]
@@ -23,6 +27,7 @@ exclude = ["bench/cpp/benchkit.hpp"]
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
 "cpp/CLAUDE.md" = "AGENTS.md"
+"rust/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
@@ -48,6 +53,12 @@ tracing_gc = [
   "cpp/src/heap.cpp",
 ]
 interpose = ["cpp/src/interpose.cpp"]
+
+[code.languages.rust]
+core = ["rust/dct8/src/**/*.rs"]
+
+[code.languages.rust.subsystems]
+lexical_arena = ["rust/dct8/src/lib.rs", "rust/dct8/src/bank.rs", "rust/dct8/src/cage.rs"]
 
 [code.languages.cpp]
 core = [
